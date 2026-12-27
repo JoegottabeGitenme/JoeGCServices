@@ -176,6 +176,10 @@ pub struct ProductDefinition {
     /// Forecast lead time in minutes, honouring the message's time unit (octet 18, Code
     /// Table 4.4). Sub-hourly products such as HRRR's `wrfsubhf` files are labelled in minutes
     /// (15, 30, 45, 60, 75 ...): reading that value as hours is wrong by a factor of 60.
+    ///
+    /// For a statistically processed field (`time_range` is `Some`) this is the END of the
+    /// interval, the time the field is valid at (wgrib2's verification time): 360 for
+    /// "0-6 hour acc" and for "5-6 hour acc". The start is `time_range.start_minutes`.
     pub lead_minutes: u32,
 }
 
@@ -659,6 +663,9 @@ pub fn parse_product_definition_at(
     } else {
         0
     };
+    // A statistically processed field (accumulation, average, maximum, minimum) is valid at
+    // the END of its interval; octets 19-22 hold the start. "0-6 hour acc" has lead 6 h.
+    let lead_minutes = time_range.map_or(lead_minutes, |r| r.end_minutes);
     let forecast_hour = lead_minutes / 60;
 
     let level_type = section_data.get(22).copied().unwrap_or(1);

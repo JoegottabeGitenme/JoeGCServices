@@ -394,12 +394,14 @@ fn fixtures_identity_level_time_grid_match_wgrib2() {
                 ));
             }
             // seamless_hsr has "significance of reference time" = 3 (observation time), for
-            // which wgrib2 prints no start_FT.
-            if !w.start_ft.is_empty() && ts(m.valid_time()) != w.start_ft {
+            // which wgrib2 prints no start_FT. valid_time() is the time the field is valid
+            // at: wgrib2's end_FT (verification time), which for an instantaneous field is
+            // also its start_FT and for an accumulation / average is the end of the window.
+            if !w.start_ft.is_empty() && ts(m.valid_time()) != w.end_ft {
                 bad.push(format!(
-                    "{l}: reference+forecast time {} != {}",
+                    "{l}: valid time {} != {}",
                     ts(m.valid_time()),
-                    w.start_ft
+                    w.end_ft
                 ));
             }
             let g = &m.grid_definition;
