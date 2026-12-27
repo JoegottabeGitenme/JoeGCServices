@@ -15,14 +15,76 @@ pub struct PrecomputedPalette {
     /// Index 0 is always transparent (0, 0, 0, 0) for NaN/missing values.
     pub colors: Vec<(u8, u8, u8, u8)>,
 
-    /// Lookup table: maps quantized value (0-4095) to palette index.
-    /// Using 4096 entries (12 bits) for good precision while staying small.
-    /// Value outside range maps to index 0 (transparent) or clamped color.
+    /// Coarse lookup table: palette index of 4096 values evenly spaced over the
+    /// range (entry `i` is the index for `min + i/4095 * (max - min)`).
+    ///
+    /// Kept for compatibility. It cannot resolve stops that are closer together
+    /// than `range/4095`; rendering uses [`PrecomputedPalette::index_for_value`],
+    /// which is exact at every stop.
     pub value_to_index: Vec<u8>,
 
     /// The value range this palette covers
     pub min_value: f32,
     pub max_value: f32,
+
+    /// Strictly increasing break values: `min_value`, every stop strictly inside
+    /// the range, `max_value`.
+    breaks: Vec<f32>,
+    /// Palette index of each break. The entries between `break_index[k]` and
+    /// `break_index[k + 1]` subdivide segment `k` evenly.
+    break_index: Vec<u8>,
+    /// For 4096 evenly spaced values: the segment containing that value.
+    segment_lut: Vec<u8>,
+}
+
+impl PrecomputedPalette {
+    /// Palette index for a value in display units (after the style transform).
+    ///
+    /// NaN maps to index 0 (transparent); values outside the range take the
+    /// colour of the nearer range end. A value exactly on a stop gets exactly
+    /// that stop's colour.
+    #[inline]
+    pub fn index_for_value(&self, value: f32) -> u8 {
+        if value.is_nan() {
+            return 0;
+        }
+        let n_seg = self.breaks.len() - 1;
+        if value <= self.min_value {
+            return self.break_index[0];
+        }
+        if value >= self.max_value {
+            return self.break_index[n_seg];
+        }
+
+        let t = (value - self.min_value) / (self.max_value - self.min_value);
+        let lut_idx = ((t * (PALETTE_LUT_SIZE - 1) as f32) as usize).min(PALETTE_LUT_SIZE - 1);
+        let mut k = (self.segment_lut[lut_idx] as usize).min(n_seg - 1);
+        while k + 1 < n_seg && value >= self.breaks[k + 1] {
+            k += 1;
+        }
+        while k > 0 && value < self.breaks[k] {
+            k -= 1;
+        }
+
+        let base = self.break_index[k] as u32;
+        let steps = self.break_index[k + 1] as u32 - base;
+        let (lo, hi) = (self.breaks[k], self.breaks[k + 1]);
+        let f = (value - lo) / (hi - lo);
+        let j = ((f * steps as f32 + 0.5) as u32).min(steps);
+        (base + j) as u8
+    }
+}
+
+/// Largest number of opaque/semi-transparent palette entries (index 0 is reserved).
+const MAX_PALETTE_COLORS: usize = 255;
+
+/// Largest per-channel difference between two colours.
+fn color_distance(a: (u8, u8, u8, u8), b: (u8, u8, u8, u8)) -> usize {
+    let d = |x: u8, y: u8| (x as i32 - y as i32).unsigned_abs() as usize;
+    d(a.0, b.0)
+        .max(d(a.1, b.1))
+        .max(d(a.2, b.2))
+        .max(d(a.3, b.3))
 }
 
 /// Style configuration loaded from JSON
@@ -248,40 +310,98 @@ impl StyleDefinition {
             .unwrap_or(parsed_colors[parsed_colors.len() - 1].0);
         let range = max_value - min_value;
 
-        if range <= 0.0 {
+        if !range.is_finite() || range <= 0.0 {
             return None;
         }
 
-        // Build palette with exactly 255 colors (index 0 reserved for transparent)
-        // This ensures we have even coverage of the entire color range
-        let mut colors: Vec<(u8, u8, u8, u8)> = Vec::with_capacity(256);
+        // The palette is laid out along the colour ramp, not along the value axis.
+        //
+        // Break values: range.min, every stop strictly inside the range, range.max.
+        // Each break gets its own palette entry, so a value sitting exactly on a
+        // stop is served with exactly the stop's colour however close the stops
+        // are to each other (precipitation: 0 / 0.1 / 0.5 mm/h on a 0..100 ramp).
+        // The remaining entries are handed to the segments between breaks in
+        // proportion to how much the colour changes across them.
+        let mut breaks: Vec<f32> = Vec::with_capacity(parsed_colors.len() + 2);
+        breaks.push(min_value);
+        for &(v, _) in &parsed_colors {
+            if v > min_value && v < max_value && v > breaks[breaks.len() - 1] {
+                breaks.push(v);
+            }
+        }
+        breaks.push(max_value);
+
+        if breaks.len() > MAX_PALETTE_COLORS {
+            // More stops than palette entries: fall back to an even subdivision.
+            breaks = (0..MAX_PALETTE_COLORS)
+                .map(|i| min_value + range * i as f32 / (MAX_PALETTE_COLORS - 1) as f32)
+                .collect();
+            breaks[MAX_PALETTE_COLORS - 1] = max_value;
+        }
+
+        let n_seg = breaks.len() - 1;
+        let break_colors: Vec<(u8, u8, u8, u8)> = breaks
+            .iter()
+            .map(|&b| interpolate_color_at_value(b, &parsed_colors))
+            .collect();
+
+        // Number of in-between entries each segment would like: one per colour level.
+        let wanted: Vec<usize> = (0..n_seg)
+            .map(|k| color_distance(break_colors[k], break_colors[k + 1]).saturating_sub(1))
+            .collect();
+        let total_wanted: usize = wanted.iter().sum();
+        let budget = MAX_PALETTE_COLORS - breaks.len();
 
         // Index 0 is always transparent (for NaN/missing)
+        let mut colors: Vec<(u8, u8, u8, u8)> = Vec::with_capacity(256);
         colors.push((0, 0, 0, 0));
+        let mut break_index: Vec<u8> = Vec::with_capacity(breaks.len());
 
-        // Generate 255 evenly-spaced colors across the value range
-        for i in 0..255 {
-            let t = i as f32 / 254.0; // 0.0 to 1.0
-            let value = min_value + t * range;
-            let color = interpolate_color_at_value(value, &parsed_colors);
-            colors.push(color);
+        for k in 0..n_seg {
+            break_index.push(colors.len() as u8);
+            colors.push(break_colors[k]);
+            let inner = if total_wanted <= budget {
+                wanted[k]
+            } else {
+                wanted[k] * budget / total_wanted
+            };
+            let (lo, hi) = (breaks[k], breaks[k + 1]);
+            for j in 1..=inner {
+                let value = lo + (hi - lo) * (j as f32 / (inner + 1) as f32);
+                colors.push(interpolate_color_at_value(value, &parsed_colors));
+            }
         }
+        break_index.push(colors.len() as u8);
+        colors.push(break_colors[n_seg]);
+        debug_assert!(colors.len() <= 256);
 
-        // Build LUT: map each of 4096 entries to the nearest palette index
-        let mut value_to_index = vec![0u8; PALETTE_LUT_SIZE];
-        for i in 0..PALETTE_LUT_SIZE {
-            // Map LUT index to palette index (1-255, skipping 0 which is transparent)
-            // LUT 0 -> palette 1, LUT 4095 -> palette 255
-            let palette_idx = 1 + (i * 254 / (PALETTE_LUT_SIZE - 1));
-            value_to_index[i] = palette_idx as u8;
-        }
+        // LUT bin -> segment that contains the bin's lower edge (a starting point
+        // for the per-pixel segment search).
+        let lut_max = (PALETTE_LUT_SIZE - 1) as f32;
+        let segment_lut: Vec<u8> = (0..PALETTE_LUT_SIZE)
+            .map(|i| {
+                let value = min_value + range * (i as f32 / lut_max);
+                let k = breaks[1..n_seg].partition_point(|&b| b <= value);
+                k as u8
+            })
+            .collect();
 
-        Some(PrecomputedPalette {
+        let mut palette = PrecomputedPalette {
             colors,
-            value_to_index,
+            value_to_index: Vec::new(),
             min_value,
             max_value,
-        })
+            breaks,
+            break_index,
+            segment_lut,
+        };
+
+        // Coarse uniform LUT (kept for API compatibility; `index_for_value` is exact).
+        palette.value_to_index = (0..PALETTE_LUT_SIZE)
+            .map(|i| palette.index_for_value(min_value + range * (i as f32 / lut_max)))
+            .collect();
+
+        Some(palette)
     }
 
     /// Get wind barb configuration from this style.
@@ -887,37 +1007,23 @@ fn apply_style_gradient_into(
                 }
 
                 // Apply transform to convert to display units
-                let value = apply_transform(raw_value, transform.as_ref());
+                let mut value = apply_transform(raw_value, transform.as_ref());
 
-                // Handle out-of-range values
-                if value < min_range {
+                // Handle out-of-range values: transparent, or the colour of the
+                // nearer range end (the same rule as the indexed path).
+                if value < min_range || value > max_range {
                     if out_of_range_transparent {
                         row[pixel_idx] = 0;
                         row[pixel_idx + 1] = 0;
                         row[pixel_idx + 2] = 0;
                         row[pixel_idx + 3] = 0;
-                    } else if let Some((r, g, b, a)) = colors[0] {
-                        row[pixel_idx] = r;
-                        row[pixel_idx + 1] = g;
-                        row[pixel_idx + 2] = b;
-                        row[pixel_idx + 3] = a;
+                        continue;
                     }
-                    continue;
-                }
-
-                if value > max_range {
-                    if out_of_range_transparent {
-                        row[pixel_idx] = 0;
-                        row[pixel_idx + 1] = 0;
-                        row[pixel_idx + 2] = 0;
-                        row[pixel_idx + 3] = 0;
-                    } else if let Some((r, g, b, a)) = colors[colors.len() - 1] {
-                        row[pixel_idx] = r;
-                        row[pixel_idx + 1] = g;
-                        row[pixel_idx + 2] = b;
-                        row[pixel_idx + 3] = a;
-                    }
-                    continue;
+                    value = if value < min_range {
+                        min_range
+                    } else {
+                        max_range
+                    };
                 }
 
                 // Find the two surrounding color stops
@@ -1025,23 +1131,21 @@ fn apply_style_gradient_indexed_into(
     let transform = style.transform.as_ref();
     let min_value = palette.min_value;
     let max_value = palette.max_value;
-    let range = max_value - min_value;
-    let lut_max = (PALETTE_LUT_SIZE - 1) as f32;
 
     // Get out_of_range behavior
     let out_of_range_transparent = style.out_of_range.as_deref() == Some("transparent");
 
-    // Index for below-range values (first color after transparent, or 0 if transparent)
+    // Index for below-range values (colour of the range minimum, or 0 if transparent)
     let below_range_idx = if out_of_range_transparent {
         0
     } else {
-        palette.value_to_index[0]
+        palette.index_for_value(min_value)
     };
-    // Index for above-range values (last color, or 0 if transparent)
+    // Index for above-range values (colour of the range maximum, or 0 if transparent)
     let above_range_idx = if out_of_range_transparent {
         0
     } else {
-        palette.value_to_index[PALETTE_LUT_SIZE - 1]
+        palette.index_for_value(max_value)
     };
 
     // Process rows in parallel
@@ -1081,10 +1185,8 @@ fn apply_style_gradient_indexed_into(
                     continue;
                 }
 
-                // Normalize to LUT index and lookup
-                let t = (value - min_value) / range;
-                let lut_idx = (t * lut_max) as usize;
-                row[x] = palette.value_to_index[lut_idx.min(PALETTE_LUT_SIZE - 1)];
+                // Exact piecewise lookup (see `PrecomputedPalette::index_for_value`)
+                row[x] = palette.index_for_value(value);
             }
         });
 }
