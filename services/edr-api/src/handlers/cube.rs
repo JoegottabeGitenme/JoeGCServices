@@ -22,7 +22,9 @@ use edr_protocol::{
     responses::ExceptionResponse,
     EdrFeatureCollection,
 };
-use grid_processor::BoundingBox;
+use grid_processor::{
+    AreaData, AreaReadOptions, BoundingBox, DatasetQuery, GridProcessorError, GridRegion, RowOrigin,
+};
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -32,6 +34,7 @@ use crate::cache_policy::{impl_time_selectors, TimeSelectors};
 use crate::config::{build_level_string, LevelValue};
 use crate::content_negotiation::{check_png_not_supported, negotiate_format, OutputFormat};
 use crate::handlers::forecast_params::{validate_not_observation_data, ForecastParams};
+use crate::handlers::RegionGeometry;
 use crate::limits::ResponseSizeEstimate;
 use crate::metrics::{
     extract_client_ip, extract_user_agent, format_from_output, EndpointType, Timer,
@@ -490,65 +493,11 @@ async fn cube_query(
             continue;
         }
 
-        // Get the first matching param to determine grid size
-        let first_param = &params_at_level[0];
-
-        let param_def = collection_def
-            .parameters
-            .iter()
-            .find(|p| p.name == *first_param);
-
-        let level_str = build_level_string(&collection_def.level_filter, param_def, Some(*z_val));
-
-        // Build the DatasetQuery using the appropriate type (forecast vs observation)
-        let mut query = model_config.create_query(first_param);
-        if let Some(level) = &level_str {
-            query = query.at_level(level);
-        }
-        query = query.in_run_at(reference_time, query_time);
-
-        // Read region to get grid dimensions
-        let region = match state
-            .grid_data_service
-            .read_region(&query, &grid_bbox, None)
-            .await
-        {
-            Ok(r) => r,
-            Err(e) => {
-                tracing::warn!("Failed to read region for z={}: {}", z_val, e);
-                continue;
-            }
-        };
-
-        // Calculate output grid dimensions based on resolution params
-        let (out_width, out_height) = if res_x > 0 && res_y > 0 {
-            (res_x as usize, res_y as usize)
-        } else {
-            (region.width, region.height)
-        };
-
-        // Build domain with Regular axes (start/stop/num format)
-        let t_value = if !time_strings.is_empty() {
-            Some(time_strings[0].clone())
-        } else {
-            None
-        };
-
-        let domain = Domain::cube_grid(
-            bbox.west,
-            bbox.east,
-            out_width,
-            // Note: y goes from north to south (top to bottom)
-            bbox.north,
-            bbox.south,
-            out_height,
-            t_value.clone(),
-            *z_val,
-        );
-
-        // Build ranges for each parameter at this level
-        let mut ranges: HashMap<String, NdArray> = HashMap::new();
-
+        // Read every parameter of this level, cut to the request box. `read_region` does NOT
+        // return the box: a lat/lon grid comes back with a 2-cell buffer, a projected grid or a
+        // 0-360 grid crossed at the prime meridian comes back WHOLE. `read_cube_cells` reads as
+        // /area does and keeps only the cells inside the box, with their real coordinates.
+        let mut reads: Vec<(String, Option<(GridRegion, RegionGeometry)>)> = Vec::new();
         for param_name in &params_at_level {
             let param_def = collection_def
                 .parameters
@@ -565,64 +514,19 @@ async fn cube_query(
             }
             query = query.in_run_at(reference_time, query_time);
 
-            // Get metadata for units
-            let metadata = state.grid_data_service.get_metadata(&query).await.ok();
-            let units_str = metadata
-                .as_ref()
-                .map(|m| m.units.clone())
-                .unwrap_or_default();
-
-            // Update shared parameter with units if we have them
-            if !units_str.is_empty() {
-                if let Some(shared_param) = shared_params.get_mut(param_name) {
-                    if shared_param.unit.is_none() {
-                        *shared_param = shared_param
-                            .clone()
-                            .with_unit(Unit::from_symbol(&units_str));
+            match read_cube_cells(&state, &query, &grid_bbox, &model_config.model).await {
+                Ok((units_str, region, geometry)) => {
+                    // Update shared parameter with units if we have them
+                    if !units_str.is_empty() {
+                        if let Some(shared_param) = shared_params.get_mut(param_name) {
+                            if shared_param.unit.is_none() {
+                                *shared_param = shared_param
+                                    .clone()
+                                    .with_unit(Unit::from_symbol(&units_str));
+                            }
+                        }
                     }
-                }
-            }
-
-            // Read the region
-            match state
-                .grid_data_service
-                .read_region(&query, &grid_bbox, None)
-                .await
-            {
-                Ok(param_region) => {
-                    // Resample if needed
-                    let values =
-                        if out_width == param_region.width && out_height == param_region.height {
-                            // Native resolution
-                            param_region
-                                .data
-                                .iter()
-                                .map(|&v| if v.is_nan() { None } else { Some(v) })
-                                .collect()
-                        } else {
-                            // Resample to requested resolution
-                            resample_grid(
-                                &param_region.data,
-                                param_region.width,
-                                param_region.height,
-                                out_width,
-                                out_height,
-                            )
-                        };
-
-                    // Shape: [t, y, x, z] per the IBL example
-                    let shape = vec![1, out_height, out_width, 1];
-                    let axis_names = vec![
-                        "t".to_string(),
-                        "y".to_string(),
-                        "x".to_string(),
-                        "z".to_string(),
-                    ];
-
-                    ranges.insert(
-                        param_name.clone(),
-                        NdArray::with_missing(values, shape, axis_names),
-                    );
+                    reads.push((param_name.clone(), Some((region, geometry))));
                 }
                 Err(e) => {
                     tracing::warn!(
@@ -632,23 +536,78 @@ async fn cube_query(
                         z_val,
                         e
                     );
-
-                    // Add null values
-                    let null_values: Vec<Option<f32>> = vec![None; out_height * out_width];
-                    let shape = vec![1, out_height, out_width, 1];
-                    let axis_names = vec![
-                        "t".to_string(),
-                        "y".to_string(),
-                        "x".to_string(),
-                        "z".to_string(),
-                    ];
-
-                    ranges.insert(
-                        param_name.clone(),
-                        NdArray::with_missing(null_values, shape, axis_names),
-                    );
+                    reads.push((param_name.clone(), None));
                 }
             }
+        }
+
+        // The grid of this level: the first parameter that has cells inside the box
+        let Some((grid, geometry)) = reads
+            .iter()
+            .filter_map(|(_, read)| read.as_ref())
+            .find(|(region, _)| region.width > 0 && region.height > 0)
+        else {
+            tracing::warn!("No data inside the bbox at z={}, skipping coverage", z_val);
+            continue;
+        };
+
+        // Output grid: what was asked for, else the grid's own cells (never more than the cap)
+        let (out_width, out_height) = if res_x > 0 && res_y > 0 {
+            (res_x as usize, res_y as usize)
+        } else {
+            cap_cells(grid.width, grid.height, max_grid_cells)
+        };
+
+        // Build domain with Regular axes (start/stop/num format) from the cells themselves:
+        // first cell centre, last cell centre, count
+        let t_value = if !time_strings.is_empty() {
+            Some(time_strings[0].clone())
+        } else {
+            None
+        };
+        let ((x_start, x_stop), (y_start, y_stop)) =
+            cube_axis_ends(grid, *geometry, out_width, out_height);
+
+        let domain = Domain::cube_grid(
+            x_start,
+            x_stop,
+            out_width,
+            y_start,
+            y_stop,
+            out_height,
+            t_value.clone(),
+            *z_val,
+        );
+
+        // Build ranges for each parameter at this level
+        let mut ranges: HashMap<String, NdArray> = HashMap::new();
+
+        for (param_name, read) in &reads {
+            // Shape: [t, y, x, z] per the IBL example
+            let shape = vec![1, out_height, out_width, 1];
+            let axis_names = vec![
+                "t".to_string(),
+                "y".to_string(),
+                "x".to_string(),
+                "z".to_string(),
+            ];
+            let values = match read {
+                Some((param_region, _)) if param_region.width > 0 && param_region.height > 0 => {
+                    resample_grid(
+                        &param_region.data,
+                        param_region.width,
+                        param_region.height,
+                        out_width,
+                        out_height,
+                    )
+                }
+                // unreadable, or nothing inside the box: nulls
+                _ => vec![None; out_height * out_width],
+            };
+            ranges.insert(
+                param_name.clone(),
+                NdArray::with_missing(values, shape, axis_names),
+            );
         }
 
         // Create coverage for this z-level
@@ -812,7 +771,165 @@ fn calculate_resolution(
     }
 }
 
-/// Resample grid data to a new resolution using nearest neighbor.
+/// One parameter's cells for a cube, cut to the request box: its units, the cells and where
+/// they are.
+///
+/// Read as /area reads: a projected grid (HRRR, NBM) only where the box is and sampled onto the
+/// box at the grid's own spacing, a 0-360 grid cut at the prime meridian, a lat/lon grid as it
+/// is stored. Whatever came back is then cut to the cells whose centres are inside the box
+/// ([`crop_to_box`]), so the reader's interpolation buffer (or a whole domain) is never
+/// labelled as the box.
+async fn read_cube_cells(
+    state: &AppState,
+    query: &DatasetQuery,
+    bbox: &BoundingBox,
+    model: &str,
+) -> Result<(String, GridRegion, RegionGeometry), GridProcessorError> {
+    let read = state
+        .grid_data_service
+        .read_area(
+            query,
+            bbox,
+            AreaReadOptions {
+                output_size: None,
+                crop: Some(*bbox),
+            },
+        )
+        .await?;
+    let (region, geometry) = match read.data {
+        AreaData::Window(window) => {
+            let (width, height) = window.cells;
+            (
+                window.resample(bbox, width.max(1), height.max(1)),
+                RegionGeometry::resampled(),
+            )
+        }
+        // nothing of the dataset is in the box
+        AreaData::Region(region) if region.width == 0 || region.height == 0 => {
+            (region, RegionGeometry::resampled())
+        }
+        AreaData::Region(region) => super::area::into_geographic(
+            region,
+            read.metadata.projection,
+            read.metadata.row_origin,
+            model,
+            bbox,
+        ),
+    };
+    Ok((
+        read.metadata.units,
+        crop_to_box(&region, geometry, bbox),
+        geometry,
+    ))
+}
+
+/// The cells of `region` whose centres are inside `bbox` (edges included), as a region with the
+/// same registration and row order. Empty (0 x 0) when none is.
+///
+/// A region of a 0-360 grid is matched to a -180..180 box (and the other way round) by whole
+/// turns; the result's longitudes are in the box's convention.
+pub fn crop_to_box(
+    region: &GridRegion,
+    geometry: RegionGeometry,
+    bbox: &BoundingBox,
+) -> GridRegion {
+    let empty = || GridRegion::new(vec![], 0, 0, *bbox, region.resolution);
+    if region.width == 0 || region.height == 0 {
+        return empty();
+    }
+    let (res_x, res_y) = region.resolution;
+    // whole turns between the region's longitudes and the box's
+    let mid = (geometry.lon_of(region, 0) + geometry.lon_of(region, region.width - 1)) / 2.0;
+    let turn = (((bbox.min_lon + bbox.max_lon) / 2.0 - mid) / 360.0).round() * 360.0;
+    // a hair of slack so a cell exactly on the edge of the box is in whatever the rounding
+    let (eps_x, eps_y) = (res_x * 1e-6, res_y * 1e-6);
+
+    let cols: Vec<usize> = (0..region.width)
+        .filter(|&i| {
+            let lon = geometry.lon_of(region, i) + turn;
+            lon >= bbox.min_lon - eps_x && lon <= bbox.max_lon + eps_x
+        })
+        .collect();
+    let rows: Vec<usize> = (0..region.height)
+        .filter(|&j| {
+            let lat = geometry.lat_of(region, j);
+            lat >= bbox.min_lat - eps_y && lat <= bbox.max_lat + eps_y
+        })
+        .collect();
+    let (Some(&col0), Some(&row0)) = (cols.first(), rows.first()) else {
+        return empty();
+    };
+    let (width, height) = (cols.len(), rows.len());
+
+    let mut data = Vec::with_capacity(width * height);
+    for row in row0..row0 + height {
+        let start = row * region.width + col0;
+        data.extend_from_slice(&region.data[start..start + width]);
+    }
+
+    // the same registration, moved to the first kept column / row
+    let min_lon = region.bbox.min_lon + col0 as f64 * res_x + turn;
+    let (min_lat, max_lat) = match geometry.row_origin {
+        RowOrigin::North => {
+            let max_lat = region.bbox.max_lat - row0 as f64 * res_y;
+            (max_lat - height as f64 * res_y, max_lat)
+        }
+        RowOrigin::South => {
+            let min_lat = region.bbox.min_lat + row0 as f64 * res_y;
+            (min_lat, min_lat + height as f64 * res_y)
+        }
+    };
+    GridRegion::new(
+        data,
+        width,
+        height,
+        BoundingBox::new(min_lon, min_lat, min_lon + width as f64 * res_x, max_lat),
+        region.resolution,
+    )
+}
+
+/// The ends of the Regular x and y axes (`start`, `stop`) of a cube made of `region`'s cells
+/// sampled to `out_width` x `out_height`: the centres of the first and last cells, which is where
+/// [`resample_grid`] takes the first and last samples from. One sample: `stop == start`.
+pub fn cube_axis_ends(
+    region: &GridRegion,
+    geometry: RegionGeometry,
+    out_width: usize,
+    out_height: usize,
+) -> ((f64, f64), (f64, f64)) {
+    let x_start = geometry.lon_of(region, 0);
+    let y_start = geometry.lat_of(region, 0);
+    let x_stop = if out_width > 1 {
+        geometry.lon_of(region, region.width.saturating_sub(1))
+    } else {
+        x_start
+    };
+    let y_stop = if out_height > 1 {
+        geometry.lat_of(region, region.height.saturating_sub(1))
+    } else {
+        y_start
+    };
+    ((x_start, x_stop), (y_start, y_stop))
+}
+
+/// `width` x `height`, scaled down (keeping the shape) to at most `max_cells` cells.
+fn cap_cells(width: usize, height: usize, max_cells: usize) -> (usize, usize) {
+    let total = width * height;
+    if total <= max_cells {
+        return (width, height);
+    }
+    let scale = (max_cells as f64 / total as f64).sqrt();
+    let height = ((height as f64 * scale).floor() as usize).max(1);
+    let width = ((width as f64 * scale).floor() as usize).max(1);
+    // a very long, thin box: the short side cannot go below 1, so the long one gives way
+    let width = width.min((max_cells / height).max(1));
+    (width, height.min((max_cells / width).max(1)))
+}
+
+/// Resample grid data to a new resolution using nearest neighbor: sample `i` of `dst_width` is
+/// the source cell nearest to the `i`-th of `dst_width` points spread evenly from the first
+/// source column to the last (so the two grids share their first and last cells). An empty
+/// source gives nulls.
 fn resample_grid(
     data: &[f32],
     src_width: usize,
@@ -820,14 +937,19 @@ fn resample_grid(
     dst_width: usize,
     dst_height: usize,
 ) -> Vec<Option<f32>> {
+    if src_width == 0 || src_height == 0 {
+        return vec![None; dst_width * dst_height];
+    }
     let mut result = Vec::with_capacity(dst_width * dst_height);
 
     for dst_y in 0..dst_height {
         for dst_x in 0..dst_width {
             // Map destination coords to source coords
-            let src_x = (dst_x as f64 * (src_width - 1) as f64 / (dst_width - 1).max(1) as f64)
+            let src_x = (dst_x as f64 * (src_width - 1) as f64
+                / dst_width.saturating_sub(1).max(1) as f64)
                 .round() as usize;
-            let src_y = (dst_y as f64 * (src_height - 1) as f64 / (dst_height - 1).max(1) as f64)
+            let src_y = (dst_y as f64 * (src_height - 1) as f64
+                / dst_height.saturating_sub(1).max(1) as f64)
                 .round() as usize;
 
             let src_x = src_x.min(src_width - 1);
@@ -947,5 +1069,29 @@ mod tests {
         assert_eq!(result[1], None); // NaN becomes None
         assert_eq!(result[2], Some(3.0));
         assert_eq!(result[3], Some(4.0));
+    }
+
+    // ---- WX-064 ----
+
+    #[test]
+    fn resampling_an_empty_region_is_nulls_not_a_panic() {
+        // a box outside the data: `src_width - 1` used to underflow
+        assert_eq!(resample_grid(&[], 0, 0, 3, 2), vec![None; 6]);
+        // and a 1 x 1 output of a real region is its first cell
+        assert_eq!(
+            resample_grid(&[1.0, 2.0, 3.0, 4.0], 2, 2, 1, 1),
+            vec![Some(1.0)]
+        );
+    }
+
+    #[test]
+    fn native_resolution_is_capped_like_a_requested_one() {
+        assert_eq!(cap_cells(40, 20, 10_000), (40, 20));
+        // an HRRR-sized box: scaled down, same shape, under the cap
+        let (w, h) = cap_cells(1799, 1059, 10_000);
+        assert!(w * h <= 10_000 && w * h > 9_000, "{w}x{h}");
+        assert!((w as f64 / h as f64 - 1799.0 / 1059.0).abs() < 0.05);
+        assert_eq!(cap_cells(100_000, 1, 10_000), (10_000, 1));
+        assert_eq!(cap_cells(1, 100_000, 10_000), (1, 10_000));
     }
 }

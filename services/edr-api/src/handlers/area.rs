@@ -1295,7 +1295,7 @@ fn rfc3339_utc(time: DateTime<Utc>) -> String {
 /// Also says where the cells of the result are relative to its bbox ([`RegionGeometry`]): a
 /// lat/lon read comes back as it is stored, on its grid points and in `row_origin` order;
 /// anything resampled here is cell-edge registered, north row first.
-fn into_geographic(
+pub(crate) fn into_geographic(
     region: GridRegion,
     projection_type: ProjectionType,
     row_origin: RowOrigin,

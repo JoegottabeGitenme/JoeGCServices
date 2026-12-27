@@ -11,6 +11,7 @@
 
 use std::sync::Arc;
 
+use edr_api::handlers::cube::{crop_to_box, cube_axis_ends};
 use edr_api::handlers::radius::mask_to_circles;
 use edr_api::handlers::{CellRegistration, RegionGeometry};
 use edr_protocol::queries::{DistanceUnit, RadiusQuery};
@@ -193,4 +194,92 @@ fn a_south_origin_region_is_labelled_from_its_southern_row() {
     let (x, y) = RegionGeometry::resampled().axes(&region);
     assert_eq!(x, vec![10.125, 10.375, 10.625]);
     assert_eq!(y, vec![40.75, 40.25]);
+}
+
+/// /cube: the region that was read is the request plus the reader's buffer. The handler cuts it
+/// back to the grid points inside the request box and takes the axes from those points
+/// (first point, last point, count), so `start/stop/num` reproduce every point's coordinates.
+#[tokio::test]
+async fn f_edr_16_cube_axes_put_each_value_at_its_own_grid_point() {
+    let (_dir, region, geometry) = read().await;
+    let bbox = request();
+    let cut = crop_to_box(&region, geometry, &bbox);
+    assert_eq!((cut.width, cut.height), (9, 5), "points inside the box");
+
+    // what the handler writes: Regular axes start/stop/num, expanded as CoverageJSON 9.6.1.1
+    let ((x_start, x_stop), (y_start, y_stop)) = cube_axis_ends(&cut, geometry, 9, 5);
+    let linspace = |start: f64, stop: f64, num: usize| -> Vec<f64> {
+        if num <= 1 {
+            return vec![start];
+        }
+        let step = (stop - start) / (num - 1) as f64;
+        (0..num).map(|i| start + step * i as f64).collect()
+    };
+    let x_axis = linspace(x_start, x_stop, 9);
+    let y_axis = linspace(y_start, y_stop, 5);
+    let worst = worst_label_error(&cut, &x_axis, &y_axis);
+    assert!(worst.0 < 1e-9 && worst.1 < 1e-9, "{worst:?}");
+    assert_eq!((x_axis[0], x_axis[8]), (-106.0, -104.0));
+    assert_eq!((y_axis[0], y_axis[4]), (48.0, 46.0));
+    // every value kept is a point inside the request
+    for v in &cut.data {
+        let (col, row) = decode(*v);
+        assert!((-106.0..=-104.0).contains(&true_lon(col)));
+        assert!((46.0..=48.0).contains(&true_lat(row)));
+    }
+
+    // a box that misses the region: empty, not a panic
+    let none = crop_to_box(&region, geometry, &BoundingBox::new(10.0, 10.0, 11.0, 11.0));
+    assert_eq!((none.width, none.height, none.data.len()), (0, 0, 0));
+}
+
+/// A region of a 0-360 grid (GFS) answers a -180..180 box: matched by whole turns, and the
+/// result is in the box's convention. A resampled (cell-edge) region is cut by cell centres.
+#[test]
+fn f_edr_16_crop_matches_a_0_360_region_to_a_west_longitude_box() {
+    // points at 259.5, 259.75, .. 261.5 (9) x 41.5, 41.25, .. 39.5 (9): -100.5 .. -98.5
+    let (w, h) = (9usize, 9usize);
+    let data: Vec<f32> = (0..h)
+        .flat_map(|row| (0..w).map(move |col| (col * 1000 + row) as f32))
+        .collect();
+    let region = GridRegion::new(
+        data,
+        w,
+        h,
+        BoundingBox::new(259.5, 41.5 - 9.0 * 0.25, 259.5 + 9.0 * 0.25, 41.5),
+        (0.25, 0.25),
+    );
+    let geometry = RegionGeometry::grid_points(RowOrigin::North);
+    let cut = crop_to_box(
+        &region,
+        geometry,
+        &BoundingBox::new(-100.0, 40.0, -99.0, 41.0),
+    );
+    assert_eq!((cut.width, cut.height), (5, 5));
+    assert_eq!(decode(cut.data[0]), (2, 2));
+    let ((x0, x1), (y0, y1)) = cube_axis_ends(&cut, geometry, 5, 5);
+    assert!(
+        (x0 + 100.0).abs() < 1e-9 && (x1 + 99.0).abs() < 1e-9,
+        "{x0} {x1}"
+    );
+    assert!(
+        (y0 - 41.0).abs() < 1e-9 && (y1 - 40.0).abs() < 1e-9,
+        "{y0} {y1}"
+    );
+
+    // cell-edge region over 0..4 x 0..2 with 1 degree cells: centres 0.5, 1.5, 2.5, 3.5
+    let resampled = GridRegion::new(
+        (0..8).map(|v| v as f32).collect(),
+        4,
+        2,
+        BoundingBox::new(0.0, 0.0, 4.0, 2.0),
+        (1.0, 1.0),
+    );
+    let edge = RegionGeometry::resampled();
+    let cut = crop_to_box(&resampled, edge, &BoundingBox::new(1.0, 0.0, 3.0, 1.0));
+    assert_eq!((cut.width, cut.height), (2, 1));
+    assert_eq!(cut.data, vec![5.0, 6.0]); // southern row, columns 1 and 2
+    assert_eq!(edge.axes(&cut), (vec![1.5, 2.5], vec![0.5]));
+    // one output sample: a degenerate axis, not start != stop with num = 1
+    assert_eq!(cube_axis_ends(&cut, edge, 1, 1), ((1.5, 1.5), (0.5, 0.5)));
 }
