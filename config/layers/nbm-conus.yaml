@@ -296,13 +296,13 @@ layers:
   - id: nbm_conus_LLWS
     parameter: LLWS
     title: "Low-Level Wind Shear"
-    abstract: "Low-level wind shear speed (0-2000 ft AGL)"
+    abstract: "Low-level wind shear speed (surface to 610 m / 2000 ft AGL)"
     style_file: wind_shear.json
     units:
       native: m/s
       display: m/s
     levels:
-      - value: "0-2000 ft AGL"
+      - value: "surface - 610 m above ground"
         default: true
 
   # ==========================================================================
