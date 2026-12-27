@@ -670,6 +670,16 @@ async fn wms_get_map(state: Arc<AppState>, params: WmsParams) -> Response {
                             StatusCode::BAD_REQUEST,
                         );
                     }
+    // BBOX is mandatory (7.3.3.6). Without it the renderer used to fall back to a
+    // whole-world map through a code path that is not valid for every size.
+    if bbox.is_none() {
+        return wms_exception(
+            "MissingParameterValue",
+            "BBOX is required",
+            StatusCode::BAD_REQUEST,
+        );
+    }
+
                 };
                 // Check for required dimensions (dimensions without default values)
                 for dim in &cite_layer.dimensions {
