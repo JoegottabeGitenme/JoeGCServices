@@ -119,6 +119,20 @@ where
         .await
 }
 
+/// The vertical level each waypoint is read at (and labelled with): its own Z for a
+/// LINESTRINGZ / LINESTRINGZM, otherwise the single level of the `z` parameter (or none).
+pub fn waypoint_levels(
+    waypoints: &[edr_protocol::TrajectoryWaypoint],
+    has_z: bool,
+    z_values: Option<&[f64]>,
+) -> Vec<Option<f64>> {
+    let shared = z_values.and_then(|z| z.first().copied());
+    waypoints
+        .iter()
+        .map(|waypoint| if has_z { waypoint.z } else { shared })
+        .collect()
+}
+
 /// The instant a point value is valid at: an observation's own time, or a forecast's run time
 /// plus its forecast hour (`PointValue::time` is the run's reference time for forecasts).
 pub fn valid_time_of(point_value: &grid_processor::PointValue) -> DateTime<Utc> {
@@ -582,12 +596,9 @@ async fn trajectory_query(
         label(0).map(|t| vec![t])
     };
 
-    // Determine the z value to use for queries
-    let query_z_value = if line_type.has_z() {
-        waypoints.first().and_then(|wp| wp.z)
-    } else {
-        z_values.as_ref().and_then(|v| v.first().copied())
-    };
+    // The level each waypoint is read at: its own Z (LINESTRINGZ / ZM), else the one `z`
+    let waypoint_levels = waypoint_levels(&waypoints, line_type.has_z(), z_values.as_deref());
+    let query_z_value = waypoint_levels.first().copied().flatten();
 
     // The ranges are read first: with no time asked for, the `t` of the domain is the valid
     // time of the data that was read (a Trajectory domain needs t: 21-069r2 9.10.7).
@@ -624,7 +635,15 @@ async fn trajectory_query(
         let queries: Vec<_> = waypoints
             .iter()
             .zip(&resolved_times)
-            .map(|(waypoint, at)| {
+            .zip(&waypoint_levels)
+            .map(|((waypoint, at), z)| {
+                // Each waypoint at its own level. The level string was built once, from the
+                // FIRST waypoint's Z, so LINESTRINGZ(-100 40 850, -99 41 500) returned the
+                // 850 hPa value at both waypoints, the second labelled z = 500.
+                let query = match build_level_string(&collection_def.level_filter, param_def, *z) {
+                    Some(level) if line_type.has_z() => query.clone().at_level(&level),
+                    _ => query.clone(),
+                };
                 let wp_query = match at {
                     Some(dt) => Some(query.clone().in_run_at(reference_time, Some(*dt))),
                     // no time asked for at all: the newest data
@@ -807,6 +826,28 @@ fn error_response(status: StatusCode, exc: ExceptionResponse) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ---- WX-076 ----
+
+    #[test]
+    fn each_waypoint_of_a_linestringz_is_read_at_its_own_level() {
+        let line = TrajectoryQuery::parse_coords("LINESTRINGZ(-100 40 850,-99 41 500,-98 42 250)")
+            .unwrap();
+        assert_eq!(
+            waypoint_levels(&line.waypoints, line.line_type.has_z(), None),
+            vec![Some(850.0), Some(500.0), Some(250.0)]
+        );
+        // a plain line: the one z for every waypoint, or none
+        let line = TrajectoryQuery::parse_coords("LINESTRING(-100 40,-99 41)").unwrap();
+        assert_eq!(
+            waypoint_levels(&line.waypoints, false, Some(&[700.0])),
+            vec![Some(700.0), Some(700.0)]
+        );
+        assert_eq!(
+            waypoint_levels(&line.waypoints, false, None),
+            vec![None, None]
+        );
+    }
 
     // ---- WX-071 ----
 
