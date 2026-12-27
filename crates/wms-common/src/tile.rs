@@ -79,13 +79,36 @@ pub struct TileMatrix {
 
     /// Number of tile rows
     pub matrix_height: u32,
+
+    /// Metres per CRS unit (WMTS 1.0.0 section 6.1): 1 for a CRS in metres,
+    /// [`METERS_PER_DEGREE`] for a CRS in degrees. Needed to turn the scale
+    /// denominator into a pixel size in CRS units.
+    #[serde(default = "meters_per_unit_default")]
+    pub meters_per_unit: f64,
 }
 
+fn meters_per_unit_default() -> f64 {
+    1.0
+}
+
+/// Standardised rendering pixel size, 0.28 mm (WMTS 1.0.0 section 6.1).
+pub const STANDARD_PIXEL_SIZE_M: f64 = 0.00028;
+
+/// Metres per degree used by OGC for scale denominators of geographic CRSs:
+/// `6378137 * pi / 180` (WMTS 1.0.0 Annex E, Table 2 note).
+pub const METERS_PER_DEGREE: f64 = 6378137.0 * std::f64::consts::PI / 180.0;
+
+/// Scale denominator of level 0 of `WorldCRS84Quad`: two 256 px tiles across
+/// 360 degrees, i.e. 0.703125 deg/px (OGC 17-083r2 Annex D.2). NOT the
+/// `GoogleCRS84Quad` level 0 (559082264.03), which is one tile across 360 degrees.
+pub const WORLD_CRS84_QUAD_SCALE_DENOMINATOR_Z0: f64 = 279541132.0143589;
+
 impl TileMatrix {
-    /// Calculate the resolution (units per pixel) for this matrix.
+    /// Calculate the resolution (CRS units per pixel) for this matrix:
+    /// metres for a projected CRS, degrees for a geographic one.
     pub fn resolution(&self) -> f64 {
         // Standard pixel size is 0.28mm (OGC WMTS spec)
-        self.scale_denominator * 0.00028
+        self.scale_denominator * STANDARD_PIXEL_SIZE_M / self.meters_per_unit
     }
 
     /// Get the bounding box for a specific tile.
@@ -176,6 +199,7 @@ pub fn web_mercator_tile_matrix_set() -> TileMatrixSet {
                 tile_height: 256,
                 matrix_width: n,
                 matrix_height: n,
+                meters_per_unit: 1.0,
             }
         })
         .collect();
@@ -197,7 +221,10 @@ pub fn wgs84_tile_matrix_set() -> TileMatrixSet {
         .map(|z| {
             let n_cols = 2u32.pow(z + 1);
             let n_rows = 2u32.pow(z);
-            let scale = 559082264.0287178 / (n_rows as f64);
+            // Level z is 2^(z+1) x 2^z tiles of 256 px over 360 x 180 degrees
+            // (what `wgs84_tile_to_latlon_bounds` serves), so its pixel is
+            // 0.703125 / 2^z degrees.
+            let scale = WORLD_CRS84_QUAD_SCALE_DENOMINATOR_Z0 / (n_rows as f64);
 
             TileMatrix {
                 identifier: z.to_string(),
@@ -207,6 +234,7 @@ pub fn wgs84_tile_matrix_set() -> TileMatrixSet {
                 tile_height: 256,
                 matrix_width: n_cols,
                 matrix_height: n_rows,
+                meters_per_unit: METERS_PER_DEGREE,
             }
         })
         .collect();
@@ -215,9 +243,10 @@ pub fn wgs84_tile_matrix_set() -> TileMatrixSet {
         identifier: "WorldCRS84Quad".to_string(),
         crs: CrsCode::Epsg4326,
         bounding_box: BoundingBox::new(-180.0, -90.0, 180.0, 90.0),
-        well_known_scale_set: Some(
-            "http://www.opengis.net/def/wkss/OGC/1.0/GoogleCRS84Quad".to_string(),
-        ),
+        // Not `GoogleCRS84Quad`: that well-known scale set starts one level
+        // coarser (a single tile across 360 degrees), so this set does not
+        // define its first scale and must not claim it.
+        well_known_scale_set: None,
         tile_matrices,
     }
 }
