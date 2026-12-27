@@ -23,7 +23,7 @@ use crate::cite;
 use crate::layer_config::LayerConfigRegistry;
 use crate::model_config::ModelDimensionRegistry;
 use crate::state::AppState;
-use crate::wms_checks::MapSizeLimits;
+use crate::wms_checks::{MapSizeLimits, WmsVersion};
 use storage::ParameterAvailability;
 use wms_protocol::xml_escape;
 
@@ -398,7 +398,11 @@ pub async fn wms_handler(
 // ============================================================================
 
 async fn wms_get_capabilities(state: Arc<AppState>, params: WmsParams) -> Response {
-    let version = params.version.as_deref().unwrap_or("1.3.0");
+    // Negotiate to a version we implement (WMS 1.3.0 6.2.4). The requested string
+    // itself never reaches the document: a 1.1.1 / 9.9.9 / malformed VERSION is
+    // answered with the 1.3.0 document, labelled 1.3.0. The cached document is
+    // therefore the same whatever any client asked for.
+    let version = WmsVersion::negotiate(params.version.as_deref());
 
     // Optional layer filter (`layer=` / `layers=`): answer for just those layers.
     // Filtered documents are cheap to build (one query per layer) and are never
@@ -507,7 +511,7 @@ fn requested_layer_names(params: &WmsParams) -> Vec<String> {
 /// advertise.
 async fn wms_get_filtered_capabilities(
     state: Arc<AppState>,
-    version: &str,
+    version: WmsVersion,
     requested: Vec<String>,
 ) -> Response {
     let layer_not_defined = |msg: String| {
@@ -1715,7 +1719,7 @@ fn parse_bbox(bbox_str: &str, crs: Option<&str>, version: Option<&str>) -> Optio
 /// `param_availability`, just not emitted.
 ///TODO we only need the one correct method to create a capabilities document CLAUDE!
 fn build_wms_capabilities_xml_v2(
-    version: &str,
+    version: WmsVersion,
     layer_configs: &LayerConfigRegistry,
     param_availability: &HashMap<String, ParameterAvailability>,
     dimension_registry: &ModelDimensionRegistry,
@@ -1955,7 +1959,7 @@ fn build_wms_capabilities_xml_v2(
     </Layer>
   </Capability>
 </WMS_Capabilities>"#,
-        version,
+        version.as_str(),
         size_limits.max_width,
         size_limits.max_height,
         cite_layers,
@@ -2270,7 +2274,13 @@ mod tests {
         let (layers, dims) = real_config();
         let set: Option<std::collections::HashSet<String>> =
             allowed.map(|a| a.iter().map(|s| s.to_string()).collect());
-        build_wms_capabilities_xml_v2("1.3.0", &layers, &hrrr_availability(), &dims, set.as_ref())
+        build_wms_capabilities_xml_v2(
+            WmsVersion::V1_3_0,
+            &layers,
+            &hrrr_availability(),
+            &dims,
+            set.as_ref(),
+        )
     }
 
     #[test]
@@ -2354,7 +2364,13 @@ mod tests {
         );
         let allowed: std::collections::HashSet<String> =
             ["hrrr_WIND_BARBS".to_string()].into_iter().collect();
-        let doc = build_wms_capabilities_xml_v2("1.3.0", &layers, &only_dpt, &dims, Some(&allowed));
+        let doc = build_wms_capabilities_xml_v2(
+            WmsVersion::V1_3_0,
+            &layers,
+            &only_dpt,
+            &dims,
+            Some(&allowed),
+        );
         assert!(doc.layers.is_empty());
     }
 
@@ -2454,6 +2470,36 @@ mod tests {
         assert!(dims.contains("&lt;500 mb"), "{dims}");
         assert!(dims.contains("a&amp;b &quot;quoted&quot; level"), "{dims}");
         assert!(!dims.contains("<500"), "{dims}");
+    }
+
+    #[test]
+    fn capabilities_version_attribute_is_always_a_supported_version() {
+        // F-OGC-12: whatever VERSION a client sends, the document (and so the cache
+        // slot shared by all clients) says 1.3.0 and stays well-formed.
+        for requested in [
+            None,
+            Some("1.1.1"),
+            Some("9.9.9"),
+            Some("1.3.0\"><injected/><x a=\""),
+        ] {
+            let (layers, dims) = real_config();
+            let doc = build_wms_capabilities_xml_v2(
+                WmsVersion::negotiate(requested),
+                &layers,
+                &hrrr_availability(),
+                &dims,
+                None,
+            );
+            assert!(is_well_formed(&doc.xml), "{requested:?}");
+            assert!(
+                doc.xml.contains(
+                    "<WMS_Capabilities version=\"1.3.0\" xmlns=\"http://www.opengis.net/wms\""
+                ),
+                "{requested:?}"
+            );
+            assert!(!doc.xml.contains("injected"), "{requested:?}");
+            assert_eq!(doc.xml, build(None).xml, "one document for every client");
+        }
     }
 
     #[test]

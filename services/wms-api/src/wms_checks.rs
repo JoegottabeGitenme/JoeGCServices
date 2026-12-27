@@ -141,9 +141,119 @@ impl MapSizeLimits {
     }
 }
 
+// ============================================================================
+// Version negotiation
+// ============================================================================
+
+/// A WMS protocol version this server can answer GetCapabilities in.
+///
+/// Only values of this type are ever written into a capabilities document, so
+/// request text (the `VERSION` parameter) cannot reach the document or the
+/// capabilities cache.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum WmsVersion {
+    /// WMS 1.3.0 (ISO 19128) — the only capabilities schema implemented.
+    V1_3_0,
+}
+
+impl WmsVersion {
+    /// Every supported version, ascending.
+    pub const SUPPORTED: &'static [WmsVersion] = &[WmsVersion::V1_3_0];
+
+    /// The version string as written in documents.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            WmsVersion::V1_3_0 => "1.3.0",
+        }
+    }
+
+    fn number(self) -> (u32, u32, u32) {
+        match self {
+            WmsVersion::V1_3_0 => (1, 3, 0),
+        }
+    }
+
+    /// Version negotiation for GetCapabilities (WMS 1.3.0 6.2.4).
+    ///
+    /// - no VERSION: the highest supported version;
+    /// - a supported version: that version;
+    /// - an unsupported one: the highest supported version below it, or the
+    ///   lowest supported version if the request is lower than all of them;
+    /// - not a version number at all: the highest supported version.
+    ///
+    /// With a single supported version every request negotiates to 1.3.0, which
+    /// is what 6.2.4 requires of a 1.3.0-only server asked for 1.1.1 or 9.9.9.
+    pub fn negotiate(requested: Option<&str>) -> WmsVersion {
+        let highest = *Self::SUPPORTED.last().expect("at least one version");
+        let lowest = Self::SUPPORTED[0];
+        let Some(wanted) = requested.and_then(parse_version_number) else {
+            return highest;
+        };
+        Self::SUPPORTED
+            .iter()
+            .rev()
+            .find(|v| v.number() <= wanted)
+            .copied()
+            .unwrap_or(lowest)
+    }
+}
+
+/// `"1.3.0"` -> `(1, 3, 0)`; one to three dot-separated non-negative integers.
+fn parse_version_number(s: &str) -> Option<(u32, u32, u32)> {
+    let mut parts = s.trim().split('.');
+    let mut next = |required: bool| -> Option<u32> {
+        match parts.next() {
+            Some(p) => p.parse::<u32>().ok(),
+            None if required => None,
+            None => Some(0),
+        }
+    };
+    let v = (next(true)?, next(false)?, next(false)?);
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(v)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ------------------------------------------------------------------
+    // WX-026: version negotiation
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn every_requested_version_negotiates_to_a_supported_one() {
+        for requested in [
+            None,
+            Some("1.3.0"),
+            Some("1.1.1"),
+            Some("1.0.0"),
+            Some("9.9.9"),
+            Some("1.3"),
+            Some(""),
+            Some("garbage"),
+            Some("1.3.0\"><injected/><x a=\""),
+            Some("1.3.0.0"),
+            Some("-1.3.0"),
+            Some("<script>"),
+        ] {
+            let v = WmsVersion::negotiate(requested);
+            assert_eq!(v, WmsVersion::V1_3_0, "{requested:?}");
+            assert_eq!(v.as_str(), "1.3.0");
+        }
+    }
+
+    #[test]
+    fn version_numbers_are_parsed_strictly() {
+        assert_eq!(parse_version_number("1.3.0"), Some((1, 3, 0)));
+        assert_eq!(parse_version_number("1.1"), Some((1, 1, 0)));
+        assert_eq!(parse_version_number("2"), Some((2, 0, 0)));
+        for bad in ["", "a", "1.", "1.3.0.0", "1.3.x", "1,3,0", "1.3.0 extra"] {
+            assert_eq!(parse_version_number(bad), None, "{bad:?}");
+        }
+    }
 
     // ------------------------------------------------------------------
     // WX-022: WIDTH / HEIGHT limits
