@@ -148,10 +148,25 @@ impl GradientConfig {
             return Err("Gradient must have at least 2 color stops".to_string());
         }
 
-        // Check stops are in ascending order
+        // Check stops are in ascending order (a NaN stop value fails this too)
         for i in 1..self.stops.len() {
-            if self.stops[i].value <= self.stops[i - 1].value {
+            if !(self.stops[i].value > self.stops[i - 1].value) {
                 return Err("Color stops must be in ascending value order".to_string());
+            }
+        }
+
+        // A colour that cannot be parsed is an error here, not opaque black later
+        for stop in &self.stops {
+            if stop.color.try_to_rgba().is_none() {
+                return Err(format!(
+                    "Color stop at value {} has an invalid color: {:?}",
+                    stop.value, stop.color
+                ));
+            }
+        }
+        if let Some(color) = &self.no_data_color {
+            if color.try_to_rgba().is_none() {
+                return Err(format!("Invalid no_data_color: {:?}", color));
             }
         }
 
@@ -159,7 +174,19 @@ impl GradientConfig {
     }
 
     /// Interpolate color for a given value.
+    ///
+    /// NaN (missing data) and the configured `no_data_value` get `no_data_color`,
+    /// or full transparency if none is set. Every comparison below is false for
+    /// NaN, so without this branch missing data fell through to the LAST stop and
+    /// was drawn as the maximum.
     pub fn interpolate(&self, value: f64) -> Color {
+        if value.is_nan() || self.no_data_value == Some(value) || self.stops.is_empty() {
+            return self
+                .no_data_color
+                .clone()
+                .unwrap_or_else(Color::transparent);
+        }
+
         // Handle out of range
         if value < self.stops.first().unwrap().value {
             return match self.out_of_range {
@@ -232,19 +259,24 @@ impl Color {
         }
     }
 
-    /// Convert to RGBA tuple.
+    /// Convert to RGBA tuple. A colour that cannot be parsed (see
+    /// [`Color::try_to_rgba`]) is fully transparent - it used to be opaque black.
     pub fn to_rgba(&self) -> (u8, u8, u8, u8) {
+        self.try_to_rgba().unwrap_or((0, 0, 0, 0))
+    }
+
+    /// Convert to RGBA tuple, or `None` for a malformed hex string, an unknown
+    /// colour name or an array that is not `[r, g, b]` / `[r, g, b, a]`.
+    pub fn try_to_rgba(&self) -> Option<(u8, u8, u8, u8)> {
         match self {
             Color::Hex(s) => parse_hex_color(s),
-            Color::Array(arr) => {
-                let r = arr.first().copied().unwrap_or(0);
-                let g = arr.get(1).copied().unwrap_or(0);
-                let b = arr.get(2).copied().unwrap_or(0);
-                let a = arr.get(3).copied().unwrap_or(255);
-                (r, g, b, a)
-            }
+            Color::Array(arr) => match arr.as_slice() {
+                [r, g, b] => Some((*r, *g, *b, 255)),
+                [r, g, b, a] => Some((*r, *g, *b, *a)),
+                _ => None,
+            },
             Color::Named(name) => named_color(name),
-            Color::Rgba { r, g, b, a } => (*r, *g, *b, *a),
+            Color::Rgba { r, g, b, a } => Some((*r, *g, *b, *a)),
         }
     }
 
@@ -277,28 +309,18 @@ impl Color {
     }
 }
 
-fn parse_hex_color(s: &str) -> (u8, u8, u8, u8) {
-    let s = s.trim_start_matches('#');
-    let len = s.len();
-
-    if len == 6 {
-        let r = u8::from_str_radix(&s[0..2], 16).unwrap_or(0);
-        let g = u8::from_str_radix(&s[2..4], 16).unwrap_or(0);
-        let b = u8::from_str_radix(&s[4..6], 16).unwrap_or(0);
-        (r, g, b, 255)
-    } else if len == 8 {
-        let r = u8::from_str_radix(&s[0..2], 16).unwrap_or(0);
-        let g = u8::from_str_radix(&s[2..4], 16).unwrap_or(0);
-        let b = u8::from_str_radix(&s[4..6], 16).unwrap_or(0);
-        let a = u8::from_str_radix(&s[6..8], 16).unwrap_or(255);
-        (r, g, b, a)
-    } else {
-        (0, 0, 0, 255)
+fn parse_hex_color(s: &str) -> Option<(u8, u8, u8, u8)> {
+    let s = s.strip_prefix('#').unwrap_or(s);
+    if !s.is_ascii() || (s.len() != 6 && s.len() != 8) {
+        return None;
     }
+    let byte = |i: usize| u8::from_str_radix(&s[i..i + 2], 16).ok();
+    let a = if s.len() == 8 { byte(6)? } else { 255 };
+    Some((byte(0)?, byte(2)?, byte(4)?, a))
 }
 
-fn named_color(name: &str) -> (u8, u8, u8, u8) {
-    match name.to_lowercase().as_str() {
+fn named_color(name: &str) -> Option<(u8, u8, u8, u8)> {
+    Some(match name.to_lowercase().as_str() {
         "transparent" => (0, 0, 0, 0),
         "black" => (0, 0, 0, 255),
         "white" => (255, 255, 255, 255),
@@ -311,8 +333,8 @@ fn named_color(name: &str) -> (u8, u8, u8, u8) {
         "orange" => (255, 165, 0, 255),
         "purple" => (128, 0, 128, 255),
         "gray" | "grey" => (128, 128, 128, 255),
-        _ => (0, 0, 0, 255),
-    }
+        _ => return None,
+    })
 }
 
 /// Interpolation method between color stops.
@@ -676,5 +698,72 @@ mod tests {
 
         let named = Color::Named("red".to_string());
         assert_eq!(named.to_rgba(), (255, 0, 0, 255));
+    }
+
+    /// WX-021: NaN is missing data, not the maximum.
+    #[test]
+    fn test_gradient_nan_is_no_data_not_the_last_stop() {
+        let mut g = GradientConfig {
+            stops: vec![
+                ColorStop {
+                    value: 0.0,
+                    color: Color::Hex("#0000FF".into()),
+                    label: None,
+                },
+                ColorStop {
+                    value: 10.0,
+                    color: Color::Hex("#FF0000".into()),
+                    label: None,
+                },
+            ],
+            interpolation: Interpolation::Linear,
+            out_of_range: OutOfRangeBehavior::Clamp,
+            no_data_value: None,
+            no_data_color: None,
+        };
+        assert_eq!(g.interpolate(f64::NAN).to_rgba(), (0, 0, 0, 0));
+        assert_eq!(g.interpolate(10.0).to_rgba(), (255, 0, 0, 255));
+        assert_eq!(g.interpolate(5.0).to_rgba(), (128, 0, 128, 255));
+        g.no_data_value = Some(-9999.0);
+        g.no_data_color = Some(Color::Hex("#80808080".into()));
+        assert_eq!(g.interpolate(f64::NAN).to_rgba(), (128, 128, 128, 128));
+        assert_eq!(g.interpolate(-9999.0).to_rgba(), (128, 128, 128, 128));
+    }
+
+    /// WX-021: a malformed colour is an error at validation, never opaque black.
+    #[test]
+    fn test_malformed_colors_are_rejected() {
+        for bad in ["#12", "#GGGGGG", "#1234567", "ééé", ""] {
+            assert_eq!(Color::Hex(bad.into()).try_to_rgba(), None, "{bad:?}");
+            assert_eq!(Color::Hex(bad.into()).to_rgba(), (0, 0, 0, 0), "{bad:?}");
+        }
+        assert_eq!(Color::Named("no-such-colour".into()).try_to_rgba(), None);
+        assert_eq!(Color::Array(vec![1, 2]).try_to_rgba(), None);
+        assert_eq!(
+            Color::Hex("FF5500".into()).try_to_rgba(),
+            Some((255, 85, 0, 255))
+        );
+        assert_eq!(
+            Color::Hex("#FF550080".into()).try_to_rgba(),
+            Some((255, 85, 0, 128))
+        );
+
+        let stop = |value: f64, color: &str| ColorStop {
+            value,
+            color: Color::Hex(color.into()),
+            label: None,
+        };
+        let mut g = GradientConfig {
+            stops: vec![stop(0.0, "#0000FF"), stop(10.0, "#FF00")],
+            interpolation: Interpolation::Linear,
+            out_of_range: OutOfRangeBehavior::Clamp,
+            no_data_value: None,
+            no_data_color: None,
+        };
+        assert!(g.validate().unwrap_err().contains("invalid color"));
+        g.stops[1] = stop(10.0, "#FF0000");
+        assert!(g.validate().is_ok());
+        g.stops[1] = stop(f64::NAN, "#FF0000");
+        assert!(g.validate().is_err());
     }
 }
