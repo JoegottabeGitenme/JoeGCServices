@@ -169,8 +169,8 @@ collections:
         levels: [surface]  # NBM publishes total cloud cover at the surface level
         valid_range: { min: 0, max: 100 }  # percent
       - name: LLWS
-        levels: [0-2000_ft]
-        valid_range: { min: 0, max: 50 }  # m/s
+        levels: ["surface - 610 m above ground"]  # the stored level name (a layer)
+        valid_range: { min: 0, max: 100 }  # m/s
     run_mode: instances
 
 settings:
