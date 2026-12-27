@@ -170,11 +170,25 @@ impl Grib2Message {
     /// - Template 5.40/5.41: JPEG 2000 compression (if enabled)
     /// - Template 5.15: PNG compression (enabled by default)
     ///
-    /// The output is normalized to standard WE:SN order (west-to-east rows,
-    /// south-to-north columns), handling any scanning mode transformations.
+    /// The output is one value per grid point, row by row:
+    ///
+    /// - every row runs WEST TO EAST: alternating rows (scanning mode 0x10) are un-reversed
+    ///   and east-to-west scanning (0x80) is mirrored;
+    /// - the ROWS stay in the order of the file: south first when the scanning mode has +j
+    ///   (0x40), north first otherwise. The caller reads that flag
+    ///   (`grid_definition.scanning_mode & 0x40`) to know which.
+    ///
+    /// Column-major storage (0x20, "adjacent points in j direction are consecutive") is not
+    /// supported and is an error.
     pub fn unpack_data(&self) -> Grib2Result<Vec<f32>> {
         use std::io::Cursor;
 
+        if self.grid_definition.scanning_mode & 0x20 != 0 {
+            return Err(Grib2Error::UnpackingError(format!(
+                "Scanning mode {:#04x}: column-major storage is not supported",
+                self.grid_definition.scanning_mode
+            )));
+        }
         // Nothing in the header may size an allocation before it has been checked against
         // the grid and the message itself.
         self.check_declared_sizes()?;
@@ -238,32 +252,20 @@ impl Grib2Message {
                 values.truncate(expected);
             }
 
-            // Normalize scanning mode to standard WE:SN order
-            // The grib crate decodes values in storage order, which may be:
-            // - Boustrophedon (alternating row directions) - scanning mode bit 4 = 1
-            // - East-to-West (i decreasing) - scanning mode bit 1 = 1
-            // - North-to-South (j decreasing) - scanning mode bit 2 = 0
-            //
-            // Our convention: row 0 = southernmost, columns go west-to-east
+            // Make every row run west to east. The grib crate decodes in storage order:
+            // - 0x80: points scan in the -i direction (east to west);
+            // - 0x10: adjacent rows scan in opposite directions; row 0 has the direction
+            //   given by 0x80 and the odd rows are the reversed ones.
+            // A row is mirrored when exactly one of the two applies to it. The order of the
+            // ROWS (0x40: south to north) is left as stored; see the doc comment.
             let scanning_mode = self.grid_definition.scanning_mode;
             let width = self.grid_definition.num_points_longitude as usize;
-            let height = self.grid_definition.num_points_latitude as usize;
-
-            // Check for boustrophedon scanning (bit 4 = 0x10)
-            // In this mode, adjacent rows scan in opposite directions.
-            // According to GRIB2 spec, row 0 is in the primary direction (as specified
-            // by scanning mode bits 7 and 6), and subsequent rows alternate.
-            // So odd rows (1, 3, 5, ...) need to be reversed to normalize to consistent direction.
-            let is_boustrophedon = scanning_mode & 0x10 != 0;
-
-            if is_boustrophedon && width > 0 && height > 0 {
-                // Reverse odd rows (1, 3, 5, ...) to normalize to consistent direction
-                // Row 0 is primary direction, row 1 is reversed, row 2 is primary, etc.
-                for row in (1..height).step_by(2) {
-                    let start = row * width;
-                    let end = start + width;
-                    if end <= values.len() {
-                        values[start..end].reverse();
+            let east_to_west = scanning_mode & 0x80 != 0;
+            let alternating = scanning_mode & 0x10 != 0;
+            if width > 0 && (east_to_west || alternating) {
+                for (row, values) in values.chunks_exact_mut(width).enumerate() {
+                    if east_to_west != (alternating && row % 2 == 1) {
+                        values.reverse();
                     }
                 }
             }

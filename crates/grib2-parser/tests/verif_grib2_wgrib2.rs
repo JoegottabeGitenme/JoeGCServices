@@ -801,8 +801,10 @@ fn scan_seed_with(name: &str, dec_scale: &str) -> PathBuf {
 }
 
 /// What `unpack_data` returns for each scanning mode, compared with wgrib2's raw (storage)
-/// order and with wgrib2's normalised WE:SN order. Passing documents the ACTUAL contract:
-/// storage order, except that alternating rows (bit 0x10) are un-reversed.
+/// order and with wgrib2's normalised WE:SN order. The contract (F-GRIB-09): rows in storage
+/// order (the +j flag, 0x40, says whether south or north comes first), every row west to
+/// east: alternating rows (0x10) and east-to-west scanning (0x80) are undone. Before WX-118
+/// a -i grid came back mirrored and this test pinned that.
 #[test]
 fn scan_modes_unpack_data_returns_storage_order_with_alternating_rows_undone() {
     if !have_wgrib2() {
@@ -816,7 +818,7 @@ fn scan_modes_unpack_data_returns_storage_order_with_alternating_rows_undone() {
         m.grid_definition.num_points_latitude as usize,
     );
     let mut bad = Vec::new();
-    for scan in [0x40u8, 0x00, 0x50, 0x10, 0x80, 0xC0] {
+    for scan in [0x40u8, 0x00, 0x50, 0x10, 0x80, 0xC0, 0x90, 0xD0] {
         let f = rescan(&seed, &format!("scan_{scan:02x}.grib2"), scan);
         // sanity: wgrib2 must still see the same WE:SN field in the re-ordered file
         let bin = tmp_dir().join(format!("scan_{scan:02x}.wesn.bin"));
@@ -832,13 +834,13 @@ fn scan_modes_unpack_data_returns_storage_order_with_alternating_rows_undone() {
         );
 
         let ours = read_all(&f)[0].unpack_data().unwrap();
-        // expected by the documented-in-code behaviour: rows in storage order (south first
-        // for +j, north first for -j), each row in the PRIMARY i direction.
+        // rows in storage order (south first
+        // for +j, north first for -j), each row west to east.
         let mut expect = Vec::new();
         for row in 0..ny {
             let j = if scan & 0x40 != 0 { row } else { ny - 1 - row };
             for col in 0..nx {
-                let i = if scan & 0x80 != 0 { nx - 1 - col } else { col };
+                let i = col; // west to east whatever the -i flag (0x80) says
                 expect.push(canonical[j * nx + i]);
             }
         }

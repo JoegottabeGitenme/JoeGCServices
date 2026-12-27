@@ -178,18 +178,14 @@ pub async fn ingest_grib2(
             continue;
         }
 
-        // Handle scanning mode differences between GRIB sources and our storage convention.
+        // Row and column order of the decoded values.
         //
-        // The `grib` crate automatically normalizes scanning modes when decoding values.
-        // NDFD uses scan mode 80 (0x50) in the raw file, but the decoded data is already
-        // in standard WE:SN order (j=0 at south, j increases going north).
-        //
-        // Our Lambert projection convention matches this:
-        // - i=0 is westernmost column, i increases going east
-        // - j=0 is southernmost row, j increases going north
-        // - Data index = j * width + i
-        //
-        // NO transformation is needed for NDFD data.
+        // `Grib2Message::unpack_data` returns the rows in the order of the file (first row
+        // south when the scanning mode has +j, 0x40; north otherwise), each row west to
+        // east: it undoes alternating rows (0x10) and east-to-west scanning (0x80). The
+        // `grib` crate itself does NOT normalise anything. NDFD (scan mode 0x50) therefore
+        // arrives with j=0 at the south, data index = j * width + i, which is the Lambert
+        // convention used below; the row origin stored with the grid is taken from the flag.
 
         // Log diagnostic values to verify correct indexing
         if model == "ndfd" {
@@ -230,12 +226,19 @@ pub async fn ingest_grib2(
         // Geographic (GFS, MRMS, etc.):
         //   - Row 0 is at the north (max_lat)
         //   - Simple linear coordinate mapping
+        //
+        // Which row comes first is NOT a property of the model: it is the +j flag of the
+        // message's scanning mode (0x40 = south to north). unpack_data returns rows in file
+        // order and every row west to east. Today's sources agree with the list above (GFS,
+        // MRMS: 0x00; HRRR, NBM, NDFD: 0x40 / 0x50); a file that does not is stored with the
+        // origin its flag declares instead of upside down.
+        let row_origin = row_origin_of(message.grid_definition.scanning_mode);
         let (gp_bbox, row_origin, projection_type) = if is_hrrr_grid(&model) {
             let proj = LambertConformal::hrrr();
             let (min_lon, min_lat, max_lon, max_lat) = proj.geographic_bounds();
             (
                 GpBoundingBox::new(min_lon, min_lat, max_lon, max_lat),
-                RowOrigin::South,
+                row_origin,
                 ProjectionType::LambertConformal,
             )
         } else if model == "ndfd" {
@@ -243,7 +246,7 @@ pub async fn ingest_grib2(
             let (min_lon, min_lat, max_lon, max_lat) = proj.geographic_bounds();
             (
                 GpBoundingBox::new(min_lon, min_lat, max_lon, max_lat),
-                RowOrigin::South,
+                row_origin,
                 ProjectionType::LambertConformal,
             )
         } else if model == "nbm-conus" {
@@ -252,7 +255,7 @@ pub async fn ingest_grib2(
             let (min_lon, min_lat, max_lon, max_lat) = proj.geographic_bounds();
             (
                 GpBoundingBox::new(min_lon, min_lat, max_lon, max_lat),
-                RowOrigin::South,
+                row_origin,
                 ProjectionType::LambertConformal,
             )
         } else if model == "nbm-alaska" {
@@ -261,7 +264,7 @@ pub async fn ingest_grib2(
             let (min_lon, min_lat, max_lon, max_lat) = proj.geographic_bounds();
             (
                 GpBoundingBox::new(min_lon, min_lat, max_lon, max_lat),
-                RowOrigin::South,
+                row_origin,
                 ProjectionType::PolarStereographic,
             )
         } else if model == "nbm-hawaii" {
@@ -270,7 +273,7 @@ pub async fn ingest_grib2(
             let (min_lon, min_lat, max_lon, max_lat) = proj.geographic_bounds_normalized();
             (
                 GpBoundingBox::new(min_lon, min_lat, max_lon, max_lat),
-                RowOrigin::South,
+                row_origin,
                 ProjectionType::Mercator,
             )
         } else if model == "nbm-puertorico" {
@@ -279,7 +282,7 @@ pub async fn ingest_grib2(
             let (min_lon, min_lat, max_lon, max_lat) = proj.geographic_bounds_normalized();
             (
                 GpBoundingBox::new(min_lon, min_lat, max_lon, max_lat),
-                RowOrigin::South,
+                row_origin,
                 ProjectionType::Mercator,
             )
         } else if model == "nbm-guam" {
@@ -288,7 +291,7 @@ pub async fn ingest_grib2(
             let (min_lon, min_lat, max_lon, max_lat) = proj.geographic_bounds();
             (
                 GpBoundingBox::new(min_lon, min_lat, max_lon, max_lat),
-                RowOrigin::South,
+                row_origin,
                 ProjectionType::Mercator,
             )
         } else if model.starts_with("goes") {
@@ -301,7 +304,7 @@ pub async fn ingest_grib2(
                     grib_bbox.max_x,
                     grib_bbox.max_y,
                 ),
-                RowOrigin::North,
+                row_origin,
                 ProjectionType::Geostationary,
             )
         } else {
@@ -314,7 +317,7 @@ pub async fn ingest_grib2(
                     grib_bbox.max_x,
                     grib_bbox.max_y,
                 ),
-                RowOrigin::North,
+                row_origin,
                 ProjectionType::Geographic,
             )
         };
@@ -416,6 +419,16 @@ pub async fn ingest_grib2(
         parameters,
         bytes_written,
     })
+}
+
+/// Where row 0 of `Grib2Message::unpack_data` lies: at the south when the scanning mode has
+/// the +j flag (0x40, points scan south to north), at the north otherwise.
+pub(crate) fn row_origin_of(scanning_mode: u8) -> RowOrigin {
+    if scanning_mode & 0x40 != 0 {
+        RowOrigin::South
+    } else {
+        RowOrigin::North
+    }
 }
 
 /// The next field of the file that can be read, or `None` at the end.
@@ -895,6 +908,22 @@ mod tests {
         assert!(is_hrrr_grid("hrrr-subh"));
         for m in ["gfs", "nbm-conus", "ndfd", "mrms", "hrrr-ak", ""] {
             assert!(!is_hrrr_grid(m), "{m}");
+        }
+    }
+
+    #[test]
+    fn row_origin_follows_the_scanning_mode_flag() {
+        // 0x40 = +j: rows scan south to north. GFS and MRMS files are 0x00, HRRR 0x40,
+        // NBM and NDFD 0x50 (alternating rows, undone by unpack_data).
+        for (scan, origin) in [
+            (0x00u8, RowOrigin::North),
+            (0x80, RowOrigin::North),
+            (0x10, RowOrigin::North),
+            (0x40, RowOrigin::South),
+            (0x50, RowOrigin::South),
+            (0xC0, RowOrigin::South),
+        ] {
+            assert_eq!(row_origin_of(scan), origin, "scanning mode {scan:#04x}");
         }
     }
 

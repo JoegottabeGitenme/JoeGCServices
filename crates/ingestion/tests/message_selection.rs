@@ -318,3 +318,32 @@ fn gfs_entire_atmosphere_fields_and_ten_metre_wind_are_ingested() {
         "the 0-6 hour average of TCDC first in the file"
     );
 }
+
+/// WX-118. The row order of a decoded grid is what the message's scanning mode says, and
+/// the real HRRR and NBM messages have the flag the ingester's projection branches have
+/// always assumed: south first (0x40 / 0x50).
+///
+/// (The GFS fixtures cannot show the real flag: full GFS messages are 0x00, north first -
+/// wgrib2 prints "input WE:NS" for them - but `wgrib2 -ijsmall_grib`, which cut the fixtures,
+/// writes its output south to north. They are checked for being what wgrib2 wrote.)
+#[test]
+fn real_messages_declare_the_row_order_each_model_is_stored_with() {
+    for (file, south_first) in [
+        ("gfs_20261226_00z_f006_sel.grib2", true),
+        ("gfs_20261226_00z_f009_apcp.grib2", true),
+        ("hrrr_20261226_00z_f06_apcp.grib2", true),
+        ("nbm_co_20261226_00z_f006_sel.grib2", true),
+    ] {
+        let data = Bytes::from(std::fs::read(fixture(file)).unwrap());
+        let mut reader = Grib2Reader::new(data, Arc::new(Grib2Tables::new()));
+        while let Some(m) = reader.next_message().unwrap() {
+            let scan = m.grid_definition.scanning_mode;
+            assert_eq!(
+                scan & 0x40 != 0,
+                south_first,
+                "{file}: scanning mode {scan:#04x}"
+            );
+            assert_eq!(scan & 0xA0, 0, "{file}: -i or column-major scanning");
+        }
+    }
+}
