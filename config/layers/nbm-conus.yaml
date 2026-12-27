@@ -336,10 +336,12 @@ layers:
       - value: "surface"
         default: true
 
-  - id: nbm_conus_PSNOW06
-    parameter: PSNOW06
-    title: "Probability of Snow"
-    abstract: "Probability of snow over 6-hour period"
+  # Precipitation-type probabilities: NBM PTYPE probability messages, instantaneous at
+  # the valid time (not a 6 h window), 0-100 %.
+  - id: nbm_conus_PTYPE_SNOW
+    parameter: PTYPE_SNOW
+    title: "Probability of Precipitation Type: Snow"
+    abstract: "Probability of precipitation type at the valid time: snow"
     style_file: probability.json
     units:
       native: "%"
@@ -348,10 +350,34 @@ layers:
       - value: "surface"
         default: true
 
-  - id: nbm_conus_PFZRA06
-    parameter: PFZRA06
-    title: "Probability of Freezing Rain"
-    abstract: "Probability of freezing rain over 6-hour period"
+  - id: nbm_conus_PTYPE_FZRA
+    parameter: PTYPE_FZRA
+    title: "Probability of Precipitation Type: Freezing Rain"
+    abstract: "Probability of precipitation type at the valid time: freezing rain"
+    style_file: probability.json
+    units:
+      native: "%"
+      display: "%"
+    levels:
+      - value: "surface"
+        default: true
+
+  - id: nbm_conus_PTYPE_RAIN
+    parameter: PTYPE_RAIN
+    title: "Probability of Precipitation Type: Rain"
+    abstract: "Probability of precipitation type at the valid time: rain"
+    style_file: probability.json
+    units:
+      native: "%"
+      display: "%"
+    levels:
+      - value: "surface"
+        default: true
+
+  - id: nbm_conus_PTYPE_ICEP
+    parameter: PTYPE_ICEP
+    title: "Probability of Precipitation Type: Ice Pellets"
+    abstract: "Probability of precipitation type at the valid time: ice pellets"
     style_file: probability.json
     units:
       native: "%"
