@@ -10,8 +10,9 @@
 
 use chrono::{DateTime, Duration, TimeZone, Utc};
 use edr_api::temporal_interpolation::{
-    calculate_weight, expand_interval_with_step, find_bracketing_times, linear_interpolate_f32,
-    parse_iso8601_duration,
+    calculate_weight, expand_interval_with_step, find_bracketing_times, interpolate_parameter_f32,
+    interpolate_parameter_in_time, interpolation_class, linear_interpolate_f32,
+    parse_iso8601_duration, InterpolationClass,
 };
 use edr_protocol::{coverage_json::CovJsonParameter, CoverageJson};
 
@@ -55,31 +56,116 @@ fn an_interval_expands_to_both_ends_inclusive() {
 // Findings
 // ---------------------------------------------------------------------------------------------
 
-/// F-MET-08. `interpolation=linear` blends every parameter with `linear_interpolate_f32`
+/// F-MET-08. `interpolation=linear` used to blend every parameter with `linear_interpolate_f32`
 /// (`handlers/position.rs` `QueryStrategy::Interpolate`), whatever it is. The collections serve
 /// directions in degrees (NBM `WDIR`, GFS-Wave `WDIR`, `WVDIR`, `DIRPW`): a wind backing from 350
-/// to 010 through north is reported as a southerly halfway between the two steps.
+/// to 010 through north was reported as a southerly halfway between the two steps.
+///
+/// Fix (WX-089): `linear_interpolate_f32` stays the plain linear blend it documents (it is right
+/// for temperatures); the parameter-aware entry point is `interpolate_parameter_f32`, which this
+/// test now exercises for every direction parameter served.
 #[test]
 fn bug_a_direction_interpolated_between_350_and_010_points_south() {
-    let halfway = linear_interpolate_f32(350.0, 10.0, 0.5);
-    let off_north = halfway.min(360.0 - halfway); // angular distance from 0/360
-    assert!(
-        off_north < 5.0,
-        "WDIR 350 deg at one step and 010 deg at the next: halfway is {halfway} deg, \
-         {off_north} deg away from north"
-    );
+    for param in ["WDIR", "WVDIR", "DIRPW", "wind_direction"] {
+        assert_eq!(interpolation_class(param), InterpolationClass::Circular);
+        let halfway = interpolate_parameter_f32(param, 350.0, 10.0, 0.5);
+        let off_north = halfway.min(360.0 - halfway); // angular distance from 0/360
+        assert!(
+            (0.0..360.0).contains(&halfway) && off_north < 5.0,
+            "{param} 350 deg at one step and 010 deg at the next: halfway is {halfway} deg, \
+             {off_north} deg away from north"
+        );
+        // a quarter of the way from 350 to 010 is 355
+        let quarter = interpolate_parameter_f32(param, 350.0, 10.0, 0.25);
+        assert!((quarter - 355.0).abs() < 0.2, "{param}: {quarter}");
+        // no wrap involved: same as linear
+        let plain = interpolate_parameter_f32(param, 90.0, 100.0, 0.5);
+        assert!((plain - 95.0).abs() < 0.01, "{param}: {plain}");
+    }
+    // a scalar is still blended linearly
+    assert_eq!(interpolate_parameter_f32("TMP", 350.0, 10.0, 0.5), 180.0);
 }
 
-/// F-MET-08 (same mechanism). Category flags and codes are blended too: `CRAIN`/`CSNOW` 0/1 flags
+/// F-MET-08 (same mechanism). Category flags and codes were blended too: `CRAIN`/`CSNOW` 0/1 flags
 /// and MRMS `PRECIP_FLAG` codes (0 none, 3 snow, 7 hail, ...). grid-processor takes care never to
-/// blend them in space (`is_categorical_parameter`); in time the handler does.
+/// blend them in space (`is_categorical_parameter`); in time the nearer step is now taken.
 #[test]
 fn bug_a_category_code_interpolated_in_time_is_a_code_that_was_never_there() {
     // PRECIP_FLAG 1 (warm stratiform rain) at one step, 7 (hail) at the next
-    let halfway = linear_interpolate_f32(1.0, 7.0, 0.5);
+    let halfway = interpolate_parameter_f32("PRECIP_FLAG", 1.0, 7.0, 0.5);
     assert!(
         halfway == 1.0 || halfway == 7.0,
         "between code 1 and code 7 the answer is {halfway}: code 4 is a different category"
+    );
+    assert_eq!(interpolate_parameter_f32("PRECIP_FLAG", 1.0, 7.0, 0.2), 1.0);
+    assert_eq!(interpolate_parameter_f32("PRECIP_FLAG", 1.0, 7.0, 0.8), 7.0);
+    for flag in ["CRAIN", "CSNOW", "CFRZR", "CICEP"] {
+        let v = interpolate_parameter_f32(flag, 0.0, 1.0, 0.4);
+        assert!(v == 0.0 || v == 1.0, "{flag}: {v}");
+    }
+}
+
+/// F-MET-08 (same mechanism). Accumulations, period extremes and period probabilities are valid
+/// for the period ENDING at their step: an instant between two steps lies inside the later
+/// step's period and gets that value, not a blend of two different periods' totals.
+#[test]
+fn a_period_quantity_between_two_steps_is_the_value_of_the_period_containing_the_instant() {
+    for param in [
+        "APCP", "APCP06", "QPE_01H", "TMAX", "TMIN", "POP12", "ASNOW06",
+    ] {
+        assert_eq!(
+            interpolation_class(param),
+            InterpolationClass::Period,
+            "{param}"
+        );
+        // 0 mm in the period ending 06Z, 12 mm in the one ending 12Z; at 09Z it is the latter
+        assert_eq!(
+            interpolate_parameter_f32(param, 0.0, 12.0, 0.5),
+            12.0,
+            "{param}"
+        );
+        assert_eq!(
+            interpolate_parameter_f32(param, 0.0, 12.0, 0.01),
+            12.0,
+            "{param}"
+        );
+        assert_eq!(
+            interpolate_parameter_f32(param, 0.0, 12.0, 0.0),
+            0.0,
+            "{param}"
+        );
+    }
+}
+
+/// F-MET-08 (fallback arms). With one neighbouring step missing the handler used to answer with
+/// the other step's value under the interpolated instant. Now there is no answer.
+#[test]
+fn a_missing_neighbour_is_not_replaced_by_the_other_steps_value() {
+    assert_eq!(
+        interpolate_parameter_in_time("TMP", Some(280.0), None, 0.5),
+        None
+    );
+    assert_eq!(
+        interpolate_parameter_in_time("TMP", None, Some(286.0), 0.5),
+        None
+    );
+    assert_eq!(
+        interpolate_parameter_in_time("WDIR", Some(350.0), None, 0.5),
+        None
+    );
+    assert_eq!(interpolate_parameter_in_time("TMP", None, None, 0.5), None);
+    assert_eq!(
+        interpolate_parameter_in_time("TMP", Some(280.0), Some(286.0), 0.5),
+        Some(283.0)
+    );
+    // a category takes the nearer step; if that one is missing there is no answer
+    assert_eq!(
+        interpolate_parameter_in_time("CRAIN", Some(1.0), None, 0.25),
+        Some(1.0)
+    );
+    assert_eq!(
+        interpolate_parameter_in_time("CRAIN", Some(1.0), None, 0.75),
+        None
     );
 }
 

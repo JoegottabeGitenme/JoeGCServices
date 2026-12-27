@@ -89,6 +89,181 @@ pub fn linear_interpolate_f32(before_value: f32, after_value: f32, weight: f64) 
     (before_value as f64 * before_weight + after_value as f64 * weight) as f32
 }
 
+/// How a parameter's values may be combined when a value is wanted between two samples
+/// (two forecast steps in time, or neighbouring grid cells in space).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InterpolationClass {
+    /// Instantaneous scalar quantity (temperature, pressure, wind speed, ...): weighted mean.
+    Linear,
+    /// Direction in degrees, 0..360 wrapping through north (wind/wave direction): the weighted
+    /// mean of the unit vectors, never of the numbers (350 and 010 average to 000, not 180).
+    Circular,
+    /// Category code or on/off flag (precipitation type, weather code): a blend is a code that
+    /// was never there, so one of the samples is picked (the nearest).
+    Categorical,
+    /// Quantity that belongs to a whole period ending at its valid time: accumulations
+    /// (`APCP06` = precipitation over the 6 h before the valid time), period extremes
+    /// (`TMAX`/`TMIN`), period probabilities (`POP12`) and period averages. It is not a sample
+    /// of a continuous signal, so it is not blended in time; an instant inside the period is
+    /// answered with that period's value. (In space it behaves like `Linear`.)
+    Period,
+}
+
+/// Direction parameters (degrees clockwise from north), compared case-insensitively.
+/// GFS-Wave `WDIR`, `WVDIR`, `DIRPW`, `SWDIR`; NBM/NDFD `WDIR`; observation collections
+/// `wind_direction`, `mean_wave_direction`. Any name ending in `_direction` or `_dir` also counts.
+const CIRCULAR_PARAMETERS: &[&str] = &[
+    "WDIR",
+    "WVDIR",
+    "DIRPW",
+    "SWDIR",
+    "DIRSW",
+    "WIND_DIRECTION",
+    "MEAN_WAVE_DIRECTION",
+];
+
+/// Category codes beyond grid-processor's `is_categorical_parameter` list
+/// (`PRECIP_FLAG`, `CRAIN`, `CSNOW`, `CFRZR`, `CICEP`).
+const CATEGORICAL_PARAMETERS: &[&str] = &["PTYPE", "WX", "WEATHER", "FLIGHT_CATEGORY", "ALERT"];
+
+/// Period quantities by exact name: period extremes.
+const PERIOD_PARAMETERS: &[&str] = &["TMAX", "TMIN", "MAXRH", "MINRH"];
+
+/// Period quantities by name prefix: accumulations and period probabilities as the model configs
+/// name them (`time_range: {type: accumulation}` in `config/models/*.yaml`): `APCP`, `APCP01`,
+/// `APCP06`, MRMS `QPE_01H`.., `ASNOW06`, `FZRA06`, `PSNOW06`, `PFZRA06`, `POP01/06/12`, `PTSTM12`.
+const PERIOD_PREFIXES: &[&str] = &[
+    "APCP", "QPE_", "ASNOW", "FZRA", "PSNOW", "PFZRA", "POP", "PTSTM",
+];
+
+/// Period quantities by name suffix: LDAS accumulated (`Qs_acc`) and time-averaged
+/// (`Rainf_tavg`) fields.
+const PERIOD_SUFFIXES: &[&str] = &["_ACC", "_TAVG"];
+
+/// Classify a parameter by name (case-insensitive) for interpolation.
+///
+/// The EDR collections carry no per-parameter interpolation metadata, so this is the single
+/// documented name list (see the constants above); anything not named is `Linear`.
+pub fn interpolation_class(parameter: &str) -> InterpolationClass {
+    let name = parameter.trim().to_ascii_uppercase();
+    if CIRCULAR_PARAMETERS.contains(&name.as_str())
+        || name.ends_with("_DIRECTION")
+        || name.ends_with("_DIR")
+    {
+        return InterpolationClass::Circular;
+    }
+    if grid_processor::downsample::is_categorical_parameter(&name)
+        || CATEGORICAL_PARAMETERS.contains(&name.as_str())
+    {
+        return InterpolationClass::Categorical;
+    }
+    if PERIOD_PARAMETERS.contains(&name.as_str())
+        || PERIOD_PREFIXES.iter().any(|p| name.starts_with(p))
+        || PERIOD_SUFFIXES.iter().any(|s| name.ends_with(s))
+    {
+        return InterpolationClass::Period;
+    }
+    InterpolationClass::Linear
+}
+
+/// Weighted circular mean of directions in degrees: `(value, weight)` pairs are summed as unit
+/// vectors and the direction of the resultant is returned in `[0, 360)`.
+///
+/// Returns NaN if any value is not finite, or if the resultant vanishes (e.g. 090 and 270 with
+/// equal weights: every direction is equally right, so there is no answer).
+pub fn circular_mean_deg(samples: &[(f32, f64)]) -> f32 {
+    let (mut x, mut y, mut total) = (0.0f64, 0.0f64, 0.0f64);
+    for &(value, weight) in samples {
+        if !value.is_finite() {
+            return f32::NAN;
+        }
+        let rad = (value as f64).to_radians();
+        x += weight * rad.cos();
+        y += weight * rad.sin();
+        total += weight;
+    }
+    if total <= 0.0 || x.hypot(y) < 1e-9 * total {
+        return f32::NAN;
+    }
+    let deg = y.atan2(x).to_degrees().rem_euclid(360.0) as f32;
+    // -1e-9 degrees becomes 360.0 after the f32 cast
+    if deg >= 360.0 {
+        0.0
+    } else {
+        deg
+    }
+}
+
+/// Value of `parameter` at a time between two steps, by the parameter's
+/// [`InterpolationClass`]. `weight` is the position of the instant in the interval
+/// (0 = the before step, 1 = the after step; see [`calculate_weight`]).
+///
+/// - `Linear`: [`linear_interpolate_f32`].
+/// - `Circular`: along the shorter arc ([`circular_mean_deg`]); for two exactly opposite
+///   directions at the midpoint, the nearer step's value.
+/// - `Categorical`: the nearer step's value (the earlier one on a tie).
+/// - `Period`: the after step's value, whose period `(before, after]` contains the instant;
+///   the before step's value only at `weight == 0`.
+///
+/// Returns NaN when a value the answer needs is NaN/infinite: a missing neighbour is never
+/// replaced by the other one.
+pub fn interpolate_parameter_f32(
+    parameter: &str,
+    before_value: f32,
+    after_value: f32,
+    weight: f64,
+) -> f32 {
+    let weight = weight.clamp(0.0, 1.0);
+    let pick = |value: f32| if value.is_finite() { value } else { f32::NAN };
+    let nearest = || {
+        if weight <= 0.5 {
+            pick(before_value)
+        } else {
+            pick(after_value)
+        }
+    };
+    match interpolation_class(parameter) {
+        InterpolationClass::Linear => linear_interpolate_f32(before_value, after_value, weight),
+        InterpolationClass::Circular => {
+            if !before_value.is_finite() || !after_value.is_finite() {
+                return f32::NAN;
+            }
+            let mean = circular_mean_deg(&[(before_value, 1.0 - weight), (after_value, weight)]);
+            if mean.is_nan() {
+                nearest()
+            } else {
+                mean
+            }
+        }
+        InterpolationClass::Categorical => nearest(),
+        InterpolationClass::Period => {
+            if weight <= 0.0 {
+                pick(before_value)
+            } else {
+                pick(after_value)
+            }
+        }
+    }
+}
+
+/// [`interpolate_parameter_f32`] over optional samples, as the position handler holds them:
+/// `None` is a step with no data. The result is `None` when a step the answer needs is missing
+/// (it is not silently replaced by the other step's value).
+pub fn interpolate_parameter_in_time(
+    parameter: &str,
+    before_value: Option<f32>,
+    after_value: Option<f32>,
+    weight: f64,
+) -> Option<f32> {
+    let value = interpolate_parameter_f32(
+        parameter,
+        before_value.unwrap_or(f32::NAN),
+        after_value.unwrap_or(f32::NAN),
+        weight,
+    );
+    value.is_finite().then_some(value)
+}
+
 /// Expand a datetime interval into a list of times at regular step intervals.
 ///
 /// Given a start time, end time, and step duration, this generates a list of
@@ -449,6 +624,60 @@ mod tests {
         assert_eq!(parse_iso8601_duration("PT"), Some(Duration::seconds(0)));
         // Non-numeric values
         assert_eq!(parse_iso8601_duration("PTxM"), None);
+    }
+
+    #[test]
+    fn test_interpolation_class_by_name() {
+        use InterpolationClass::*;
+        for (name, class) in [
+            ("TMP", Linear),
+            ("WIND", Linear),
+            ("GUST", Linear),
+            ("PRATE", Linear),
+            ("WEASD", Linear),
+            ("PRES", Linear),
+            ("WDIR", Circular),
+            ("wdir", Circular),
+            ("WVDIR", Circular),
+            ("DIRPW", Circular),
+            ("wind_direction", Circular),
+            ("mean_wave_direction", Circular),
+            ("PRECIP_FLAG", Categorical),
+            ("CSNOW", Categorical),
+            ("flight_category", Categorical),
+            ("APCP", Period),
+            ("APCP01", Period),
+            ("QPE_24H", Period),
+            ("POP06", Period),
+            ("PTSTM12", Period),
+            ("TMAX", Period),
+            ("MINRH", Period),
+            ("Qs_acc", Period),
+            ("Rainf_tavg", Period),
+        ] {
+            assert_eq!(interpolation_class(name), class, "{name}");
+        }
+    }
+
+    #[test]
+    fn test_circular_mean_deg() {
+        let near = |a: f32, b: f32| ((a - b + 540.0).rem_euclid(360.0) - 180.0).abs() < 0.01;
+        assert!(near(circular_mean_deg(&[(350.0, 0.5), (10.0, 0.5)]), 0.0));
+        assert!(near(circular_mean_deg(&[(10.0, 0.5), (350.0, 0.5)]), 0.0));
+        assert!(near(
+            circular_mean_deg(&[(170.0, 0.5), (190.0, 0.5)]),
+            180.0
+        ));
+        assert!(near(circular_mean_deg(&[(0.0, 0.5), (90.0, 0.5)]), 45.0));
+        assert!(near(circular_mean_deg(&[(270.0, 1.0), (10.0, 0.0)]), 270.0));
+        let v = circular_mean_deg(&[(359.9, 0.5), (0.1, 0.5)]);
+        assert!((0.0..360.0).contains(&v), "{v}");
+        // opposite directions have no mean; NaN in gives NaN out
+        assert!(circular_mean_deg(&[(90.0, 0.5), (270.0, 0.5)]).is_nan());
+        assert!(circular_mean_deg(&[(f32::NAN, 0.5), (270.0, 0.5)]).is_nan());
+        assert!(circular_mean_deg(&[]).is_nan());
+        // ... and the time interpolation then takes the nearer step
+        assert_eq!(interpolate_parameter_f32("WDIR", 90.0, 270.0, 0.5), 90.0);
     }
 
     #[test]
