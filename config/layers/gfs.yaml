@@ -83,7 +83,7 @@ layers:
       native: m/s
       display: m/s
     levels:
-      - value: "2 m above ground"
+      - value: "10 m above ground"
         default: true
       # Lower troposphere
       - value: "1000 mb"
@@ -110,7 +110,7 @@ layers:
       native: m/s
       display: m/s
     levels:
-      - value: "2 m above ground"
+      - value: "10 m above ground"
         default: true
       # Lower troposphere
       - value: "1000 mb"
@@ -148,7 +148,7 @@ layers:
     composite: true
     requires: [UGRD, VGRD]
     levels:
-      - value: "2 m above ground"
+      - value: "10 m above ground"
         default: true
       - value: "1000 mb"
       - value: "700 mb"
