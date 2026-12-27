@@ -96,7 +96,7 @@ impl BarbConfig {
                 .unwrap_or([0, 0, 0, 255]);
         }
         let kt = (speed_ms * KNOTS_PER_MS) as f32;
-        if !(kt > stops[0].0) {
+        if kt.is_nan() || kt <= stops[0].0 {
             return stops[0].1;
         }
         for pair in stops.windows(2) {
