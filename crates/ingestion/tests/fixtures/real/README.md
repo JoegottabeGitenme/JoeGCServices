@@ -29,6 +29,11 @@ What they establish (checked against `wgrib2` in
   accumulation `FICEAC` (0/1/228), `WIND` over the layer "surface - 610 m above ground" (a
   second fixed surface) and the snow level `SNOWLVL` (NCEP local 0/19/236) at "0 m above mean
   sea level".
+- `nbm_ptype_prob_8x8.grib2` (messages 76-79 of the same NBM file, cut to 8 x 8 points with
+  `-ijsmall_grib 1000:1007 800:807`): the four precipitation-type probabilities, `PTYPE`
+  (0/1/19), template 4.5, probability type 2, in file order `prob >=3 <4` (freezing rain),
+  `>=1 <2` (rain), `>=8 <9` (ice pellets), `>=5 <7` (snow); "6 hour fcst" (instantaneous);
+  values in percent (the full fields range 0-100: max 45.1, 100, 11.1, 100).
 
 - `hrrr_20261226_00z_f06_uv.grib2` (WX-002; messages 28, 29, 77, 78 of
   `hrrr.t00z.wrfsfcf06.grib2`): `UGRD`/`VGRD:850 mb` cut at 1780:1791, 1040:1049 (north-east

@@ -541,9 +541,7 @@ fn verif_nbm_filters_all_name_something_the_idx_can_contain() {
     // Not in THIS file (one f006 core file of the 06Z cycle) for reasons other than their
     // name: daily max/min fields exist only at certain hours, and the rest were not
     // verified against a real inventory by the audit or the fix (WX-110 log).
-    let not_judged_here = [
-        "PSNOW06", "PFZRA06", "LLWS", "CIN", "LI", "HAINES", "TMAX", "TMIN", "MAXRH", "MINRH",
-    ];
+    let not_judged_here = ["CIN", "LI", "HAINES", "TMAX", "TMIN", "MAXRH", "MINRH"];
     let never: Vec<String> = filters_of(&nbm)
         .iter()
         .filter(|f| !idx_params.contains(&f.parameter))

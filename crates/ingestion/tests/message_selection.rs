@@ -361,6 +361,93 @@ fn nbm_low_level_wind_shear_is_the_wind_over_the_surface_to_610_m_layer() {
     assert_eq!(name((103, 10), None), Some(("WIND".to_string(), None)));
 }
 
+/// WX-110. NBM's precipitation-type probabilities are four PTYPE (0/1/19) messages with a
+/// two-sided probability template (type 2, `prob >=5 <7` ...), instantaneous at the valid
+/// time. Each becomes its own honestly named parameter, in file order and reversed, and
+/// the real values are percentages.
+#[test]
+fn nbm_precipitation_type_probabilities_are_told_apart_by_their_range() {
+    set_config_dir();
+    let msgs = messages("nbm_ptype_prob_8x8.grib2");
+    assert_eq!(msgs.len(), 4);
+    let tables = build_tables_for_model("nbm-conus");
+    let filter = build_filter_for_model("nbm-conus").unwrap();
+
+    // (lower limit, upper limit) of each real message -> the name it must be stored under
+    let name_of = |limits: (f64, f64)| match limits {
+        (l, u) if (l, u) == (1.0, 2.0) => "PTYPE_RAIN",
+        (l, u) if (l, u) == (3.0, 4.0) => "PTYPE_FZRA",
+        (l, u) if (l, u) == (5.0, 7.0) => "PTYPE_SNOW",
+        (l, u) if (l, u) == (8.0, 9.0) => "PTYPE_ICEP",
+        other => panic!("unexpected limits {other:?}"),
+    };
+    for order in [msgs.clone(), msgs.iter().rev().cloned().collect()] {
+        let data = concat(&order);
+        let plan = plan_messages(data.clone(), tables.clone(), &filter);
+        assert_eq!(plan.chosen.len(), 4, "{:?}", plan.chosen);
+        let mut reader = Grib2Reader::new(data, tables.clone());
+        let mut ordinal = 0;
+        let mut seen = Vec::new();
+        while let Some(m) = reader.next_message().unwrap() {
+            let pd = &m.product_definition;
+            assert_eq!(
+                (
+                    m.indicator.discipline,
+                    pd.parameter_category,
+                    pd.parameter_number
+                ),
+                (0, 1, 19)
+            );
+            assert_eq!((pd.level_type, pd.second_level), (1, None));
+            assert!(pd.time_range.is_none(), "instantaneous, not a window");
+            assert_eq!(pd.lead_minutes, 360);
+            let ProductKind::Probability {
+                probability_type,
+                lower_limit,
+                upper_limit,
+            } = pd.product
+            else {
+                panic!("not a probability: {:?}", pd.product);
+            };
+            assert_eq!(probability_type, 2, "between the limits");
+            let planned = &plan.chosen[&ordinal];
+            assert_eq!(planned.param, name_of((lower_limit, upper_limit)));
+            assert_eq!(planned.units, "%");
+            assert_eq!(planned.level, None);
+            let range = planned.valid_range.expect("a valid range");
+            assert_eq!((range.min, range.max), (0.0, 100.0));
+            // real values of the cut-out: percentages
+            let values = m.unpack_data().unwrap();
+            assert_eq!(values.len(), 64);
+            assert!(
+                values.iter().all(|v| (0.0..=100.0).contains(v)),
+                "{values:?}"
+            );
+            seen.push(planned.param.clone());
+            ordinal += 1;
+        }
+        seen.sort();
+        assert_eq!(
+            seen,
+            ["PTYPE_FZRA", "PTYPE_ICEP", "PTYPE_RAIN", "PTYPE_SNOW"]
+        );
+    }
+
+    // the retired names are gone from every NBM model config
+    for model in ["nbm-conus", "nbm-alaska"] {
+        let text = std::fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../config/models")
+                .join(format!("{model}.yaml")),
+        )
+        .unwrap();
+        assert!(!text.contains("name: PSNOW06") && !text.contains("name: PFZRA06"));
+        for name in ["PTYPE_SNOW", "PTYPE_FZRA", "PTYPE_RAIN", "PTYPE_ICEP"] {
+            assert!(text.contains(&format!("name: {name}\n")), "{model}: {name}");
+        }
+    }
+}
+
 /// WX-112, WX-107 and WX-108 on five real GFS f006 messages: REFC and TCDC are level type 10
 /// in the file ("entire atmosphere"), PWAT is type 200 ("... considered as a single layer");
 /// TCDC comes twice (instantaneous and a 0-6 hour average) and the instantaneous one is kept;

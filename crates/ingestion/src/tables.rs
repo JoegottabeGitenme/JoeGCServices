@@ -1949,6 +1949,7 @@ parameters:
         assert!(with("time_range: { type: accumulation, window: bucket, hours: 6 }").is_ok());
         assert!(with("time_range: { type: instantaneous }").is_ok());
         assert!(with("product_kind: { type: probability, above: 0.254 }").is_ok());
+        assert!(with("product_kind: { type: probability, at_least: 5, below: 7 }").is_ok());
         assert!(with("product_kind: { type: percentile, value: 50 }").is_ok());
         for bad in [
             "time_range: { type: accumulated, hours: 6 }",
@@ -1960,6 +1961,9 @@ parameters:
             "time_range: { hours: 6 }",
             "product_kind: { type: probability }",
             "product_kind: { type: probability, above: 1, below: 2 }",
+            "product_kind: { type: probability, at_least: 1 }",
+            "product_kind: { type: probability, at_least: 2, below: 1 }",
+            "product_kind: { type: probability, above: 0, at_least: 1, below: 2 }",
             "product_kind: { type: prob, above: 1 }",
             "product_kind: { type: percentile }",
         ] {

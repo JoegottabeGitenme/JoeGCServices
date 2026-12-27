@@ -284,6 +284,9 @@ pub enum ProductSelector {
     ProbabilityAbove(f64),
     /// `product_kind: { type: probability, below: X }`
     ProbabilityBelow(f64),
+    /// `product_kind: { type: probability, at_least: A, below: B }`: the range `[A, B)`,
+    /// `prob >=A <B` in the index (NBM precipitation-type probabilities).
+    ProbabilityBetween(f64, f64),
     /// `product_kind: { type: percentile, value: N }`
     Percentile(u8),
     /// `product_kind: { type: ensemble_spread }`
@@ -312,6 +315,13 @@ impl ProductSelector {
                     below: Some(b),
                 },
             ) if near(b, t) => Some(0),
+            (
+                ProductSelector::ProbabilityBetween(lower, upper),
+                IdxProduct::Probability {
+                    above: Some(a),
+                    below: Some(b),
+                },
+            ) if near(a, lower) && near(b, upper) => Some(0),
             (ProductSelector::Percentile(want), IdxProduct::Percentile(got)) if want == got => {
                 Some(0)
             }
@@ -336,11 +346,15 @@ impl ProductSelector {
                 .filter(|v| *v <= 100)
                 .map(|v| Self::Percentile(v as u8))
                 .ok_or_else(|| anyhow!("percentile product_kind needs 'value' (0-100)")),
-            "probability" => match (number("above"), number("below")) {
-                (Some(t), None) => Ok(Self::ProbabilityAbove(t)),
-                (None, Some(t)) => Ok(Self::ProbabilityBelow(t)),
+            "probability" => match (number("above"), number("at_least"), number("below")) {
+                (Some(t), None, None) => Ok(Self::ProbabilityAbove(t)),
+                (None, None, Some(t)) => Ok(Self::ProbabilityBelow(t)),
+                (None, Some(lower), Some(upper)) if lower < upper => {
+                    Ok(Self::ProbabilityBetween(lower, upper))
+                }
                 _ => Err(anyhow!(
-                    "probability product_kind needs exactly one of 'above' or 'below'"
+                    "probability product_kind needs exactly one of 'above' or 'below', or \
+                     'at_least' with a larger 'below' (a range)"
                 )),
             },
             other => Err(anyhow!("unknown product_kind type '{other}'")),
@@ -1045,6 +1059,10 @@ mod tests {
 66:53232735:d=2026122600:WIND:surface - 610 m above ground:6 hour fcst:
 73:63201195:d=2026122600:APCP:surface:5-6 hour acc fcst:prob >0.254:prob fcst 255/255
 74:63971641:d=2026122600:APCP:surface:0-6 hour acc fcst:prob >0.254:prob fcst 255/255
+76:65394752:d=2026122600:PTYPE:surface:6 hour fcst:prob >=3 <4:prob fcst 1/1
+77:65884873:d=2026122600:PTYPE:surface:6 hour fcst:prob >=1 <2:prob fcst 1/1
+78:67180645:d=2026122600:PTYPE:surface:6 hour fcst:prob >=8 <9:prob fcst 1/1
+79:67655366:d=2026122600:PTYPE:surface:6 hour fcst:prob >=5 <7:prob fcst 1/1
 80:68799122:d=2026122600:TSTM:surface:5-6 hour acc fcst:probability forecast
 81:69284330:d=2026122600:TSTM:surface:3-6 hour acc fcst:probability forecast
 82:69809981:d=2026122600:TSTM:surface:0-6 hour acc fcst:probability forecast
@@ -1294,6 +1312,34 @@ mod tests {
         assert_eq!(pick("WIND"), [206]);
         // WX-120: low-level wind shear = WIND over the layer, not the 10 m wind
         assert_eq!(pick("LLWS"), [66]);
+        // WX-110: precipitation-type probabilities, one two-sided range each
+        assert_eq!(pick("PTYPE_FZRA"), [76], "prob >=3 <4");
+        assert_eq!(pick("PTYPE_RAIN"), [77], "prob >=1 <2");
+        assert_eq!(pick("PTYPE_ICEP"), [78], "prob >=8 <9");
+        assert_eq!(pick("PTYPE_SNOW"), [79], "prob >=5 <7");
+        // a one-sided selector never takes a two-sided line, nor the other way round
+        let ptype = |kind: &str| {
+            let kind: serde_yaml::Value = serde_yaml::from_str(kind).unwrap();
+            let f = ParamFilter::for_parameter("X", Some("PTYPE"), "surface", None, Some(&kind))
+                .unwrap();
+            selected(NBM_CONUS_F006, &[f])
+        };
+        assert_eq!(ptype("{ type: probability, above: 5 }"), [] as [u32; 0]);
+        assert_eq!(ptype("{ type: probability, below: 7 }"), [] as [u32; 0]);
+        assert_eq!(
+            ptype("{ type: probability, at_least: 5, below: 6 }"),
+            [] as [u32; 0]
+        );
+        assert_eq!(ptype("{ type: probability, at_least: 5, below: 7 }"), [79]);
+        for bad in [
+            "{ type: probability, at_least: 5 }",
+            "{ type: probability, at_least: 7, below: 5 }",
+            "{ type: probability, above: 5, below: 7 }",
+            "{ type: probability, above: 1, at_least: 5, below: 7 }",
+        ] {
+            let kind: serde_yaml::Value = serde_yaml::from_str(bad).unwrap();
+            assert!(ProductSelector::from_yaml(&kind).is_err(), "{bad}");
+        }
         assert_eq!(pick("VIS"), [192]);
         assert_eq!(pick("TCDC"), [96], "NBM total cloud cover is at 'surface'");
         // ceiling vs lowest cloud base: both are CEIL in the index, at different levels

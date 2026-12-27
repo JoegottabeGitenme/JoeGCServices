@@ -369,16 +369,77 @@ parameters:
     conversion: m_to_in
     valid_range: [0, 3]
 
-  - name: PSNOW06
-    description: "6-Hour Probability of Snow"
+  # Precipitation-type probabilities (they replace PSNOW06, which named GRIB2 code 0/1/37
+  # as a 6 h window; NBM publishes neither). PTYPE = 0/1/19 with probability template 4.5,
+  # probability type 2: prob >=1 <2 rain, >=3 <4 freezing rain, >=5 <7 snow, >=8 <9 ice
+  # pellets; instantaneous at the valid time, 0-100 %. Identity verified with wgrib2 on the
+  # real CONUS messages; the Alaska 2026-12-26 00Z f006 .idx lists the same four lines
+  # (the Alaska messages themselves were not decoded).
+  - name: PTYPE_SNOW
+    idx_name: PTYPE
+    description: "Probability of precipitation type at the valid time: snow"
     grib2:
       discipline: 0
       category: 1
-      number: 37
+      number: 19
     downsample: mean
     time_range:
-      type: accumulation
-      hours: 6
+      type: instantaneous
+    product_kind: { type: probability, at_least: 5, below: 7 }
+    levels:
+      - type: surface
+        level_code: 1
+        display: "surface"
+    units: "%"
+    valid_range: [0, 100]
+
+  - name: PTYPE_FZRA
+    idx_name: PTYPE
+    description: "Probability of precipitation type at the valid time: freezing rain"
+    grib2:
+      discipline: 0
+      category: 1
+      number: 19
+    downsample: mean
+    time_range:
+      type: instantaneous
+    product_kind: { type: probability, at_least: 3, below: 4 }
+    levels:
+      - type: surface
+        level_code: 1
+        display: "surface"
+    units: "%"
+    valid_range: [0, 100]
+
+  - name: PTYPE_RAIN
+    idx_name: PTYPE
+    description: "Probability of precipitation type at the valid time: rain"
+    grib2:
+      discipline: 0
+      category: 1
+      number: 19
+    downsample: mean
+    time_range:
+      type: instantaneous
+    product_kind: { type: probability, at_least: 1, below: 2 }
+    levels:
+      - type: surface
+        level_code: 1
+        display: "surface"
+    units: "%"
+    valid_range: [0, 100]
+
+  - name: PTYPE_ICEP
+    idx_name: PTYPE
+    description: "Probability of precipitation type at the valid time: ice pellets"
+    grib2:
+      discipline: 0
+      category: 1
+      number: 19
+    downsample: mean
+    time_range:
+      type: instantaneous
+    product_kind: { type: probability, at_least: 8, below: 9 }
     levels:
       - type: surface
         level_code: 1
