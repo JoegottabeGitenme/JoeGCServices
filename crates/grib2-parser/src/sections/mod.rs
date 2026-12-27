@@ -156,6 +156,17 @@ impl StatisticalRange {
     }
 }
 
+/// A fixed surface of Section 4 (Code Table 4.5 type, scale factor, scaled value).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FixedSurface {
+    pub level_type: u8,
+    pub scale_factor: i8,
+    /// Scaled value as encoded.
+    pub raw_value: u32,
+    /// Physical value, `raw_value / 10^scale_factor`; NaN when missing.
+    pub value: f64,
+}
+
 /// Section 4: Product Definition Section
 #[derive(Debug, Clone, Default)]
 pub struct ProductDefinition {
@@ -169,7 +180,19 @@ pub struct ProductDefinition {
     pub parameter_number: u8,
     pub parameter_short_name: String,
     pub level_type: u8,
+    /// Scaled value of the first fixed surface AS ENCODED (octets 25-28), without the scale
+    /// factor applied. This integer is what model configs and level descriptions are keyed
+    /// by; it equals the physical value whenever the scale factor is 0 (pressure in Pa,
+    /// height in m). GFS/HRRR soil depths are encoded with scale factor 2, so 0.1 m is 10.
     pub level_value: u32,
+    /// Scale factor of the first fixed surface (octet 24).
+    pub level_scale_factor: i8,
+    /// Physical value of the first fixed surface: `level_value / 10^level_scale_factor`
+    /// (0.995 for sigma level (3, 995), 0.1 for a soil depth (2, 10)). NaN when missing.
+    pub level_value_scaled: f64,
+    /// Second fixed surface: `Some` for a LAYER between two surfaces, `None` for a level.
+    /// "3000-0 m above ground" and "3000 m above ground" differ only here.
+    pub second_level: Option<FixedSurface>,
     pub level_description: String,
     /// Whole hours of the forecast lead time (`lead_minutes / 60`).
     pub forecast_hour: u32,
@@ -669,27 +692,28 @@ pub fn parse_product_definition_at(
     let forecast_hour = lead_minutes / 60;
 
     let level_type = section_data.get(22).copied().unwrap_or(1);
-    let scale_factor = section_data.get(23).copied().unwrap_or(0) as i8;
-    let scaled_value = if section_data.len() >= 28 {
-        u32::from_be_bytes([
-            section_data[24],
-            section_data[25],
-            section_data[26],
-            section_data[27],
-        ])
-    } else {
-        0
-    };
+    let level_scale_byte = section_data.get(23).copied().unwrap_or(0);
+    let level_bytes: [u8; 4] = section_data
+        .get(24..28)
+        .and_then(|b| b.try_into().ok())
+        .unwrap_or([0; 4]);
+    // The scaled value AS ENCODED. Model configs name levels by this integer (GFS soil
+    // depths are scale 2 / value 10 = 0.1 m and configured as `value: 10`), so it stays the
+    // identity of the level; the physical value is `level_value_scaled`.
+    let level_value = u32::from_be_bytes(level_bytes);
+    let level_scale_factor = sign_magnitude_i8(level_scale_byte);
+    let level_value_scaled = scaled_value(level_scale_byte, level_bytes);
 
-    // Apply scale factor: actual_value = scaled_value / (10^scale_factor)
-    // For heights in meters, scale_factor is typically 0, so level_value = scaled_value
-    let level_value = if scale_factor == 0 {
-        scaled_value
-    } else {
-        // For non-zero scale factors, we'd need to compute 10^scale_factor
-        // For now, just use the scaled value as-is since most levels use scale_factor=0
-        scaled_value
-    };
+    // Second fixed surface (octets 29-34): present for a LAYER ("3000-0 m above ground",
+    // "0-0.1 m below ground", "surface - 610 m above ground"); type 255 = none.
+    let second_level = section_data.get(28..34).and_then(|b| {
+        (b[0] != 255).then(|| FixedSurface {
+            level_type: b[0],
+            scale_factor: sign_magnitude_i8(b[1]),
+            raw_value: u32::from_be_bytes([b[2], b[3], b[4], b[5]]),
+            value: scaled_value(b[1], [b[2], b[3], b[4], b[5]]),
+        })
+    });
 
     let parameter_short_name =
         tables.get_parameter_name(discipline, parameter_category, parameter_number);
@@ -704,10 +728,23 @@ pub fn parse_product_definition_at(
         parameter_short_name,
         level_type,
         level_value,
+        level_scale_factor,
+        level_value_scaled,
+        second_level,
         level_description,
         forecast_hour,
         lead_minutes,
     })
+}
+
+/// A GRIB2 one-octet sign-magnitude integer (scale factors).
+fn sign_magnitude_i8(byte: u8) -> i8 {
+    let magnitude = (byte & 0x7F) as i8;
+    if byte & 0x80 != 0 {
+        -magnitude
+    } else {
+        magnitude
+    }
 }
 
 /// A GRIB2 scaled value (1-octet scale factor, 4-octet value, both sign-magnitude): value /

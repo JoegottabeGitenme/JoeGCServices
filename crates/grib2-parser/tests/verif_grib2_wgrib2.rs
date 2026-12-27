@@ -386,6 +386,14 @@ fn fixtures_identity_level_time_grid_match_wgrib2() {
                     }
                 }
             }
+            // second fixed surface: a layer or none, on every real fixture message
+            let second = pd.second_level.map(|s| s.level_type).unwrap_or(255);
+            if second != w.lvl2_type {
+                bad.push(format!(
+                    "{l}: second surface type {second} != {}",
+                    w.lvl2_type
+                ));
+            }
             if ts(m.identification.reference_time) != w.ref_time {
                 bad.push(format!(
                     "{l}: reference time {} != {}",
@@ -1024,9 +1032,11 @@ fn plain_levels_match_wgrib2() {
     report(bad);
 }
 
-/// F-GRIB-10. The scale factor of the first fixed surface (octet 24) is read and then
-/// ignored: `level_value` is the raw scaled integer. Any level that is not a whole number
-/// of its unit (sigma 0.995, 0.1 m below ground, 0.4 mb, 0.5 PVU ...) gets a wrong value.
+/// F-GRIB-10. The scale factor of the first fixed surface (octet 24) was read and then
+/// ignored, so the physical value of any level that is not a whole number of its unit
+/// (sigma 0.995, 0.1 m below ground, 2e-6 PVU ...) was not available. `level_value_scaled`
+/// is that value; `level_value` stays the scaled integer as encoded, because model configs
+/// name levels by it (the audit's version of this test compared `level_value`).
 #[test]
 fn finding_level_scale_factor_is_ignored() {
     if !have_wgrib2() {
@@ -1034,58 +1044,72 @@ fn finding_level_scale_factor_is_ignored() {
     }
     let seed = wave_small();
     let mut bad = Vec::new();
-    for (name, lvl1) in [
+    for (name, lvl1, raw, factor) in [
         // (type, missing?, scale factor, scaled value) exactly as NCEP encodes them
-        ("l_sigma995.grib2", "(104,0,3,995)"), // 0.995 sigma level (GFS)
-        ("l_dbl_0p1.grib2", "(106,0,1,1)"),    // 0.1 m below ground (GFS/HRRR soil)
-        ("l_0p4mb.grib2", "(100,0,0,40)"),     // 0.4 mb = 40 Pa: scale 0, fine
-        ("l_pv.grib2", "(109,0,9,2000)"),      // 2e-06 PV surface (GFS dynamic tropopause)
-        ("l_1p5m.grib2", "(103,0,1,15)"),      // 1.5 m above ground (UKMO/ECMWF style)
+        ("l_sigma995.grib2", "(104,0,3,995)", 995u32, 3i8), // 0.995 sigma level (GFS)
+        ("l_dbl_0p1.grib2", "(106,0,1,1)", 1, 1),           // 0.1 m below ground (GFS/HRRR soil)
+        ("l_0p4mb.grib2", "(100,0,0,40)", 40, 0),           // 0.4 mb = 40 Pa: scale 0, fine
+        ("l_pv.grib2", "(109,0,9,2000)", 2000, 9), // 2e-06 PV surface (GFS dynamic tropopause)
+        ("l_1p5m.grib2", "(103,0,1,15)", 15, 1),   // 1.5 m above ground (UKMO/ECMWF style)
     ] {
         let f = derive(name, &seed, &["-set_lvl1", lvl1], true);
         let pd = &read_all(&f)[0].product_definition;
         let w = &inventory(&f)[0];
         let want = w.lvl1_value.unwrap();
-        if (pd.level_value as f64 - want).abs() > 1e-9 * want.abs().max(1.0) {
+        if (pd.level_value_scaled - want).abs() > 1e-9 * want.abs().max(1.0) {
             bad.push(format!(
-                "{name}: lvl1={lvl1} is {want} per wgrib2 ('{}'), parser level_value = {}",
+                "{name}: lvl1={lvl1} is {want} per wgrib2 ('{}'), parser level_value_scaled = {}",
                 wg(&[p(&f), "-lev"]).trim(),
-                pd.level_value
+                pd.level_value_scaled
+            ));
+        }
+        if (pd.level_value, pd.level_scale_factor) != (raw, factor) {
+            bad.push(format!(
+                "{name}: encoded (value, scale factor) {:?} != {:?}",
+                (pd.level_value, pd.level_scale_factor),
+                (raw, factor)
             ));
         }
     }
     report(bad);
 }
 
-/// F-GRIB-10. The second fixed surface (octets 29-34) is never read, so a LAYER is
+/// F-GRIB-10. The second fixed surface (octets 29-34) was never read, so a LAYER was
 /// indistinguishable from the LEVEL at its first surface: "3000-0 m above ground" (storm
 /// relative helicity layer) == "3000 m above ground", "0-0.1 m below ground" == "0 m below
-/// ground" == "0-2 m below ground", "180-0 mb above ground" == "180 mb above ground".
+/// ground" == "0-2 m below ground". `second_level` now tells them apart and equals wgrib2's
+/// lvl2. (The audit's version compared `level_description`. That text is the catalog's
+/// level name, keyed by the first surface in the model configs - GFS soil layers are stored
+/// as "0 cm below ground", "10 cm below ground" - and is deliberately unchanged.)
 #[test]
 fn finding_layers_are_indistinguishable_from_levels() {
     if !have_wgrib2() {
         return;
     }
     let seed = wave_small();
-    let tables = {
-        let mut t = Grib2Tables::new();
-        t.add_level(
-            103,
-            grib2_parser::LevelDescription::Template("{value} m above ground".into()),
-        );
-        t.add_level(
-            106,
-            grib2_parser::LevelDescription::Template("{value} m below ground".into()),
-        );
-        Arc::new(t)
-    };
-    let describe = |name: &str, lev: &str| -> (String, String) {
+    type Identity = (u8, u32, Option<(u8, f64)>);
+    let describe = |name: &str, lev: &str| -> (Identity, String, Vec<String>) {
         let f = derive(name, &seed, &["-set_lev", lev], true);
-        let mut r = Grib2Reader::new(Bytes::from(std::fs::read(&f).unwrap()), tables.clone());
-        let m = r.next_message().unwrap().unwrap();
+        let pd = read_all(&f).remove(0).product_definition;
+        let w = &inventory(&f)[0];
+        let second = pd.second_level.map(|s| (s.level_type, s.value));
+        let mut bad = Vec::new();
+        let want = (w.lvl2_type != 255).then(|| (w.lvl2_type, w.lvl2_value.unwrap_or(f64::NAN)));
+        let same = match (second, want) {
+            (None, None) => true,
+            // (wgrib2 -set_lev encodes 0.1 as the float 0.1f: 1000000015 / 10^10)
+            (Some((t, v)), Some((wt, wv))) => t == wt && (v - wv).abs() <= 1e-6 * wv.abs().max(1.0),
+            _ => false,
+        };
+        if !same {
+            bad.push(format!(
+                "{name} ('{lev}'): second surface {second:?}, wgrib2 {want:?}"
+            ));
+        }
         (
-            m.product_definition.level_description.clone(),
+            (pd.level_type, pd.level_value, second),
             wg(&[p(&f), "-lev"]).trim().to_string(),
+            bad,
         )
     };
     let mut bad = Vec::new();
@@ -1099,12 +1123,14 @@ fn finding_layers_are_indistinguishable_from_levels() {
             ("l_0_2.grib2", "0-2 m below ground"),
         ),
     ] {
-        let (ours_a, w_a) = describe(a.0, a.1);
-        let (ours_b, w_b) = describe(b.0, b.1);
+        let (ours_a, w_a, bad_a) = describe(a.0, a.1);
+        let (ours_b, w_b, bad_b) = describe(b.0, b.1);
+        bad.extend(bad_a);
+        bad.extend(bad_b);
         assert_ne!(w_a, w_b, "wgrib2 must tell them apart");
         if ours_a == ours_b {
             bad.push(format!(
-                "wgrib2 '{w_a}' and '{w_b}' are both described as '{ours_a}' by the parser"
+                "wgrib2 '{w_a}' and '{w_b}' are both {ours_a:?} for the parser"
             ));
         }
     }

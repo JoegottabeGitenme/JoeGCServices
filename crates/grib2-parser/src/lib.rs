@@ -55,7 +55,7 @@ pub mod tables;
 pub mod unpacking;
 
 pub use ndfd::{strip_wmo_headers, NdfdReader};
-pub use sections::{ProductKind, StatisticalRange};
+pub use sections::{FixedSurface, ProductKind, StatisticalRange};
 pub use tables::{Grib2Tables, LevelDescription};
 pub use unpacking::unpack_simple;
 
