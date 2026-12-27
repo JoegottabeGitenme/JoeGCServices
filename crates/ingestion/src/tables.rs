@@ -389,13 +389,19 @@ pub fn build_tables_from_configs() -> Arc<Grib2Tables> {
     // Track seen parameters to avoid duplicates
     let mut seen_params: HashMap<(u8, u8, u8), String> = HashMap::new();
     let mut seen_levels: HashMap<u8, LevelDescription> = HashMap::new();
+    let mut seen_level_values: HashMap<(u8, u32), String> = HashMap::new();
 
     // Read all model YAML files
     if let Ok(entries) = fs::read_dir(models_dir) {
         for entry in entries.flatten() {
             let path = entry.path();
             if path.extension().and_then(|s| s.to_str()) == Some("yaml") {
-                if let Err(e) = load_model_config(&path, &mut seen_params, &mut seen_levels) {
+                if let Err(e) = load_model_config(
+                    &path,
+                    &mut seen_params,
+                    &mut seen_levels,
+                    &mut seen_level_values,
+                ) {
                     warn!(path = ?path, error = %e, "Failed to load model config");
                 }
             }
@@ -409,6 +415,9 @@ pub fn build_tables_from_configs() -> Arc<Grib2Tables> {
     for (level_type, description) in seen_levels {
         tables.add_level(level_type, description);
     }
+    for ((level_type, value), description) in seen_level_values {
+        tables.add_level_value(level_type, value, description);
+    }
 
     debug!(
         parameters = tables.parameter_count(),
@@ -420,10 +429,19 @@ pub fn build_tables_from_configs() -> Arc<Grib2Tables> {
 }
 
 /// Load parameter and level mappings from a single model config file.
+///
+/// Level descriptions are collected two ways:
+/// - `level_values`: one text per (level code, value) for every entry that names its value(s).
+///   This is what labels an ingested message, so `UGRD` at 103/10 is "10 m above ground" even
+///   though `TMP` at 103/2 ("2 m above ground") comes first in the file.
+/// - `levels`: one text per level code, for messages whose value has no entry of its own. Only a
+///   `{value}` template or the display of an entry WITHOUT a value may serve a whole level
+///   type; a literal such as "2 m above ground" describes that one value and nothing else.
 fn load_model_config(
     path: &Path,
     params: &mut HashMap<(u8, u8, u8), String>,
     levels: &mut HashMap<u8, LevelDescription>,
+    level_values: &mut HashMap<(u8, u32), String>,
 ) -> anyhow::Result<()> {
     let contents = fs::read_to_string(path)?;
     let yaml: serde_yaml::Value = serde_yaml::from_str(&contents)?;
@@ -468,24 +486,40 @@ fn load_model_config(
                     if let Some(level_code) = level.get("level_code").and_then(|v| v.as_u64()) {
                         let level_code = level_code as u8;
 
-                        // Skip if already defined
-                        if levels.contains_key(&level_code) {
-                            continue;
-                        }
-
                         // Get display text - check both "display" and "display_template" fields
                         let display_text = level
                             .get("display")
                             .and_then(|d| d.as_str())
                             .or_else(|| level.get("display_template").and_then(|d| d.as_str()));
+                        let Some(display) = display_text else {
+                            continue;
+                        };
 
-                        if let Some(display) = display_text {
-                            // Check for any template placeholder ({value}, {value_mb}, etc.)
-                            let description = if display.contains("{value") {
-                                LevelDescription::Template(display.to_string())
-                            } else {
-                                LevelDescription::Static(display.to_string())
-                            };
+                        // Check for any template placeholder ({value}, {value_mb}, etc.)
+                        let is_template = display.contains("{value");
+                        let description = if is_template {
+                            LevelDescription::Template(display.to_string())
+                        } else {
+                            LevelDescription::Static(display.to_string())
+                        };
+
+                        // The value(s) this entry is about, read exactly as the ingestion
+                        // filter reads them.
+                        let mut values: Vec<u32> = Vec::new();
+                        if let Some(v) = level.get("value").and_then(|v| v.as_u64()) {
+                            values.push(v as u32);
+                        } else if let Some(vs) = level.get("values").and_then(|v| v.as_sequence()) {
+                            values.extend(vs.iter().filter_map(|v| v.as_u64()).map(|v| v as u32));
+                        }
+                        for value in &values {
+                            // First entry for a (code, value) wins
+                            level_values
+                                .entry((level_code, *value))
+                                .or_insert_with(|| description.format(*value));
+                        }
+
+                        // Per-code description: first eligible entry wins
+                        if (is_template || values.is_empty()) && !levels.contains_key(&level_code) {
                             levels.insert(level_code, description);
                         }
                     }
@@ -514,8 +548,9 @@ pub fn build_tables_for_model(model: &str) -> Arc<Grib2Tables> {
 
     let mut params = HashMap::new();
     let mut levels = HashMap::new();
+    let mut level_values = HashMap::new();
 
-    if let Err(e) = load_model_config(&config_path, &mut params, &mut levels) {
+    if let Err(e) = load_model_config(&config_path, &mut params, &mut levels, &mut level_values) {
         warn!(model = %model, error = %e, "Failed to load model config");
         return Arc::new(tables);
     }
@@ -525,6 +560,9 @@ pub fn build_tables_for_model(model: &str) -> Arc<Grib2Tables> {
     }
     for (level_type, description) in levels {
         tables.add_level(level_type, description);
+    }
+    for ((level_type, value), description) in level_values {
+        tables.add_level_value(level_type, value, description);
     }
 
     debug!(
@@ -567,7 +605,13 @@ parameters:
         create_test_config(dir.path(), "qpe", config);
         let mut params = HashMap::new();
         let mut levels = HashMap::new();
-        load_model_config(&dir.path().join("qpe.yaml"), &mut params, &mut levels).unwrap();
+        load_model_config(
+            &dir.path().join("qpe.yaml"),
+            &mut params,
+            &mut levels,
+            &mut HashMap::new(),
+        )
+        .unwrap();
         assert_eq!(
             params.get(&(209, 6, 37)).map(String::as_str),
             Some("QPE_01H")
@@ -618,7 +662,13 @@ parameters:
 
         let mut params = HashMap::new();
         let mut levels = HashMap::new();
-        load_model_config(&dir.path().join("test.yaml"), &mut params, &mut levels).unwrap();
+        load_model_config(
+            &dir.path().join("test.yaml"),
+            &mut params,
+            &mut levels,
+            &mut HashMap::new(),
+        )
+        .unwrap();
 
         // Check parameters
         assert_eq!(params.get(&(0, 0, 0)), Some(&"TMP".to_string()));
@@ -651,7 +701,13 @@ parameters:
 
         let mut params = HashMap::new();
         let mut levels = HashMap::new();
-        load_model_config(&dir.path().join("test.yaml"), &mut params, &mut levels).unwrap();
+        load_model_config(
+            &dir.path().join("test.yaml"),
+            &mut params,
+            &mut levels,
+            &mut HashMap::new(),
+        )
+        .unwrap();
 
         // Static level
         match levels.get(&1) {
@@ -686,7 +742,13 @@ parameters:
 
         let mut params = HashMap::new();
         let mut levels = HashMap::new();
-        load_model_config(&dir.path().join("test.yaml"), &mut params, &mut levels).unwrap();
+        load_model_config(
+            &dir.path().join("test.yaml"),
+            &mut params,
+            &mut levels,
+            &mut HashMap::new(),
+        )
+        .unwrap();
 
         // Parameter should not be added without grib2 section
         assert!(params.is_empty());
@@ -718,7 +780,13 @@ parameters:
 
         let mut params = HashMap::new();
         let mut levels = HashMap::new();
-        load_model_config(&dir.path().join("test.yaml"), &mut params, &mut levels).unwrap();
+        load_model_config(
+            &dir.path().join("test.yaml"),
+            &mut params,
+            &mut levels,
+            &mut HashMap::new(),
+        )
+        .unwrap();
 
         // First entry should win
         assert_eq!(params.get(&(0, 0, 0)), Some(&"FIRST".to_string()));
@@ -1258,6 +1326,7 @@ mod integration_tests {
             &real_models_dir().join(format!("{model}.yaml")),
             &mut params,
             &mut levels,
+            &mut HashMap::new(),
         )
         .unwrap();
         (params, levels)
@@ -1667,7 +1736,16 @@ parameters:
 
     /// Tables for `model` from its real config, as `build_tables_for_model` makes them.
     fn real_grib2_tables(model: &str) -> Arc<Grib2Tables> {
-        let (params, levels) = real_tables(model);
+        let mut params = HashMap::new();
+        let mut levels = HashMap::new();
+        let mut level_values = HashMap::new();
+        load_model_config(
+            &real_models_dir().join(format!("{model}.yaml")),
+            &mut params,
+            &mut levels,
+            &mut level_values,
+        )
+        .unwrap();
         let mut tables = Grib2Tables::new();
         for ((d, c, n), name) in params {
             tables.add_parameter(d, c, n, name);
@@ -1675,7 +1753,77 @@ parameters:
         for (level_type, description) in levels {
             tables.add_level(level_type, description);
         }
+        for ((level_type, value), description) in level_values {
+            tables.add_level_value(level_type, value, description);
+        }
         Arc::new(tables)
+    }
+
+    #[test]
+    fn ten_metre_wind_is_labelled_ten_metres_in_every_model() {
+        // WX-107: GFS and NDFD listed "2 m above ground" first for level code 103 and every
+        // 103 message, the 10 m wind included, was stored under that text.
+        let gfs = real_grib2_tables("gfs");
+        assert_eq!(gfs.get_level_description(103, 2), "2 m above ground");
+        assert_eq!(gfs.get_level_description(103, 10), "10 m above ground");
+        assert_eq!(gfs.get_level_description(100, 50000), "500 mb");
+        assert_eq!(gfs.get_level_description(1, 0), "surface");
+        let ndfd = real_grib2_tables("ndfd");
+        assert_eq!(ndfd.get_level_description(103, 10), "10 m above ground");
+        assert_eq!(ndfd.get_level_description(103, 2), "2 m above ground");
+        let hrrr = real_grib2_tables("hrrr");
+        assert_eq!(hrrr.get_level_description(103, 10), "10 m above ground");
+        assert_eq!(hrrr.get_level_description(103, 2), "2 m above ground");
+        // The NBM low-level wind shear layer keeps its own name
+        let nbm = real_grib2_tables("nbm-conus");
+        assert_eq!(nbm.get_level_description(103, 610), "0-2000 ft AGL");
+        assert_eq!(nbm.get_level_description(103, 10), "10 m above ground");
+    }
+
+    #[test]
+    fn a_literal_display_with_a_value_never_describes_another_value() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = r#"
+parameters:
+  - name: TMP
+    grib2: { discipline: 0, category: 0, number: 0 }
+    levels:
+      - { level_code: 103, value: 2, display: "2 m above ground" }
+      - { level_code: 1, display: "surface" }
+  - name: UGRD
+    grib2: { discipline: 0, category: 2, number: 2 }
+    levels:
+      - { level_code: 103, value: 10, display: "10 m above ground" }
+      - { level_code: 100, values: [85000, 50000], display_template: "{value_mb} mb" }
+"#;
+        fs::write(dir.path().join("m.yaml"), config).unwrap();
+        let mut params = HashMap::new();
+        let mut levels = HashMap::new();
+        let mut level_values = HashMap::new();
+        load_model_config(
+            &dir.path().join("m.yaml"),
+            &mut params,
+            &mut levels,
+            &mut level_values,
+        )
+        .unwrap();
+        assert_eq!(
+            level_values.get(&(103, 2)).map(String::as_str),
+            Some("2 m above ground")
+        );
+        assert_eq!(
+            level_values.get(&(103, 10)).map(String::as_str),
+            Some("10 m above ground")
+        );
+        assert_eq!(
+            level_values.get(&(100, 85000)).map(String::as_str),
+            Some("850 mb")
+        );
+        assert!(
+            !levels.contains_key(&103),
+            "a literal naming one value is not a description of level type 103"
+        );
+        assert!(levels.contains_key(&1) && levels.contains_key(&100));
     }
 
     /// The one message of a small fixture, read with the real config's tables.
