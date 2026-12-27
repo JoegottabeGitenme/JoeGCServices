@@ -618,6 +618,15 @@ async fn radius_query(
     let is_multi_z = z_values.as_ref().map(|v| v.len() > 1).unwrap_or(false);
     let z_val = z_values.as_ref().and_then(|v| v.first().copied());
 
+    // One instant and one level per response: the rest was never read, only listed
+    if let Some(why) = super::single_slice_only(
+        "radius",
+        time_strings.len(),
+        z_values.as_ref().map_or(1, Vec::len),
+    ) {
+        return error_response(StatusCode::BAD_REQUEST, ExceptionResponse::bad_request(why));
+    }
+
     // Parse time strings to DateTime<Utc>
     let parsed_times: Vec<DateTime<Utc>> = time_strings
         .iter()

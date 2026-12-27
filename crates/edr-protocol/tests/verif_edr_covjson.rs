@@ -618,19 +618,20 @@ fn f_edr_07_t_and_z_axes_are_referenced() {
     assert!(bad.is_empty(), "\n  {}", bad.join("\n  "));
 }
 
-/// /area and /radius put EVERY requested instant (and every requested level) on the domain's
-/// t (z) axis but read and return the first one only, as a [y, x] array
-/// (area.rs:834 `query_time = parsed_times.first()`, :1058-1069, :1159).
+/// /area and /radius used to put EVERY requested instant (and every requested level) on the
+/// domain's t (z) axis while reading and returning the first one only, as a [y, x] array.
+///
+/// WX-065: the handlers now refuse several instants / levels for these queries with a 400
+/// (`edr_api::handlers::single_slice_only`, tested in edr-api) and write on `t` the valid time
+/// of the one dataset they read (WX-066). So the document a client can get has at most one `t`
+/// and one `z`; this test builds exactly those and checks them against 9.11. (It used to build
+/// the three-instant / two-level documents the handlers no longer produce.)
 #[test]
 fn f_edr_02_area_with_several_times_or_levels_is_a_consistent_coverage() {
     let mut bad = Vec::new();
     let v = emit(
-        "f02_area_three_times",
-        &area_grid(
-            Some(vec![T0.into(), T1.into(), T2.into()]),
-            None,
-            OutputCrs::Crs84,
-        ),
+        "f02_area_one_time",
+        &area_grid(Some(vec![T0.into()]), None, OutputCrs::Crs84),
     );
     bad.extend(
         document_violations(&v)
@@ -638,13 +639,10 @@ fn f_edr_02_area_with_several_times_or_levels_is_a_consistent_coverage() {
             .filter(|m| m.contains("NdArray axis"))
             .map(|m| format!("area datetime=T0/T2: {m}")),
     );
+    assert_eq!(v["domain"]["axes"]["t"]["values"], json!([T0]));
     let v = emit(
-        "f02_area_two_levels",
-        &area_grid(
-            Some(vec![T0.into()]),
-            Some(vec![850.0, 700.0]),
-            OutputCrs::Crs84,
-        ),
+        "f02_area_one_level",
+        &area_grid(Some(vec![T0.into()]), Some(vec![850.0]), OutputCrs::Crs84),
     );
     bad.extend(
         document_violations(&v)
@@ -652,10 +650,8 @@ fn f_edr_02_area_with_several_times_or_levels_is_a_consistent_coverage() {
             .filter(|m| m.contains("NdArray axis"))
             .map(|m| format!("area z=850,700: {m}")),
     );
-    let v = emit(
-        "f02_radius_three_times",
-        &radius_grid(Some(vec![T0.into(), T1.into(), T2.into()])),
-    );
+    assert_eq!(v["domain"]["axes"]["z"]["values"], json!([850.0]));
+    let v = emit("f02_radius_one_time", &radius_grid(Some(vec![T0.into()])));
     bad.extend(
         document_violations(&v)
             .into_iter()

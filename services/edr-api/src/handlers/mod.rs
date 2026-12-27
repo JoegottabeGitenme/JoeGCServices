@@ -256,6 +256,32 @@ pub(crate) fn rfc3339_z(time: chrono::DateTime<chrono::Utc>) -> String {
     time.format("%Y-%m-%dT%H:%M:%SZ").to_string()
 }
 
+/// Why a grid query (/area, /radius, /cube) cannot answer `instants` instants and `levels`
+/// levels in one response, or `None` when it can.
+///
+/// These handlers read ONE dataset per parameter and return a `[y, x]` array. A `datetime`
+/// list or interval, or several `z` levels, used to be put on the domain's `t` / `z` axis in
+/// full while only the first was read: invalid CoverageJSON (a multi-valued axis that is not
+/// an NdArray axis) that told the client N slices exist. Until the full `[t, z, y, x]` array
+/// is implemented the combination is refused (400), as /trajectory already refuses several
+/// instants, rather than silently reduced to the first.
+pub fn single_slice_only(query: &str, instants: usize, levels: usize) -> Option<String> {
+    if instants > 1 {
+        return Some(format!(
+            "A {query} query returns one instant per request, but datetime selects {instants}. \
+             Give a single instant (one request per instant), or use the position query for a \
+             time series at a point."
+        ));
+    }
+    if levels > 1 {
+        return Some(format!(
+            "A {query} query returns one vertical level per request, but z selects {levels}. \
+             Give a single level, or use the cube query for several levels."
+        ));
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -263,6 +289,21 @@ mod tests {
 
     fn at(d: u32, h: u32, m: u32) -> chrono::DateTime<Utc> {
         Utc.with_ymd_and_hms(2026, 12, d, h, m, 0).unwrap()
+    }
+
+    // ---- WX-065 ----
+
+    #[test]
+    fn grid_queries_refuse_several_instants_or_levels_instead_of_reading_the_first() {
+        assert_eq!(single_slice_only("area", 0, 1), None); // no datetime: latest
+        assert_eq!(single_slice_only("area", 1, 1), None);
+        let why = single_slice_only("area", 3, 1).unwrap();
+        assert!(why.contains("datetime selects 3"), "{why}");
+        let why = single_slice_only("radius", 1, 2).unwrap();
+        assert!(why.contains("z selects 2") && why.contains("cube"), "{why}");
+        // a cube is several levels by design: its handler passes 1 for levels
+        assert_eq!(single_slice_only("cube", 1, 1), None);
+        assert!(single_slice_only("cube", 2, 1).is_some());
     }
 
     // ---- WX-066 ----

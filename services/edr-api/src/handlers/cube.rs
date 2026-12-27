@@ -366,6 +366,12 @@ async fn cube_query(
         );
     }
 
+    // A cube is several levels at ONE instant (one coverage per level): only the first instant
+    // of a list or interval was ever read
+    if let Some(why) = super::single_slice_only("cube", time_strings.len(), 1) {
+        return error_response(StatusCode::BAD_REQUEST, ExceptionResponse::bad_request(why));
+    }
+
     // Check response size limits
     let num_times = if time_strings.is_empty() {
         1

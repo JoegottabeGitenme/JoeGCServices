@@ -513,7 +513,16 @@ async fn area_query(
 
     // Check area size limit
     // Use higher limit for PNG queries (typically used for large regional coverage)
-    let area_sq_degrees = area_query_struct.area_sq_degrees();
+    // A coverage of a MULTIPOLYGON holds every polygon, so they all count; a PNG is (and is
+    // limited as) its first polygon, as before.
+    let area_sq_degrees = if output_format == OutputFormat::Png {
+        area_query_struct.area_sq_degrees()
+    } else {
+        all_area_queries
+            .iter()
+            .map(AreaQuery::area_sq_degrees)
+            .sum()
+    };
     let max_area = if output_format == OutputFormat::Png {
         model_config
             .limits
@@ -829,9 +838,21 @@ async fn area_query(
     }
 
     // For multi-z queries, we include all z values in the domain
-    // TODO: Full multi-z support would return a 3D grid (z, y, x) with data for each level
     let is_multi_z = z_values.as_ref().map(|v| v.len() > 1).unwrap_or(false);
     let z_val = z_values.as_ref().and_then(|v| v.first().copied());
+
+    // One level per response, and (for a coverage) one instant: the rest was never read, only
+    // listed. A PNG of several instants stays the first one: it says which in X-EDR-Valid-Time.
+    let instants = if output_format == OutputFormat::Png {
+        1
+    } else {
+        time_strings.len()
+    };
+    if let Some(why) =
+        super::single_slice_only("area", instants, z_values.as_ref().map_or(1, Vec::len))
+    {
+        return error_response(StatusCode::BAD_REQUEST, ExceptionResponse::bad_request(why));
+    }
 
     // Parse time strings to DateTime<Utc>
     let parsed_times: Vec<DateTime<Utc>> = time_strings
@@ -874,8 +895,14 @@ async fn area_query(
         query.in_run_at(reference_time, query_time)
     };
 
-    // Read the region
-    let grid_bbox = BoundingBox::new(bbox.west, bbox.south, bbox.east, bbox.north);
+    // Read the region. A coverage of a MULTIPOLYGON is read for the box around ALL its polygons
+    // (it used to be read for the first polygon's box, so the others contributed nothing). A PNG
+    // keeps the first polygon's box unless `crop` asks for the union (see `AreaReadOptions`).
+    let grid_bbox = if output_format != OutputFormat::Png && all_area_queries.len() > 1 {
+        union_bbox(&all_area_queries)
+    } else {
+        BoundingBox::new(bbox.west, bbox.south, bbox.east, bbox.north)
+    };
 
     // Read the first parameter ONCE: the dataset's metadata (units, row order, projection), the
     // time of the dataset the catalog matched and its cells come from one catalog lookup and one
@@ -1135,7 +1162,10 @@ async fn area_query(
                 // Check if the polygon is a simple rectangle (common case for bbox queries).
                 // For rectangles, we can skip the expensive polygon containment check entirely
                 // since read_region already returns only data within the requested bbox.
-                let simple_rect = is_simple_rectangle(&polygon);
+                // Not for a MULTIPOLYGON: its region is the box around every polygon, which
+                // holds cells outside all of them even when the first one is a rectangle.
+                let simple_rect =
+                    is_simple_rectangle(&polygon).filter(|_| all_area_queries.len() == 1);
 
                 // Apply polygon mask - set values outside polygon to null
                 let values: Vec<Option<f32>> = if simple_rect.is_some() {

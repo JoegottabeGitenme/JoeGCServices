@@ -272,6 +272,35 @@ pub fn plan_time_queries(
     query_plan
 }
 
+/// Why a position query cannot be answered in one response, or `None` when it can.
+///
+/// A position response is ONE of: a time series at one point and level, a vertical profile at
+/// one point and instant, several points (MULTIPOINT) at one instant and level. Any two of
+/// "several points", "several instants", "several levels" together used to be answered with
+/// the first instant and/or level only.
+pub fn unsupported_position_combination(
+    several_points: bool,
+    several_instants: bool,
+    several_levels: bool,
+) -> Option<&'static str> {
+    match (several_points, several_instants, several_levels) {
+        (true, true, _) => Some(
+            "A MULTIPOINT position query returns one instant per request, but datetime selects \
+             several. Give a single instant, or ask for each point's time series separately.",
+        ),
+        (true, false, true) => Some(
+            "A MULTIPOINT position query returns one vertical level per request, but z selects \
+             several. Give a single level, or ask for each point's vertical profile separately.",
+        ),
+        (false, true, true) => Some(
+            "A position query returns either a time series at one level or a vertical profile \
+             at one instant, but both datetime and z select several values. Give a single \
+             instant or a single level.",
+        ),
+        _ => None,
+    }
+}
+
 /// GET /edr/collections/:collection_id/position
 pub async fn position_handler(
     Extension(state): Extension<Arc<AppState>>,
@@ -863,6 +892,16 @@ async fn position_query(
         .as_ref()
         .map(|dq| dq.is_multi_time())
         .unwrap_or(false);
+
+    // What one position response can hold: a time series at one point and level (PointSeries),
+    // a vertical profile at one point and instant, or several points at one instant and level.
+    // The other combinations were answered with the FIRST instant / level only, under a domain
+    // that listed them all (or, for MULTIPOINT, silently).
+    let several_instants = is_multi_time && target_times.len() > 1;
+    if let Some(why) = unsupported_position_combination(is_multipoint, several_instants, is_multi_z)
+    {
+        return error_response(StatusCode::BAD_REQUEST, ExceptionResponse::bad_request(why));
+    }
 
     // Parse time strings to DateTime<Utc>
     let parsed_times: Vec<DateTime<Utc>> = time_strings
@@ -1682,6 +1721,21 @@ mod tests {
         let empty = plan_time_queries(&requested, &[], TemporalInterpolationMethod::Linear);
         assert!(empty.iter().all(|(_, s)| *s == QueryStrategy::Unavailable));
         assert_eq!(empty.len(), requested.len());
+    }
+
+    // ---- WX-065 ----
+
+    #[test]
+    fn only_one_of_points_instants_levels_may_be_several() {
+        let ok = |p, t, z| unsupported_position_combination(p, t, z).is_none();
+        assert!(ok(false, false, false)); // Point
+        assert!(ok(false, true, false)); // PointSeries
+        assert!(ok(false, false, true)); // VerticalProfile
+        assert!(ok(true, false, false)); // MULTIPOINT at one instant and level
+        assert!(!ok(true, true, false));
+        assert!(!ok(true, false, true));
+        assert!(!ok(true, true, true));
+        assert!(!ok(false, true, true));
     }
 
     // ---- WX-082 ----
