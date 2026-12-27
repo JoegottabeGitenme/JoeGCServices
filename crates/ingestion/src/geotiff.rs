@@ -39,6 +39,18 @@ const ZARR_CHUNK_SIZE: u64 = 512;
 /// Maximum pixels to process in memory at once (~256MB buffer).
 const MAX_BUFFER_PIXELS: usize = 64 * 1024 * 1024;
 
+/// Array attributes carrying a token unique to this write, so that readers can tell a
+/// re-ingested grid from the one it replaced at the same storage path (they key their chunk
+/// cache on the array metadata; see `grid_processor::cache::dataset_version`).
+fn write_id_attributes() -> serde_json::Map<String, serde_json::Value> {
+    let mut attrs = serde_json::Map::new();
+    attrs.insert(
+        grid_processor::writer::WRITE_ID_ATTRIBUTE.to_string(),
+        serde_json::json!(grid_processor::writer::new_write_id()),
+    );
+    attrs
+}
+
 /// Metadata extracted from a GeoTIFF file.
 #[derive(Debug, Clone)]
 pub struct GeoTiffMetadata {
@@ -407,6 +419,7 @@ fn stream_geotiff_to_zarr<R: Read + std::io::Seek>(
         FillValue::from(f32::NAN),
     )
     .bytes_to_bytes_codecs(vec![Arc::new(blosc_codec)])
+    .attributes(write_id_attributes())
     .build(Arc::new(store), "/0") // Write as level 0 of pyramid (matching grid-processor expectation)
     .map_err(|e| IngestionError::ZarrWrite(format!("Failed to create array: {}", e)))?;
 
@@ -661,6 +674,7 @@ fn direct_geotiff_to_zarr<R: Read + std::io::Seek>(
         FillValue::from(f32::NAN),
     )
     .bytes_to_bytes_codecs(vec![Arc::new(blosc_codec)])
+    .attributes(write_id_attributes())
     .build(Arc::new(store), "/0") // Write as level 0 of pyramid (matching grid-processor expectation)
     .map_err(|e| IngestionError::ZarrWrite(format!("Failed to create array: {}", e)))?;
 
