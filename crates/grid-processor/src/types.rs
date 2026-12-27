@@ -374,8 +374,7 @@ impl GridRegion {
     pub fn get_at_coords(&self, lon: f64, lat: f64) -> Option<f32> {
         let col = ((lon - self.bbox.min_lon) / self.resolution.0).round();
         let row = ((self.bbox.max_lat - lat) / self.resolution.1).round();
-        // negated comparisons: NaN is outside
-        if !(col >= 0.0 && row >= 0.0) {
+        if col.is_nan() || row.is_nan() || col < 0.0 || row < 0.0 {
             return None;
         }
         self.get(col as usize, row as usize)

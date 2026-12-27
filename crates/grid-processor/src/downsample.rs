@@ -281,8 +281,7 @@ pub fn circular_weighted_mean(values: impl IntoIterator<Item = (f32, f64)>) -> f
     let (mut sin_sum, mut cos_sum) = (0.0f64, 0.0f64);
     let mut first_valid = f32::NAN;
     for (v, weight) in values {
-        // negated comparison: a NaN weight is skipped too
-        if v.is_nan() || !(weight > 0.0) {
+        if v.is_nan() || weight.is_nan() || weight <= 0.0 {
             continue;
         }
         if first_valid.is_nan() {
