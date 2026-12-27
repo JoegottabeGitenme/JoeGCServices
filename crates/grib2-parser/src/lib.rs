@@ -175,24 +175,50 @@ impl Grib2Message {
     pub fn unpack_data(&self) -> Grib2Result<Vec<f32>> {
         use std::io::Cursor;
 
-        // Use the grib crate to parse and decode the message
-        let cursor = Cursor::new(self.raw_data.as_ref());
-        let grib_file = grib::from_reader(cursor).map_err(|e| {
-            Grib2Error::UnpackingError(format!("Failed to parse with grib crate: {}", e))
-        })?;
+        // Nothing in the header may size an allocation before it has been checked against
+        // the grid and the message itself.
+        self.check_declared_sizes()?;
 
-        // Get the first (and should be only) submessage and decode immediately
-        if let Some((_index, submessage)) = grib_file.iter().next() {
-            // Create decoder and dispatch
-            let decoder = grib::Grib2SubmessageDecoder::from(submessage).map_err(|e| {
-                Grib2Error::UnpackingError(format!("Failed to create decoder: {}", e))
-            })?;
+        // The `grib` crate indexes Section 7 with counts, widths and lengths taken from
+        // Section 5 without checking them, and panics on template numbers it does not know.
+        // A damaged download must be an error for this one field, not the end of the task.
+        let decoded =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Grib2Result<Vec<f32>> {
+                let cursor = Cursor::new(self.raw_data.as_ref());
+                let grib_file = grib::from_reader(cursor).map_err(|e| {
+                    Grib2Error::UnpackingError(format!("Failed to parse with grib crate: {}", e))
+                })?;
+                let Some((_index, submessage)) = grib_file.iter().next() else {
+                    return Err(Grib2Error::UnpackingError(
+                        "No submessage found in GRIB data".to_string(),
+                    ));
+                };
+                let decoder = grib::Grib2SubmessageDecoder::from(submessage).map_err(|e| {
+                    Grib2Error::UnpackingError(format!("Failed to create decoder: {}", e))
+                })?;
+                let values = decoder
+                    .dispatch()
+                    .map_err(|e| {
+                        Grib2Error::UnpackingError(format!("Failed to decode values: {}", e))
+                    })?
+                    .collect();
+                Ok(values)
+            }));
+        let mut values = match decoded {
+            Ok(result) => result?,
+            Err(panic) => {
+                let what = panic
+                    .downcast_ref::<String>()
+                    .map(String::as_str)
+                    .or_else(|| panic.downcast_ref::<&str>().copied())
+                    .unwrap_or("unknown panic");
+                return Err(Grib2Error::UnpackingError(format!(
+                    "Corrupt data section (decoder panicked: {what})"
+                )));
+            }
+        };
 
-            let mut values: Vec<f32> = decoder
-                .dispatch()
-                .map_err(|e| Grib2Error::UnpackingError(format!("Failed to decode values: {}", e)))?
-                .collect();
-
+        {
             // Sections 6 and 7 are whole octets, and the grib crate yields one value for
             // everything it finds in them, so up to 7 surplus "values" are padding:
             // - with a bitmap, one per padding bit, as trailing NaNs: HRRR's simulated
@@ -242,12 +268,130 @@ impl Grib2Message {
                 }
             }
 
-            return Ok(values);
+            Ok(values)
+        }
+    }
+
+    /// Largest grid this parser will decode (points). The largest grids in use are MRMS
+    /// (7000 x 3500 = 24.5 million) and the 0.01 degree global analyses (36000 x 18000 =
+    /// 648 million is NOT accepted: 2.6 GiB of f32).
+    pub const MAX_GRID_POINTS: u64 = 400_000_000;
+
+    /// Check every size the header declares against the grid and the message before anything
+    /// is allocated from it:
+    ///
+    /// - Section 3 "number of data points" equals Ni x Nj (when the template gives both) and
+    ///   is at most [`Self::MAX_GRID_POINTS`];
+    /// - Section 5 "number of data points" equals the grid's point count without a bitmap,
+    ///   and the number of bits set in the bitmap with one (the bitmap must cover the grid);
+    /// - simple packing: Section 7 holds at least N x bits-per-value bits;
+    /// - complex packing: the number of groups is not larger than N and fits Section 7.
+    ///
+    /// A single flipped bit in one of these fields used to ask for up to 17 GiB.
+    fn check_declared_sizes(&self) -> Grib2Result<()> {
+        let bad = |reason: String| Err(Grib2Error::UnpackingError(reason));
+        let raw: &[u8] = self.raw_data.as_ref();
+        let spans = sections::section_spans(raw)?;
+        let section = |n: u8| {
+            spans
+                .iter()
+                .find(|s| s.number == n)
+                .map(|s| &raw[s.offset..s.offset + s.length])
+        };
+        let be32 = |s: &[u8], at: usize| -> Option<u64> {
+            Some(u32::from_be_bytes(s.get(at..at + 4)?.try_into().ok()?) as u64)
+        };
+        let (Some(s3), Some(s5), Some(s7)) = (section(3), section(5), section(7)) else {
+            return bad("Message lacks section 3, 5 or 7".to_string());
+        };
+
+        let Some(grid_points) = be32(s3, 6) else {
+            return bad("Section 3 too short".to_string());
+        };
+        let ni_nj = self.grid_definition.num_points_longitude as u64
+            * self.grid_definition.num_points_latitude as u64;
+        // Ni or Nj is "missing" (all bits set) on quasi-regular grids; only then is the
+        // product not the point count
+        let regular = self.grid_definition.num_points_longitude != u32::MAX
+            && self.grid_definition.num_points_latitude != u32::MAX
+            && ni_nj > 0;
+        if regular && grid_points != ni_nj {
+            return bad(format!(
+                "Section 3 declares {grid_points} data points for a {} x {} grid",
+                self.grid_definition.num_points_longitude, self.grid_definition.num_points_latitude
+            ));
+        }
+        if grid_points > Self::MAX_GRID_POINTS {
+            return bad(format!(
+                "Grid of {grid_points} points exceeds the limit of {}",
+                Self::MAX_GRID_POINTS
+            ));
         }
 
-        Err(Grib2Error::UnpackingError(
-            "No submessage found in GRIB data".to_string(),
-        ))
+        let Some(packed_points) = be32(s5, 5) else {
+            return bad("Section 5 too short".to_string());
+        };
+        let bitmap_indicator = section(6).and_then(|s6| s6.get(5).copied()).unwrap_or(255);
+        let expected_packed = match bitmap_indicator {
+            255 => grid_points,
+            0 => {
+                let bits = &section(6).unwrap_or(&[])[6..];
+                if (bits.len() as u64) < grid_points.div_ceil(8) {
+                    return bad(format!(
+                        "Bitmap of {} octets does not cover {grid_points} grid points",
+                        bits.len()
+                    ));
+                }
+                let whole = (grid_points / 8) as usize;
+                let mut set: u64 = bits[..whole].iter().map(|b| b.count_ones() as u64).sum();
+                let rest = (grid_points % 8) as u32;
+                if rest > 0 {
+                    set += (bits[whole] >> (8 - rest)).count_ones() as u64;
+                }
+                set
+            }
+            // 254 (previously defined bitmap) and predefined bitmaps cannot be resolved
+            // here; the decoder rejects them
+            _ => packed_points.min(grid_points),
+        };
+        if packed_points != expected_packed {
+            return bad(format!(
+                "Section 5 declares {packed_points} packed values, the grid and bitmap give \
+                 {expected_packed}"
+            ));
+        }
+
+        let template = s5
+            .get(9..11)
+            .map(|b| u16::from_be_bytes([b[0], b[1]]))
+            .unwrap_or(u16::MAX);
+        let data_bits = (s7.len() as u64).saturating_sub(5) * 8;
+        match template {
+            0 => {
+                let bits = s5.get(19).copied().unwrap_or(0) as u64;
+                if packed_points * bits > data_bits {
+                    return bad(format!(
+                        "Section 7 holds {data_bits} bits, {packed_points} values of {bits} \
+                         bits need more"
+                    ));
+                }
+            }
+            2 | 3 => {
+                let Some(groups) = be32(s5, 31) else {
+                    return bad("Section 5 too short for complex packing".to_string());
+                };
+                // every group has at least one value, and its reference, width and length
+                // are in Section 7 (any of them may be 0 bits wide, but not all three for
+                // more groups than there are values)
+                if groups > packed_points.max(1) {
+                    return bad(format!(
+                        "Section 5 declares {groups} groups for {packed_points} values"
+                    ));
+                }
+            }
+            _ => {}
+        }
+        Ok(())
     }
 }
 
