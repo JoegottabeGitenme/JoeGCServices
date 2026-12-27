@@ -15,6 +15,64 @@ use tracing::{debug, error, info, instrument};
 use super::types::GridData;
 use grid_processor::GridProcessorFactory;
 
+/// The pyramid level to read for an image of `output_size` pixels over
+/// `request_bbox`, when `read_bbox` is the box that will be read.
+///
+/// For a lat/lon grid the two boxes are the same and the level follows from the
+/// cells in the box. A projected model (`requires_full_grid`) is read whole,
+/// and the level used to be chosen from that whole-grid box as well: HRRR's
+/// 1799 x 1059 cells against one tile's 256 x 256 pixels gave level 2 (12 km
+/// cells) for every tile at every zoom, NBM CONUS 10 km instead of 2.5 km.
+/// The level now follows from the cells under the REQUEST (its footprint on the
+/// native grid), so a zoomed-in tile is drawn from level 0 and only tiles that
+/// really cover many cells per pixel use an overview.
+///
+/// Falls back to the whole-box rule for a projected model whose projection is
+/// not in the native-grid table (GOES), as before.
+pub fn pyramid_level_for_request(
+    multiscale: &grid_processor::MultiscaleMetadata,
+    model: &str,
+    read_bbox: &grid_processor::BoundingBox,
+    request_bbox: Option<[f32; 4]>,
+    requires_full_grid: bool,
+    output_size: (usize, usize),
+) -> u32 {
+    if let (true, Some(bbox)) = (requires_full_grid, request_bbox) {
+        // Only the part of the request that lies over the grid draws data. A
+        // request much larger than the grid (a z0 tile) is cut to the grid's
+        // extent, with the share of the output pixels that falls there; that
+        // also keeps the footprint away from boxes the projection cannot
+        // measure (a 360 degree wide box has no width on the grid).
+        let grid = &multiscale.bbox;
+        let (west, east) = (
+            (bbox[0] as f64).max(grid.min_lon),
+            (bbox[2] as f64).min(grid.max_lon),
+        );
+        let (south, north) = (
+            (bbox[1] as f64).max(grid.min_lat),
+            (bbox[3] as f64).min(grid.max_lat),
+        );
+        let (request_width, request_height) =
+            ((bbox[2] - bbox[0]) as f64, (bbox[3] - bbox[1]) as f64);
+        if east > west && north > south && request_width > 0.0 && request_height > 0.0 {
+            let over_grid = grid_processor::BoundingBox::new(west, south, east, north);
+            let share = |pixels: usize, part: f64, whole: f64| {
+                ((pixels as f64 * part / whole).ceil() as usize).max(1)
+            };
+            let pixels_over_grid = (
+                share(output_size.0, east - west, request_width),
+                share(output_size.1, north - south, request_height),
+            );
+            if let Some(footprint) = super::resampling::native_grid_for_model(model)
+                .and_then(|native| grid_processor::Footprint::of(&native, &over_grid))
+            {
+                return footprint.coarsest_level_for(&multiscale.levels, pixels_over_grid);
+            }
+        }
+    }
+    multiscale.optimal_level_for(read_bbox, output_size)
+}
+
 // ============================================================================
 // ============================================================================
 // Zarr loading (primary data loading path)
@@ -164,8 +222,18 @@ pub async fn load_grid_data_from_zarr(
             );
 
             let start = Instant::now();
-            let (region, level) = ms_factory
-                .read_region_for_output(&read_bbox, out_size)
+            // Which level: by the REQUEST's footprint on the grid, not by the box
+            // that is read (see `pyramid_level_for_request`).
+            let level = pyramid_level_for_request(
+                ms_factory.metadata(),
+                &entry.model,
+                &read_bbox,
+                bbox,
+                requires_full_grid,
+                out_size,
+            );
+            let region = ms_factory
+                .read_region_at_level(level, &read_bbox)
                 .await
                 .map_err(|e| {
                     error!(
@@ -462,4 +530,140 @@ pub async fn query_point_from_zarr(
     );
 
     Ok(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pyramid_level_for_request;
+    use grid_processor::{
+        BoundingBox, MultiscaleMetadata, ProjectionType, PyramidLevel, RowOrigin,
+    };
+    use wms_common::tile::{tile_to_latlon_bounds, TileCoord};
+
+    fn multiscale(
+        bbox: BoundingBox,
+        shapes: &[(usize, usize)],
+        projection: ProjectionType,
+        row_origin: RowOrigin,
+    ) -> MultiscaleMetadata {
+        MultiscaleMetadata {
+            name: "test_TEST".to_string(),
+            axes: vec![],
+            levels: shapes
+                .iter()
+                .enumerate()
+                .map(|(i, s)| {
+                    PyramidLevel::new(i as u32, i.to_string(), *s, 2f64.powi(i as i32), (512, 512))
+                })
+                .collect(),
+            downsample_method: "mean".to_string(),
+            native_resolution: (
+                bbox.width() / (shapes[0].0 - 1) as f64,
+                bbox.height() / (shapes[0].1 - 1) as f64,
+            ),
+            bbox,
+            row_origin,
+            projection,
+        }
+    }
+
+    /// The Web Mercator tile of zoom `z` containing (lon, lat), as GetTile passes it.
+    fn tile_at(z: u32, lon: f64, lat: f64) -> [f32; 4] {
+        let n = 2f64.powi(z as i32);
+        let x = ((lon + 180.0) / 360.0 * n).floor() as u32;
+        let y = ((1.0 - lat.to_radians().tan().asinh() / std::f64::consts::PI) / 2.0 * n).floor()
+            as u32;
+        let b = tile_to_latlon_bounds(&TileCoord::new(z, x, y));
+        [
+            b.min_x as f32,
+            b.min_y as f32,
+            b.max_x as f32,
+            b.max_y as f32,
+        ]
+    }
+
+    /// WX-056: HRRR and NBM CONUS tiles were read from level 2 at every zoom,
+    /// because the level was chosen from the whole grid's box. It must follow
+    /// the tile: native cells when zoomed in, overviews only when zoomed out,
+    /// and never a level with fewer cells than pixels under the tile.
+    #[test]
+    fn projected_models_pick_their_level_from_the_tiles_footprint() {
+        let hrrr = multiscale(
+            BoundingBox::new(-134.09548, 21.138123, -60.917193, 47.842195),
+            &[(1799, 1059), (899, 529), (449, 264)],
+            ProjectionType::LambertConformal,
+            RowOrigin::South,
+        );
+        let nbm = multiscale(
+            BoundingBox::new(-138.3732, 19.229, -59.0419, 54.3725),
+            &[(2345, 1597), (1172, 798), (586, 399)],
+            ProjectionType::LambertConformal,
+            RowOrigin::South,
+        );
+        for (model, ms, cell_km) in [("hrrr", &hrrr, 3.0), ("nbm-conus", &nbm, 2.5)] {
+            let level_at = |z: u32| {
+                pyramid_level_for_request(
+                    ms,
+                    model,
+                    &ms.bbox,
+                    Some(tile_at(z, -97.0, 39.0)),
+                    true,
+                    (256, 256),
+                )
+            };
+            // the old rule, for contrast: level 2 whatever the tile
+            assert_eq!(ms.optimal_level_for(&ms.bbox, (256, 256)), 2);
+
+            // zoomed in: native resolution
+            for z in 6..=14 {
+                assert_eq!(level_at(z), 0, "{model} z{z}");
+            }
+            // zoomed out far enough: an overview
+            assert_eq!(level_at(2), 2, "{model} z2");
+            // never coarser as the zoom grows, and never coarser than the pixels:
+            // the chosen level has at least one cell per pixel across the tile
+            let mut previous = u32::MAX;
+            for z in 0..=14 {
+                let level = level_at(z);
+                assert!(
+                    level <= previous,
+                    "{model} z{z}: level {level} after {previous}"
+                );
+                previous = level;
+                if level > 0 {
+                    // tile width on the ground at 39N, in km
+                    let tile_km = 40075.0 * 39f64.to_radians().cos() / 2f64.powi(z as i32);
+                    let level_cell_km = cell_km * 2f64.powi(level as i32);
+                    assert!(
+                        tile_km / level_cell_km >= 256.0 * 0.9,
+                        "{model} z{z}: level {level} has {:.0} cells across a 256 px tile",
+                        tile_km / level_cell_km
+                    );
+                }
+            }
+        }
+
+        // No request box (whole-grid render), a lat/lon model, and a projected
+        // model without a native-grid entry keep the whole-box rule.
+        assert_eq!(
+            pyramid_level_for_request(&hrrr, "hrrr", &hrrr.bbox, None, true, (256, 256)),
+            2
+        );
+        let tile = Some(tile_at(10, -97.0, 39.0));
+        assert_eq!(
+            pyramid_level_for_request(&hrrr, "goes19", &hrrr.bbox, tile, true, (256, 256)),
+            2
+        );
+        let gfs_like = multiscale(
+            BoundingBox::new(-130.0, 20.0, -60.0, 55.0),
+            &[(7000, 3500), (3500, 1750), (1750, 875)],
+            ProjectionType::Geographic,
+            RowOrigin::North,
+        );
+        let read = BoundingBox::new(-100.0, 35.0, -95.0, 40.0);
+        assert_eq!(
+            pyramid_level_for_request(&gfs_like, "mrms", &read, tile, false, (256, 256)),
+            gfs_like.optimal_level_for(&read, (256, 256))
+        );
+    }
 }
