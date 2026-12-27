@@ -289,6 +289,16 @@ impl PositionQuery {
         lon: f64,
         lat: f64,
     ) -> Result<(f64, f64), CoordinateParseError> {
+        // `f64::from_str` accepts "NaN", "inf" and "infinity". A NaN latitude fails the range
+        // test below, but a non-finite longitude went through (`inf % 360` is NaN) and on to the
+        // grid readers and the area / radius limits, which NaN compares false against.
+        if !lon.is_finite() || !lat.is_finite() {
+            return Err(CoordinateParseError::OutOfRange(format!(
+                "Coordinates must be finite numbers, got longitude {} latitude {}",
+                lon, lat
+            )));
+        }
+
         // Latitude cannot be normalized - must be in valid range
         if !(-90.0..=90.0).contains(&lat) {
             return Err(CoordinateParseError::OutOfRange(format!(
@@ -355,8 +365,24 @@ impl PositionQuery {
     }
 
     /// Parse vertical level parameter, keeping a range (`min/max`) apart from a list of levels.
-    /// See [`PositionQuery::parse_z`] for the forms.
+    /// See [`PositionQuery::parse_z`] for the forms. Every level is a finite number (`NaN` and
+    /// `inf` parse as `f64` but are not levels).
     pub fn parse_z_query(z_param: &str) -> Result<ZQuery, CoordinateParseError> {
+        let query = Self::parse_z_forms(z_param)?;
+        let finite = match &query {
+            ZQuery::Levels(levels) => levels.iter().all(|z| z.is_finite()),
+            ZQuery::Range { min, max } => min.is_finite() && max.is_finite(),
+        };
+        if !finite {
+            return Err(CoordinateParseError::OutOfRange(format!(
+                "z values must be finite numbers, got '{}'",
+                z_param.trim()
+            )));
+        }
+        Ok(query)
+    }
+
+    fn parse_z_forms(z_param: &str) -> Result<ZQuery, CoordinateParseError> {
         let z_param = z_param.trim();
 
         // Check for recurring interval format: R{count}/{min}/{increment}
@@ -456,6 +482,15 @@ impl PositionQuery {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .collect()
+    }
+}
+
+/// A number that is a number: `f64::from_str` also accepts `NaN`, `inf` and `infinity`, none of
+/// which is a coordinate, a level or a distance.
+fn parse_finite(s: &str) -> Result<f64, CoordinateParseError> {
+    match s.trim().parse::<f64>() {
+        Ok(v) if v.is_finite() => Ok(v),
+        _ => Err(CoordinateParseError::InvalidCoordinate(s.to_string())),
     }
 }
 
@@ -1154,7 +1189,9 @@ impl RadiusQuery {
                 ))
             })
             .and_then(|v| {
-                if v <= 0.0 {
+                // NaN is not <= 0, and NaN > max_radius is false too: it passed both this
+                // test and the radius limit
+                if !v.is_finite() || v <= 0.0 {
                     Err(CoordinateParseError::OutOfRange(
                         "Radius must be a positive number".to_string(),
                     ))
@@ -1591,9 +1628,7 @@ impl TrajectoryQuery {
                 let waypoint = match line_type {
                     LineStringType::LineString => TrajectoryWaypoint::new_2d(lon, lat),
                     LineStringType::LineStringZ => {
-                        let z: f64 = parts[2].parse().map_err(|_| {
-                            CoordinateParseError::InvalidCoordinate(parts[2].to_string())
-                        })?;
+                        let z = parse_finite(parts[2])?;
                         TrajectoryWaypoint::new_3d_z(lon, lat, z)
                     }
                     LineStringType::LineStringM => {
@@ -1606,9 +1641,7 @@ impl TrajectoryQuery {
                         TrajectoryWaypoint::new_3d_m(lon, lat, m)
                     }
                     LineStringType::LineStringZM => {
-                        let z: f64 = parts[2].parse().map_err(|_| {
-                            CoordinateParseError::InvalidCoordinate(parts[2].to_string())
-                        })?;
+                        let z = parse_finite(parts[2])?;
                         let m: i64 = parts[3].parse().map_err(|_| {
                             CoordinateParseError::InvalidCoordinate(format!(
                                 "Invalid Unix epoch time: {}",

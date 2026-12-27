@@ -500,34 +500,33 @@ async fn trajectory_query(
     // labelled with, the instant the data is valid at; an instant with nothing near is not
     // answered with the first or last grid on disk. An instance is read at exactly the
     // requested time (or not at all), so it needs no resolving.
-    let resolved_times: Vec<Option<DateTime<Utc>>> = if reference_time.is_some()
-        || requested_times.iter().all(Option::is_none)
-    {
-        requested_times.clone()
-    } else {
-        let mut held: Vec<DateTime<Utc>> = match state
-            .catalog
-            .get_model_run_valid_times(&model_config.model, &params_to_query)
-            .await
-        {
-            Ok(times) => times.into_iter().map(|(_, valid)| valid).collect(),
-            Err(e) => {
-                tracing::error!("Failed to list the valid times of the collection: {}", e);
-                return error_response(
+    let resolved_times: Vec<Option<DateTime<Utc>>> =
+        if reference_time.is_some() || requested_times.iter().all(Option::is_none) {
+            requested_times.clone()
+        } else {
+            let mut held: Vec<DateTime<Utc>> = match state
+                .catalog
+                .get_model_run_valid_times(&model_config.model, &params_to_query)
+                .await
+            {
+                Ok(times) => times.into_iter().map(|(_, valid)| valid).collect(),
+                Err(e) => {
+                    tracing::error!("Failed to list the valid times of the collection: {}", e);
+                    return error_response(
                     StatusCode::SERVICE_UNAVAILABLE,
                     ExceptionResponse::service_unavailable(
                         "The catalog could not be queried for this collection's times; try again",
                     ),
                 );
-            }
+                }
+            };
+            held.sort_unstable();
+            held.dedup();
+            requested_times
+                .iter()
+                .map(|requested| requested.and_then(|t| super::nearest_valid_time(t, &held)))
+                .collect()
         };
-        held.sort_unstable();
-        held.dedup();
-        requested_times
-            .iter()
-            .map(|requested| requested.and_then(|t| super::nearest_valid_time(t, &held)))
-            .collect()
-    };
     // One `datetime` for the whole line that the collection has nothing near: no data.
     // (With M, a waypoint outside the data is a null at that waypoint instead.)
     if !line_type.has_m()
