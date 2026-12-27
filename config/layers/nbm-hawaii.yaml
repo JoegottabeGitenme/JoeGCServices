@@ -187,7 +187,7 @@ layers:
       display: ft
       conversion: m_to_ft
     levels:
-      - value: "cloud base"
+      - value: "cloud ceiling"
         default: true
 
   - id: nbm_hawaii_TCDC
@@ -199,5 +199,5 @@ layers:
       native: "%"
       display: "%"
     levels:
-      - value: "entire atmosphere"
+      - value: "surface"
         default: true
