@@ -106,10 +106,10 @@ fn verif_shipped_model_retention_settings() {
     assert_eq!(cfg.get_model_config("nldas-noah").hours, 720);
 }
 
-/// F-PIPE-07. A model whose YAML cannot be parsed (or that has none) is not skipped: it is
-/// purged with a guessed "forecast, 24 h, keep 1 run" policy.
+/// F-PIPE-07 (fixed, WX-131). A model whose YAML cannot be parsed used to be purged with a
+/// guessed "forecast, 24 h, keep 1 run" policy. Its real settings cannot be known, so it is
+/// now held: reported as static with an endless retention, and skipped by cleanup and sync.
 #[test]
-#[ignore = "F-PIPE-07: fails today - unparsable model YAML silently becomes a 24 h forecast policy"]
 fn verif_a_model_whose_yaml_is_broken_is_not_purged_with_guessed_settings() {
     let _g = ENV.lock().unwrap_or_else(|e| e.into_inner());
     clear_env();
@@ -150,6 +150,8 @@ fn verif_a_model_whose_yaml_is_broken_is_not_purged_with_guessed_settings() {
         ModelType::Static,
         "a static dataset became expirable"
     );
+    assert!(cfg.hold_reason("mrms-qpe").is_some());
+    assert!(cfg.hold_reason("viirs").is_some());
 }
 
 /// F-PIPE-10. Values that stop or crash retention are accepted without complaint.

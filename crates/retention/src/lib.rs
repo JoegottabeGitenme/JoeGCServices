@@ -146,6 +146,28 @@ pub struct CleanupConfig {
     /// How many expired storage paths (zarr directories) are deleted from
     /// object storage at the same time (`CLEANUP_DELETE_CONCURRENCY`).
     pub delete_concurrency: usize,
+    /// Models whose retention settings could not be read (model id and config file stem, with
+    /// the reason). Nothing of theirs is ever expired or treated as an orphan: a config with a
+    /// typo must not turn into a guessed policy. See [`CleanupConfig::hold_reason`].
+    pub held_models: HashMap<String, String>,
+    /// Set when the model config directory was missing, unreadable or held no usable file.
+    /// Then no model's policy is known and every model is held, not only the listed ones.
+    pub hold_all_reason: Option<String>,
+}
+
+/// Retention period reported for a held model: long enough that nothing expires, short enough
+/// that subtracting it from a date cannot overflow.
+const HELD_RETENTION_HOURS: u32 = 100 * 365 * 24;
+
+/// The settings reported for a model whose real ones are unknown: never expires.
+fn held_retention_config() -> ModelRetentionConfig {
+    ModelRetentionConfig {
+        hours: HELD_RETENTION_HOURS,
+        model_type: ModelType::Static,
+        keep_latest_runs: u32::MAX,
+        keep_latest_observations: u32::MAX,
+        expected_forecast_hours: None,
+    }
 }
 
 /// Default for [`CleanupConfig::delete_concurrency`].
@@ -167,6 +189,8 @@ impl Default for CleanupConfig {
             model_configs: HashMap::new(),
             default_retention_hours: 24, // 24 hours default
             delete_concurrency: DEFAULT_DELETE_CONCURRENCY,
+            held_models: HashMap::new(),
+            hold_all_reason: None,
         }
     }
 }
@@ -260,6 +284,46 @@ struct ModelConfigModel {
     enabled: Option<bool>,
 }
 
+/// What [`CleanupConfig::load_models`] found.
+struct LoadedModels {
+    configs: HashMap<String, ModelRetentionConfig>,
+    held: HashMap<String, String>,
+    hold_all_reason: Option<String>,
+}
+
+/// Record that the model config at `path` could not be used, under every name the model may
+/// have in the catalog: the file stem (files are named after their model) and, when the YAML
+/// is at least well-formed, its `model.id`.
+fn hold_unreadable_model(
+    held: &mut HashMap<String, String>,
+    path: &Path,
+    contents: Option<&str>,
+    problem: &str,
+) {
+    let reason = format!("{}: {problem}", path.display());
+    let mut names: Vec<String> = Vec::new();
+    if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+        names.push(stem.to_string());
+    }
+    let id = contents
+        .and_then(|c| serde_yaml::from_str::<serde_yaml::Value>(c).ok())
+        .and_then(|v| v.get("model")?.get("id")?.as_str().map(str::to_string));
+    if let Some(id) = id {
+        if !names.contains(&id) {
+            names.push(id);
+        }
+    }
+    error!(
+        models = ?names,
+        reason = %reason,
+        "Model config cannot be read - its retention policy is unknown, so nothing of this \
+         model will be expired until the file is fixed"
+    );
+    for name in names {
+        held.insert(name, reason.clone());
+    }
+}
+
 /// Retention settings for a model that was switched off to be purged.
 ///
 /// Only applies when the model has both `model.enabled: false` and
@@ -315,33 +379,60 @@ impl CleanupConfig {
             parse_delete_concurrency(std::env::var("CLEANUP_DELETE_CONCURRENCY").ok().as_deref());
 
         // Load model retention settings from config files
-        let model_configs = Self::load_model_configs(config_dir);
+        let loaded = Self::load_models(config_dir);
 
         Self {
             enabled,
             interval_secs,
-            model_configs,
+            model_configs: loaded.configs,
             default_retention_hours,
             delete_concurrency,
+            held_models: loaded.held,
+            hold_all_reason: loaded.hold_all_reason,
         }
     }
 
-    /// Load retention settings from model YAML files.
+    /// Load retention settings from model YAML files (the parsed ones only).
+    #[cfg(test)]
     fn load_model_configs(config_dir: &str) -> HashMap<String, ModelRetentionConfig> {
+        Self::load_models(config_dir).configs
+    }
+
+    /// Load retention settings from model YAML files, and note what could not be read.
+    fn load_models(config_dir: &str) -> LoadedModels {
         let mut configs = HashMap::new();
+        let mut held: HashMap<String, String> = HashMap::new();
         let models_dir = Path::new(config_dir).join("models");
 
-        if !models_dir.exists() {
-            warn!("Model config directory not found: {:?}", models_dir);
-            return configs;
-        }
+        let entries = match std::fs::read_dir(&models_dir) {
+            Ok(entries) => entries,
+            Err(e) => {
+                let reason = format!("model config directory {models_dir:?} cannot be read: {e}");
+                error!(
+                    "{reason} - retention policies are unknown, so NOTHING will be expired \
+                     until this is fixed"
+                );
+                return LoadedModels {
+                    configs,
+                    held,
+                    hold_all_reason: Some(reason),
+                };
+            }
+        };
 
         // Read all YAML files in the models directory
-        if let Ok(entries) = std::fs::read_dir(&models_dir) {
+        {
             for entry in entries.flatten() {
                 let path = entry.path();
                 if path.extension().is_some_and(|e| e == "yaml" || e == "yml") {
-                    if let Ok(contents) = std::fs::read_to_string(&path) {
+                    let contents = match std::fs::read_to_string(&path) {
+                        Ok(contents) => contents,
+                        Err(e) => {
+                            hold_unreadable_model(&mut held, &path, None, &e.to_string());
+                            continue;
+                        }
+                    };
+                    {
                         match serde_yaml::from_str::<ModelConfigFile>(&contents) {
                             Ok(config) => {
                                 let model_id = config.model.id.clone();
@@ -415,10 +506,11 @@ impl CleanupConfig {
                                 configs.insert(model_id, model_config);
                             }
                             Err(e) => {
-                                warn!(
-                                    path = ?path,
-                                    error = %e,
-                                    "Failed to parse model config"
+                                hold_unreadable_model(
+                                    &mut held,
+                                    &path,
+                                    Some(&contents),
+                                    &e.to_string(),
                                 );
                             }
                         }
@@ -427,11 +519,41 @@ impl CleanupConfig {
             }
         }
 
-        configs
+        // A model that is both parsed (from one file) and held (from another) stays held.
+        let hold_all_reason = (configs.is_empty()).then(|| {
+            let reason = format!("no usable model config in {models_dir:?}");
+            error!(
+                "{reason} - retention policies are unknown, so NOTHING will be expired until \
+                 this is fixed"
+            );
+            reason
+        });
+
+        LoadedModels {
+            configs,
+            held,
+            hold_all_reason,
+        }
+    }
+
+    /// Why nothing of `model` may be deleted, if its retention settings are unknown: its
+    /// config file did not parse, or no model config could be loaded at all.
+    pub fn hold_reason(&self, model: &str) -> Option<&str> {
+        self.held_models
+            .get(model)
+            .or(self.hold_all_reason.as_ref())
+            .map(String::as_str)
     }
 
     /// Get retention config for a model.
+    ///
+    /// A model that is held (see [`CleanupConfig::hold_reason`]) is reported as static with an
+    /// effectively endless retention, so no caller can expire it by accident. A model that
+    /// simply has no config file gets `default_retention_hours`.
     pub fn get_model_config(&self, model: &str) -> ModelRetentionConfig {
+        if self.hold_reason(model).is_some() {
+            return held_retention_config();
+        }
         self.model_configs
             .get(model)
             .cloned()
@@ -548,6 +670,18 @@ impl CleanupTask {
         let models = self.ctx.catalog.list_models().await?;
 
         for model in &models {
+            // Unknown policy: touch nothing, and say so every cycle until it is fixed.
+            if let Some(reason) = self.config.hold_reason(model) {
+                error!(
+                    model = %model,
+                    reason = %reason,
+                    "Retention policy unknown - NOT expiring anything for this model; \
+                     fix its config and restart"
+                );
+                stats.models_held += 1;
+                continue;
+            }
+
             let model_config = self.config.get_model_config(model);
 
             // Skip static models - they never expire
@@ -837,6 +971,9 @@ pub struct CleanupStats {
     pub records_deleted: u64,
     /// Number of storage paths whose delete failed (their rows are kept for retry)
     pub delete_errors: u64,
+    /// Number of catalog models left untouched because their retention policy is unknown
+    /// (unparsable config; see [`CleanupConfig::hold_reason`])
+    pub models_held: u64,
 }
 
 /// Expired rows are removed from the database in batches of this many
@@ -1589,6 +1726,7 @@ retention:
             model_configs,
             default_retention_hours: 24,
             delete_concurrency: DEFAULT_DELETE_CONCURRENCY,
+            ..CleanupConfig::default()
         };
 
         let viirs_config = config.get_model_config("viirs");
@@ -1597,6 +1735,115 @@ retention:
         // Unknown model should default to Forecast, not Static
         let unknown_config = config.get_model_config("unknown-model");
         assert_eq!(unknown_config.model_type, ModelType::Forecast);
+    }
+
+    // ------------------------------------------------------------------
+    // Unreadable model configs are held, not guessed
+    // ------------------------------------------------------------------
+
+    fn scratch_models_dir(name: &str, files: &[(&str, &str)]) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("retention_{name}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("models")).unwrap();
+        for (file, body) in files {
+            std::fs::write(dir.join("models").join(file), body).unwrap();
+        }
+        dir
+    }
+
+    fn config_from(dir: &Path) -> CleanupConfig {
+        let loaded = CleanupConfig::load_models(dir.to_str().unwrap());
+        CleanupConfig {
+            model_configs: loaded.configs,
+            held_models: loaded.held,
+            hold_all_reason: loaded.hold_all_reason,
+            ..CleanupConfig::default()
+        }
+    }
+
+    #[test]
+    fn a_model_whose_yaml_does_not_parse_is_held_and_the_others_are_unaffected() {
+        let dir = scratch_models_dir(
+            "held",
+            &[
+                // a unit suffix on a number: the whole file fails to deserialize
+                (
+                    "mrms-qpe.yaml",
+                    "model: { id: mrms-qpe }\ndimensions: { type: observation }\nretention: { hours: 72h }\n",
+                ),
+                // the file is named differently from its model id: both names are held
+                (
+                    "nightlights.yaml",
+                    "model: { id: viirs }\nretention: { static: yes please }\n",
+                ),
+                // not YAML at all: only the file name is known
+                ("gfs.yaml", "model: [unterminated\n"),
+                ("hrrr.yaml", "model: { id: hrrr }\nretention: { hours: 24, keep_latest_runs: 4 }\n"),
+            ],
+        );
+        let config = config_from(&dir);
+
+        for held in ["mrms-qpe", "viirs", "nightlights", "gfs"] {
+            let reason = config
+                .hold_reason(held)
+                .unwrap_or_else(|| panic!("{held} not held"));
+            assert!(reason.contains(".yaml"), "{reason}");
+            let c = config.get_model_config(held);
+            assert_eq!(c.model_type, ModelType::Static, "{held}");
+            assert!(c.hours >= 24 * 365, "{held}: {} h", c.hours);
+        }
+        // The cutoff a caller might compute from it does not overflow.
+        let _ = Utc::now() - Duration::hours(config.get_model_config("gfs").hours as i64);
+
+        assert_eq!(config.hold_reason("hrrr"), None);
+        assert_eq!(config.get_model_config("hrrr").keep_latest_runs, 4);
+        // A model with no file at all still gets the documented default policy.
+        assert_eq!(config.hold_reason("no-such-model"), None);
+        assert_eq!(config.get_model_config("no-such-model").hours, 24);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn without_any_usable_model_config_every_model_is_held() {
+        // The directory is missing (a config volume that did not mount).
+        let missing =
+            std::env::temp_dir().join(format!("retention_missing_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&missing);
+        let config = config_from(&missing);
+        assert!(config
+            .hold_reason("hrrr")
+            .unwrap()
+            .contains("cannot be read"));
+        assert_eq!(
+            config.get_model_config("viirs").model_type,
+            ModelType::Static
+        );
+
+        // The directory is there but nothing in it parses.
+        let dir = scratch_models_dir("all_broken", &[("hrrr.yaml", "retention: { hours: 24 }\n")]);
+        let config = config_from(&dir);
+        assert!(config.hold_reason("hrrr").unwrap().contains("hrrr.yaml"));
+        assert!(config
+            .hold_reason("gfs")
+            .unwrap()
+            .contains("no usable model config"));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // A config built in code (tests, tools) holds nothing.
+        assert_eq!(CleanupConfig::default().hold_reason("hrrr"), None);
+    }
+
+    #[test]
+    fn every_shipped_model_config_parses() {
+        let config_path = format!("{}/../../config", env!("CARGO_MANIFEST_DIR"));
+        if !Path::new(&config_path).join("models/viirs.yaml").exists() {
+            eprintln!("Skipping test: config/models not found at {config_path}");
+            return;
+        }
+        let loaded = CleanupConfig::load_models(&config_path);
+        assert!(loaded.held.is_empty(), "held models: {:#?}", loaded.held);
+        assert_eq!(loaded.hold_all_reason, None);
     }
 
     #[test]
