@@ -201,6 +201,22 @@ impl ChunkCache {
         evicted
     }
 
+    /// Partial eviction for memory pressure: drop least-recently-used chunks until the cache
+    /// holds at most half of its byte budget ([`Self::memory_limit`] / 2).
+    ///
+    /// The most recently used chunks (the ones the tiles being rendered right now read) stay,
+    /// so a pressure pass no longer makes every render re-read its chunks from object storage
+    /// the way [`Self::clear`] does. Remembered array metadata and fetches under way are left
+    /// alone (a few KiB each; dropping them frees nothing worth having). A cache that already
+    /// is at or below half its budget is not touched.
+    ///
+    /// Returns `(entries evicted, bytes freed)`.
+    pub fn evict_lru_to_half_budget(&mut self) -> (usize, u64) {
+        let before = self.current_memory;
+        let evicted = self.evict_to_target(self.memory_limit / 2);
+        (evicted, before.saturating_sub(self.current_memory) as u64)
+    }
+
     /// Get the current memory usage in bytes.
     pub fn memory_usage(&self) -> usize {
         self.current_memory
@@ -377,6 +393,65 @@ mod tests {
         let evicted = cache.evict_to_target(before / 2);
         assert!(evicted > 0);
         assert!(cache.memory_usage() <= before / 2);
+    }
+
+    /// WX-142: memory pressure evicts the least recently used half of the budget, not the
+    /// whole cache.
+    #[test]
+    fn evict_lru_to_half_budget_keeps_the_most_recently_used_chunks() {
+        // budget 640 bytes = ten 64-byte chunks
+        let mut cache = ChunkCache::new(640);
+        for i in 0..10 {
+            cache.insert((0, i, 0), vec![i as f32; 16]);
+        }
+        assert_eq!(cache.memory_usage(), 640);
+        // chunk 0 is the oldest insert, but it was just used
+        assert!(cache.get(&(0, 0, 0)).is_some());
+        cache.remember_opened_array(
+            "grids/a.zarr",
+            "rev",
+            OpenedArray {
+                metadata: Arc::new(
+                    serde_json::from_str(
+                        r#"{"zarr_format":3,"node_type":"array","shape":[1],"data_type":"float32","chunk_grid":{"name":"regular","configuration":{"chunk_shape":[1]}},"chunk_key_encoding":{"name":"default"},"fill_value":0.0,"codecs":[{"name":"bytes"}]}"#,
+                    )
+                    .expect("array metadata"),
+                ),
+                array_path: "/".to_string(),
+                opened_at: std::time::Instant::now(),
+            },
+        );
+        let evictions_before = cache.stats().evictions;
+
+        let (evicted, bytes) = cache.evict_lru_to_half_budget();
+
+        assert_eq!((evicted, bytes), (5, 320));
+        assert_eq!(cache.memory_usage(), 320);
+        assert_eq!(cache.len(), 5);
+        assert_eq!(cache.stats().evictions, evictions_before + 5);
+        // least recently used went: 1..=5; kept: 6..=9 and the freshly used 0
+        for i in 1..=5 {
+            assert!(!cache.contains(&(0, i, 0)), "chunk {i} should be evicted");
+        }
+        for i in [0, 6, 7, 8, 9] {
+            assert!(cache.contains(&(0, i, 0)), "chunk {i} should be kept");
+        }
+        // array metadata is not chunk memory and survives
+        assert!(cache.opened_array("grids/a.zarr", "rev").is_some());
+
+        // already at half the budget: nothing more to do
+        assert_eq!(cache.evict_lru_to_half_budget(), (0, 0));
+        assert_eq!(cache.len(), 5);
+
+        // uneven sizes: stops as soon as usage is <= half, never empties needlessly
+        let mut cache = ChunkCache::new(1000);
+        cache.insert((1, 0, 0), vec![0.0; 100]); // 400 bytes, oldest
+        cache.insert((1, 1, 0), vec![0.0; 50]); // 200
+        cache.insert((1, 2, 0), vec![0.0; 75]); // 300
+        assert_eq!(cache.evict_lru_to_half_budget(), (1, 400));
+        assert_eq!(cache.memory_usage(), 500);
+        // an empty cache is fine
+        assert_eq!(ChunkCache::new(0).evict_lru_to_half_budget(), (0, 0));
     }
 
     /// The accounting is exactly what is held, whatever the mix of sizes, duplicate keys and
