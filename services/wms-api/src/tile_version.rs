@@ -66,11 +66,11 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
-use storage::{Catalog, CatalogEntry};
+use storage::{CacheKey, Catalog, CatalogEntry};
 use tokio::sync::Mutex as AsyncMutex;
 use tracing::debug;
 use wms_common::cache_control::{TimeSelection, LATEST_MAX_AGE_SECS};
-use wms_common::WmsResult;
+use wms_common::{BoundingBox, CrsCode, WmsResult};
 
 /// How long a resolved version is reused before the catalog is asked again.
 ///
@@ -359,6 +359,102 @@ impl TileRequestDims<'_> {
             }),
             entry_ttl: unresolved.then(unresolved_ttl),
         }
+    }
+}
+
+/// The dimensions of a tile request as GetTile resolves them, owned so they can
+/// travel to the tasks that render the same tile set later (neighbour prefetch)
+/// or without a request (startup warming).
+///
+/// The one rule it exists for: a request without `ELEVATION` is a request for
+/// the layer's default level, and that level is part of the key. GetTile
+/// substitutes it before building the key, so every other writer of the tile
+/// caches has to as well. Prefetch and warming used to build their keys with
+/// `elevation: None` and wrote entries no request could read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedTileDims {
+    pub is_observation: bool,
+    pub observation_time: Option<DateTime<Utc>>,
+    pub run: Option<DateTime<Utc>>,
+    pub forecast_hour: Option<u32>,
+    /// The requested `ELEVATION`, or the layer's default level without one.
+    pub elevation: Option<String>,
+}
+
+impl ResolvedTileDims {
+    /// Dimensions of a request for a layer whose configured default level is
+    /// `default_level`. `elevation` is the request's `ELEVATION`, verbatim.
+    pub fn for_request(
+        is_observation: bool,
+        observation_time: Option<DateTime<Utc>>,
+        run: Option<DateTime<Utc>>,
+        forecast_hour: Option<u32>,
+        elevation: Option<&str>,
+        default_level: Option<&str>,
+    ) -> Self {
+        Self {
+            is_observation,
+            observation_time,
+            run,
+            forecast_hour,
+            elevation: elevation.or(default_level).map(str::to_string),
+        }
+    }
+
+    /// The borrowed form [`TileRequestDims::cache_plan`] is defined on.
+    pub fn dims(&self) -> TileRequestDims<'_> {
+        TileRequestDims {
+            is_observation: self.is_observation,
+            observation_time: self.observation_time,
+            run: self.run,
+            forecast_hour: self.forecast_hour,
+            elevation: self.elevation.as_deref(),
+        }
+    }
+}
+
+/// The two cache keys of one tile.
+#[derive(Debug, Clone)]
+pub struct TileCacheKeys {
+    /// In-memory (L1) key.
+    pub l1: String,
+    /// Redis (L2) key.
+    pub l2: CacheKey,
+}
+
+/// The CRS a TileMatrixSet's tiles are keyed under in L2.
+pub fn tile_matrix_set_crs(tile_matrix_set: &str) -> CrsCode {
+    if tile_matrix_set == "WorldCRS84Quad" {
+        CrsCode::Epsg4326
+    } else {
+        CrsCode::Epsg3857
+    }
+}
+
+/// L1 and L2 keys of a tile, for every reader and writer of the tile caches
+/// (GetTile, neighbour prefetch, startup warming). `dimension_suffix` is
+/// [`TileCachePlan::dimension_suffix`].
+pub fn tile_cache_keys(
+    tile_matrix_set: &str,
+    layer: &str,
+    style: &str,
+    z: u32,
+    x: u32,
+    y: u32,
+    dimension_suffix: Option<&str>,
+) -> TileCacheKeys {
+    TileCacheKeys {
+        l1: l1_cache_key(tile_matrix_set, layer, style, z, x, y, dimension_suffix),
+        l2: CacheKey::new(
+            layer,
+            style,
+            tile_matrix_set_crs(tile_matrix_set),
+            BoundingBox::new(x as f64, y as f64, z as f64, 0.0),
+            256,
+            256,
+            dimension_suffix.map(str::to_string),
+            "png",
+        ),
     }
 }
 

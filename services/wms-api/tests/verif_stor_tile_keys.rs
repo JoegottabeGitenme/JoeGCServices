@@ -11,7 +11,9 @@
 
 use chrono::{TimeZone, Utc};
 use wms_api::layer_config::LayerConfigRegistry;
-use wms_api::tile_version::{l1_cache_key, LatestVersion, TileRequestDims, TILE_GEOMETRY};
+use wms_api::tile_version::{
+    l1_cache_key, LatestVersion, ResolvedTileDims, TileRequestDims, TILE_GEOMETRY,
+};
 
 fn registry() -> LayerConfigRegistry {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config");
@@ -58,10 +60,16 @@ fn gettile_default_suffix(default_level: Option<&str>, forecast_hour: Option<u32
     .expect("cache_plan always returns a suffix")
 }
 
-/// F-STOR-03. handlers/wmts.rs:1477-1483 (`prefetch_single_tile`) builds its key
-/// with `elevation: None`, while GetTile (the only reader) always substitutes the
-/// layer's default level. For every layer that has a level the prefetched tile is
-/// written to Redis under a key no request ever reads.
+/// F-STOR-03 / WX-053. `prefetch_single_tile` built its key with `elevation: None`, while
+/// GetTile (the only reader) always substitutes the layer's default level. For every layer
+/// that has a level the prefetched tile was written to Redis under a key no request ever
+/// read (201 of 201 configured layers).
+///
+/// Prefetch now receives the triggering request's `ResolvedTileDims`: the value GetTile
+/// builds with `ResolvedTileDims::for_request` (which is where the default level is
+/// substituted) and derives its own key from. This test builds that value the way GetTile
+/// does for a request with no dimensions and checks, for every configured layer, that the
+/// suffix prefetch derives from it is the one a later dimension-less GetTile reads.
 #[test]
 fn prefetched_tiles_are_stored_under_the_key_gettile_reads() {
     let reg = registry();
@@ -72,20 +80,23 @@ fn prefetched_tiles_are_stored_under_the_key_gettile_reads() {
         all.len()
     );
 
-    let prefetch_suffix = TileRequestDims {
-        is_observation: false,
-        observation_time: None,
-        run: None,
-        forecast_hour: None,
-        elevation: None,
-    }
-    .cache_plan(Some(&latest()))
-    .dimension_suffix
-    .unwrap();
+    // handlers/wmts.rs wmts_get_tile -> PrefetchJob { dims: resolved_dims.clone(), .. }
+    // -> prefetch_single_tile: job.dims.dims().cache_plan(..)
+    let prefetch_suffix = |default_level: Option<&str>| {
+        let handed_over =
+            ResolvedTileDims::for_request(false, None, None, None, None, default_level);
+        handed_over
+            .dims()
+            .cache_plan(Some(&latest()))
+            .dimension_suffix
+            .unwrap()
+    };
 
     let unreachable: Vec<String> = all
         .iter()
-        .filter(|(_, _, level)| gettile_default_suffix(level.as_deref(), None) != prefetch_suffix)
+        .filter(|(_, _, level)| {
+            gettile_default_suffix(level.as_deref(), None) != prefetch_suffix(level.as_deref())
+        })
         .map(|(m, p, _)| format!("{m}_{p}"))
         .collect();
 
@@ -95,9 +106,47 @@ fn prefetched_tiles_are_stored_under_the_key_gettile_reads() {
          (first few: {:?})",
         unreachable.len(),
         all.len(),
-        prefetch_suffix,
+        prefetch_suffix(all[0].2.as_deref()),
         gettile_default_suffix(all[0].2.as_deref(), None),
         &unreachable[..unreachable.len().min(5)]
+    );
+
+    // The premise of the finding still holds for a key built WITHOUT the default level, so
+    // the check above is not vacuous: such a key is unreadable for every layer with a level.
+    let without_level = TileRequestDims {
+        is_observation: false,
+        observation_time: None,
+        run: None,
+        forecast_hour: None,
+        elevation: None,
+    }
+    .cache_plan(Some(&latest()))
+    .dimension_suffix
+    .unwrap();
+    let with_level = all.iter().filter(|(_, _, level)| level.is_some()).count();
+    assert!(with_level > 50);
+    assert!(all
+        .iter()
+        .filter(|(_, _, level)| level.is_some())
+        .all(|(_, _, level)| gettile_default_suffix(level.as_deref(), None) != without_level));
+
+    // An explicit ELEVATION / FORECAST on the triggering request is carried to its neighbours.
+    let explicit = ResolvedTileDims::for_request(
+        false,
+        None,
+        None,
+        Some(6),
+        Some("500 mb"),
+        Some("2 m above ground"),
+    );
+    assert_eq!(explicit.elevation.as_deref(), Some("500 mb"));
+    assert_eq!(
+        explicit
+            .dims()
+            .cache_plan(Some(&latest()))
+            .dimension_suffix
+            .unwrap(),
+        format!("t6_500_mb@r1700000000f0m0.{TILE_GEOMETRY}")
     );
 }
 

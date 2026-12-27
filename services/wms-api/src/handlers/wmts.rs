@@ -18,12 +18,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use tracing::{debug, error, info, instrument};
 
-use storage::CacheKey;
-use wms_common::{
-    cache_control::TimeSelection,
-    tile::{web_mercator_tile_matrix_set, wgs84_tile_to_latlon_bounds},
-    BoundingBox, CrsCode, TileCoord,
-};
+use wms_common::{cache_control::TimeSelection, tile::wgs84_tile_to_latlon_bounds, TileCoord};
 
 use super::common::{
     convert_png_to_jpeg, convert_png_to_webp, get_valid_styles_from_file,
@@ -34,7 +29,10 @@ use super::common::{
 use crate::layer_config::LayerConfigRegistry;
 use crate::model_config::ModelDimensionRegistry;
 use crate::state::AppState;
-use crate::tile_version::{l1_cache_key, resolve_latest_version, TileCachePlan, TileRequestDims};
+use crate::tile_version::{
+    resolve_latest_version, tile_cache_keys, wind_barb_components, ResolvedTileDims, TileCacheKeys,
+    TileCachePlan,
+};
 use storage::ParameterAvailability;
 
 // ============================================================================
@@ -1159,9 +1157,11 @@ async fn wmts_get_tile(
 
     // Get effective elevation - preserve original value for data lookup
     // URL encoding uses %20 for space, which becomes a space when parsed
-    // We must NOT convert spaces to underscores here - that breaks catalog lookup
-    let effective_elevation: Option<String> = match elevation {
-        Some(elev) => Some(elev.to_string()),
+    // We must NOT convert spaces to underscores here - that breaks catalog lookup.
+    // A request without ELEVATION is a request for the layer's default level;
+    // `ResolvedTileDims` carries that to the key and to neighbour prefetch.
+    let default_level: Option<String> = match elevation {
+        Some(_) => None,
         None => {
             let configs = state.layer_configs.read().await;
             configs
@@ -1170,7 +1170,15 @@ async fn wmts_get_tile(
                 .map(|s| s.to_string())
         }
     };
-    let elevation = effective_elevation.as_deref();
+    let resolved_dims = ResolvedTileDims::for_request(
+        state.model_dimensions.is_observation(model),
+        observation_time,
+        run,
+        forecast_hour,
+        elevation,
+        default_level.as_deref(),
+    );
+    let elevation = resolved_dims.elevation.as_deref();
 
     info!(layer = %layer, style = %style, tile_matrix_set = %tile_matrix_set, z = z, x = x, y = y, forecast_hour = ?forecast_hour, elevation = ?elevation, "GetTile request");
 
@@ -1178,13 +1186,7 @@ async fn wmts_get_tile(
     // latest tile changes when new data arrives, so its cache key must say which
     // data it was rendered from, and its Cache-Control must be short. See
     // `tile_version` for the why.
-    let dims = TileRequestDims {
-        is_observation: state.model_dimensions.is_observation(model),
-        observation_time,
-        run,
-        forecast_hour,
-        elevation,
-    };
+    let dims = resolved_dims.dims();
 
     // Resolve "latest" to the concrete dataset BEFORE building the key, so new
     // data means a new key instead of an old tile served from "current". Only
@@ -1214,26 +1216,12 @@ async fn wmts_get_tile(
         entry_ttl,
     } = dims.cache_plan(latest_version.as_ref());
 
-    // Use appropriate CRS code based on TileMatrixSet
-    let crs_code = if tile_matrix_set == "WorldCRS84Quad" {
-        CrsCode::Epsg4326
-    } else {
-        CrsCode::Epsg3857
-    };
-
-    let cache_key = CacheKey::new(
-        layer,
-        style,
-        crs_code,
-        BoundingBox::new(x as f64, y as f64, z as f64, 0.0),
-        256,
-        256,
-        dimension_suffix.clone(),
-        "png",
-    );
-
-    // Cache key includes TileMatrixSet to avoid collisions between different projections
-    let cache_key_str = l1_cache_key(
+    // L1 and L2 keys, built by the function prefetch and warming use too. Both
+    // tell the two TileMatrixSets apart (L1 by name, L2 by CRS code).
+    let TileCacheKeys {
+        l1: cache_key_str,
+        l2: cache_key,
+    } = tile_cache_keys(
         tile_matrix_set,
         layer,
         style,
@@ -1245,27 +1233,7 @@ async fn wmts_get_tile(
 
     // Get tile bounds based on TileMatrixSet
     let coord = TileCoord::new(z, x, y);
-
-    let latlon_bbox = if tile_matrix_set == "WorldCRS84Quad" {
-        // WorldCRS84Quad uses linear lat/lon mapping
-        wgs84_tile_to_latlon_bounds(&coord)
-    } else {
-        // WebMercatorQuad uses Mercator projection
-        let tms = web_mercator_tile_matrix_set();
-        let _bbox = match tms.tile_bbox(&coord) {
-            Some(bbox) => bbox,
-            None => {
-                return wmts_exception("TileOutOfRange", "Invalid tile", StatusCode::BAD_REQUEST)
-            }
-        };
-        wms_common::tile::tile_to_latlon_bounds(&coord)
-    };
-    let bbox_array = [
-        latlon_bbox.min_x as f32,
-        latlon_bbox.min_y as f32,
-        latlon_bbox.max_x as f32,
-        latlon_bbox.max_y as f32,
-    ];
+    let bbox_array = tile_latlon_bbox(tile_matrix_set, &coord);
 
     // Check L1 cache
     if state.optimization_config.l1_cache_enabled {
@@ -1395,58 +1363,9 @@ async fn wmts_get_tile(
         style_file
     };
 
-    // Check if model requires full grid reads (non-geographic projection)
-    let requires_full_grid = state.model_dimensions.requires_full_grid(model);
-
-    // Row spacing of the requested tile: Mercator only for WebMercatorQuad. A
-    // WorldCRS84Quad tile is linear in latitude (its bbox above is too), so it
-    // must not be resampled or positioned with Mercator rows.
-    let tile_rows = crate::rendering::RowSpacing::for_tile_matrix_set(tile_matrix_set);
-
-    // Render the tile
-    let result = if parameter == "WIND_BARBS" {
-        // Wind barbs style file
-        let wind_style_file = style_file;
-
-        // Check if model uses speed/direction (WSPD/WDIR) or U/V components (UGRD/VGRD)
-        // NDFD uses speed/direction, most other models use U/V components
-        let uses_speed_direction = model.starts_with("nbm") || model == "ndfd";
-
-        if uses_speed_direction {
-            crate::rendering::render_wind_barbs_speed_direction(
-                &state.catalog,
-                &state.grid_processor_factory,
-                model,
-                Some(tile_rows),
-                256,
-                256,
-                bbox_array,
-                observation_time,
-                forecast_hour,
-                elevation,
-                Some(&wind_style_file),
-                None, // Use default style
-            )
-            .await
-        } else {
-            crate::rendering::render_wind_barbs_uv(
-                &state.catalog,
-                &state.grid_processor_factory,
-                model,
-                Some(tile_rows),
-                256,
-                256,
-                bbox_array,
-                forecast_hour,
-                elevation,
-                Some(&wind_style_file),
-                None, // Use default style
-            )
-            .await
-        }
-    } else if style == "isolines" {
-        // Isolines are not supported for radar/satellite imagery, but ARE supported
-        // for gridded forecast products like NDFD (even though NDFD uses observation-style TIME dimension)
+    // Isolines are not supported for radar/satellite imagery, but ARE supported
+    // for gridded forecast products like NDFD (even though NDFD uses observation-style TIME dimension)
+    if parameter != "WIND_BARBS" && style == "isolines" {
         let is_imagery_model = matches!(
             model,
             "mrms" | "mrms-qpe" | "goes18" | "goes19" | "goes18-fulldisk" | "goes19-fulldisk"
@@ -1458,43 +1377,23 @@ async fn wmts_get_tile(
                 StatusCode::BAD_REQUEST,
             );
         }
-        crate::rendering::render_isolines_tile_with_level(
-            &state.catalog,
-            &state.grid_processor_factory,
+    }
+
+    // Render the tile, with the renderer neighbour prefetch and startup warming
+    // use too, so all three draw the same pixels for the same key.
+    let result = render_tile_png(
+        &state,
+        &TileRender {
             model,
-            &parameter,
-            Some(coord),
-            256,
-            256,
-            bbox_array,
-            &style_file,
-            "isolines",
-            forecast_hour,
-            observation_time,
-            elevation,
-            tile_rows.is_mercator(),
-        )
-        .await
-    } else {
-        crate::rendering::render_weather_data(
-            &state.catalog,
-            &state.metrics,
-            model,
-            &parameter,
-            forecast_hour,
-            observation_time,
-            elevation,
-            256,
-            256,
-            Some(bbox_array),
-            &style_file,
-            Some(style),
-            tile_rows.is_mercator(),
-            &state.grid_processor_factory,
-            requires_full_grid,
-        )
-        .await
-    };
+            parameter: &parameter,
+            style,
+            style_file: &style_file,
+            tile_matrix_set,
+            coord,
+            dims: &resolved_dims,
+        },
+    )
+    .await;
 
     match result {
         Ok(png_data) => {
@@ -1551,8 +1450,12 @@ async fn wmts_get_tile(
             {
                 spawn_tile_prefetch(
                     state.clone(),
-                    layer.to_string(),
-                    style.to_string(),
+                    PrefetchJob {
+                        layer: layer.to_string(),
+                        style: style.to_string(),
+                        tile_matrix_set: tile_matrix_set.to_string(),
+                        dims: resolved_dims.clone(),
+                    },
                     coord,
                     state.prefetch_rings,
                 );
@@ -1579,14 +1482,172 @@ async fn wmts_get_tile(
 }
 
 // ============================================================================
+// Tile rendering shared by GetTile, neighbour prefetch and startup warming
+// ============================================================================
+
+/// Lat/lon bounds `[min_lon, min_lat, max_lon, max_lat]` of a tile in its
+/// TileMatrixSet: linear for `WorldCRS84Quad`, Web Mercator otherwise. The
+/// index must have passed [`validate_tile_index`].
+pub(crate) fn tile_latlon_bbox(tile_matrix_set: &str, coord: &TileCoord) -> [f32; 4] {
+    let bbox = if tile_matrix_set == "WorldCRS84Quad" {
+        // WorldCRS84Quad uses linear lat/lon mapping
+        wgs84_tile_to_latlon_bounds(coord)
+    } else {
+        // WebMercatorQuad uses Mercator projection
+        wms_common::tile::tile_to_latlon_bounds(coord)
+    };
+    [
+        bbox.min_x as f32,
+        bbox.min_y as f32,
+        bbox.max_x as f32,
+        bbox.max_y as f32,
+    ]
+}
+
+/// Whether a model's wind barbs are drawn from speed + direction grids (NBM,
+/// NDFD) instead of U/V components. Taken from the table the cache key's
+/// version token uses, so the key always names the datasets that are drawn.
+fn wind_barbs_use_speed_direction(model: &str) -> bool {
+    wind_barb_components(model) != ["UGRD", "VGRD"]
+}
+
+/// One tile to render: a configured layer, a style, a tile of a matrix set and
+/// the resolved dimensions.
+#[derive(Clone, Copy)]
+pub(crate) struct TileRender<'a> {
+    pub model: &'a str,
+    /// Canonical parameter name from the layer config.
+    pub parameter: &'a str,
+    pub style: &'a str,
+    /// Style file of the layer (wind barb style file for `WIND_BARBS`).
+    pub style_file: &'a str,
+    pub tile_matrix_set: &'a str,
+    pub coord: TileCoord,
+    pub dims: &'a ResolvedTileDims,
+}
+
+/// Render a 256x256 PNG tile.
+///
+/// GetTile, neighbour prefetch and startup warming all render through this, with
+/// the same [`ResolvedTileDims`] their cache key was built from. They used to
+/// carry three copies of this dispatch that had drifted apart: prefetch
+/// rendered Web Mercator bounds and no level for whatever matrix set and
+/// dimensions the triggering request had, and knew a different list of
+/// speed/direction models.
+pub(crate) async fn render_tile_png(
+    state: &AppState,
+    tile: &TileRender<'_>,
+) -> Result<Vec<u8>, String> {
+    let TileRender {
+        model,
+        parameter,
+        style,
+        style_file,
+        tile_matrix_set,
+        coord,
+        dims,
+    } = *tile;
+    let bbox_array = tile_latlon_bbox(tile_matrix_set, &coord);
+    let elevation = dims.elevation.as_deref();
+
+    // Row spacing of the requested tile: Mercator only for WebMercatorQuad. A
+    // WorldCRS84Quad tile is linear in latitude (its bbox is too), so it must
+    // not be resampled or positioned with Mercator rows.
+    let tile_rows = crate::rendering::RowSpacing::for_tile_matrix_set(tile_matrix_set);
+
+    if parameter == "WIND_BARBS" {
+        // Check if model uses speed/direction (WSPD/WDIR) or U/V components (UGRD/VGRD)
+        // NBM and NDFD use speed/direction, most other models use U/V components
+        if wind_barbs_use_speed_direction(model) {
+            crate::rendering::render_wind_barbs_speed_direction(
+                &state.catalog,
+                &state.grid_processor_factory,
+                model,
+                Some(tile_rows),
+                256,
+                256,
+                bbox_array,
+                dims.observation_time,
+                dims.forecast_hour,
+                elevation,
+                Some(style_file),
+                None, // Use default style
+            )
+            .await
+        } else {
+            crate::rendering::render_wind_barbs_uv(
+                &state.catalog,
+                &state.grid_processor_factory,
+                model,
+                Some(tile_rows),
+                256,
+                256,
+                bbox_array,
+                dims.forecast_hour,
+                elevation,
+                Some(style_file),
+                None, // Use default style
+            )
+            .await
+        }
+    } else if style == "isolines" {
+        crate::rendering::render_isolines_tile_with_level(
+            &state.catalog,
+            &state.grid_processor_factory,
+            model,
+            parameter,
+            Some(coord),
+            256,
+            256,
+            bbox_array,
+            style_file,
+            "isolines",
+            dims.forecast_hour,
+            dims.observation_time,
+            elevation,
+            tile_rows.is_mercator(),
+        )
+        .await
+    } else {
+        // Check if model requires full grid reads (non-geographic projection)
+        let requires_full_grid = state.model_dimensions.requires_full_grid(model);
+        crate::rendering::render_weather_data(
+            &state.catalog,
+            &state.metrics,
+            model,
+            parameter,
+            dims.forecast_hour,
+            dims.observation_time,
+            elevation,
+            256,
+            256,
+            Some(bbox_array),
+            style_file,
+            Some(style),
+            tile_rows.is_mercator(),
+            &state.grid_processor_factory,
+            requires_full_grid,
+        )
+        .await
+    }
+}
+
+// ============================================================================
 // Tile Prefetching
 // ============================================================================
 
-fn get_tiles_in_rings(center: &TileCoord, rings: u32) -> Vec<TileCoord> {
+/// The tiles in the `rings` rings around `center` that exist in the matrix of
+/// `tile_matrix_set` at that zoom (`WorldCRS84Quad` is twice as wide as high).
+fn get_tiles_in_rings(tile_matrix_set: &str, center: &TileCoord, rings: u32) -> Vec<TileCoord> {
     let z = center.z;
-    let max_tile = 2u32.pow(z) - 1;
-    let cx = center.x as i32;
-    let cy = center.y as i32;
+    let max_row = (1i64 << z) - 1;
+    let max_col = if tile_matrix_set == "WorldCRS84Quad" {
+        (1i64 << (z + 1)) - 1
+    } else {
+        max_row
+    };
+    let cx = center.x as i64;
+    let cy = center.y as i64;
 
     let capacity = if rings == 0 {
         0
@@ -1594,77 +1655,88 @@ fn get_tiles_in_rings(center: &TileCoord, rings: u32) -> Vec<TileCoord> {
         (rings * (rings + 1) * 4) as usize
     };
     let mut tiles = Vec::with_capacity(capacity);
+    let mut push = |x: i64, y: i64| {
+        if x >= 0 && x <= max_col && y >= 0 && y <= max_row {
+            tiles.push(TileCoord::new(z, x as u32, y as u32));
+        }
+    };
 
     for ring in 1..=rings {
-        let r = ring as i32;
+        let r = ring as i64;
 
         for dx in -r..=r {
-            let x = cx + dx;
-            let y = cy - r;
-            if x >= 0 && x <= max_tile as i32 && y >= 0 && y <= max_tile as i32 {
-                tiles.push(TileCoord::new(z, x as u32, y as u32));
-            }
+            push(cx + dx, cy - r);
         }
 
         for dy in -r + 1..=r {
-            let x = cx + r;
-            let y = cy + dy;
-            if x >= 0 && x <= max_tile as i32 && y >= 0 && y <= max_tile as i32 {
-                tiles.push(TileCoord::new(z, x as u32, y as u32));
-            }
+            push(cx + r, cy + dy);
         }
 
-        for dx in (-r + 1..=r).rev() {
-            let x = cx + dx;
-            let y = cy + r;
-            if x >= 0 && x <= max_tile as i32 && y >= 0 && y <= max_tile as i32 {
-                tiles.push(TileCoord::new(z, x as u32, y as u32));
-            }
+        // Bottom row from the corner next to the right column to the bottom-left
+        // corner. (It used to run from `r` down to `-r + 1`: the bottom-right
+        // corner was listed twice and the bottom-left one never.)
+        for dx in (-r..r).rev() {
+            push(cx + dx, cy + r);
         }
 
         for dy in (-r + 1..r).rev() {
-            let x = cx - r;
-            let y = cy + dy;
-            if x >= 0 && x <= max_tile as i32 && y >= 0 && y <= max_tile as i32 {
-                tiles.push(TileCoord::new(z, x as u32, y as u32));
-            }
+            push(cx - r, cy + dy);
         }
     }
 
     tiles
 }
 
-fn spawn_tile_prefetch(
-    state: Arc<AppState>,
+/// What a prefetched neighbour shares with the request that triggered it:
+/// everything but the tile index. A neighbour is only worth rendering if a
+/// later request for it builds the same key, so it must be the same layer,
+/// style, matrix set AND dimensions (with the default level resolved).
+#[derive(Debug, Clone)]
+struct PrefetchJob {
     layer: String,
     style: String,
-    center: TileCoord,
-    rings: u32,
-) {
-    let neighbors = get_tiles_in_rings(&center, rings);
+    tile_matrix_set: String,
+    dims: ResolvedTileDims,
+}
 
-    debug!(layer = %layer, z = center.z, x = center.x, y = center.y, tiles = neighbors.len(), "Spawning prefetch");
+fn spawn_tile_prefetch(state: Arc<AppState>, job: PrefetchJob, center: TileCoord, rings: u32) {
+    let neighbors = get_tiles_in_rings(&job.tile_matrix_set, &center, rings);
 
+    debug!(layer = %job.layer, z = center.z, x = center.x, y = center.y, tiles = neighbors.len(), "Spawning prefetch");
+
+    let mut skipped = 0usize;
     for neighbor in neighbors {
+        // Take the permit BEFORE spawning. Prefetch is best effort: when every
+        // permit is in use the neighbour is dropped, not queued. Queueing meant
+        // one task per neighbour per cache miss (24 at two rings) with nothing
+        // bounding how many piled up behind the semaphore during a burst of
+        // misses; only how many rendered at once was capped.
+        let permit = match state.prefetch_semaphore.clone().try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(_) => {
+                skipped += 1;
+                continue;
+            }
+        };
         let state = state.clone();
-        let layer = layer.clone();
-        let style = style.clone();
-        let semaphore = state.prefetch_semaphore.clone();
+        let job = job.clone();
 
         tokio::spawn(async move {
-            // Acquire a permit to bound concurrent prefetch renders.
-            // This prevents MinIO connection exhaustion when many tiles
-            // miss cache simultaneously (e.g., during time slider loops).
-            let _permit = match semaphore.acquire().await {
-                Ok(permit) => permit,
-                Err(_) => return, // semaphore closed, shutting down
-            };
-            prefetch_single_tile(state, &layer, &style, neighbor).await;
+            // Held for the render: bounds concurrent prefetch renders, which
+            // prevents MinIO connection exhaustion when many tiles miss cache
+            // simultaneously (e.g., during time slider loops).
+            let _permit = permit;
+            prefetch_single_tile(state, &job, neighbor).await;
         });
+    }
+    if skipped > 0 {
+        debug!(layer = %job.layer, skipped = skipped, "Prefetch busy, neighbours skipped");
     }
 }
 
-async fn prefetch_single_tile(state: Arc<AppState>, layer: &str, style: &str, coord: TileCoord) {
+async fn prefetch_single_tile(state: Arc<AppState>, job: &PrefetchJob, coord: TileCoord) {
+    let layer = job.layer.as_str();
+    let style = job.style.as_str();
     let parts: Vec<&str> = layer.split('_').collect();
     let (model, mut parameter) = if parts.len() >= 2 {
         (parts[0], parts[1..].join("_").to_uppercase())
@@ -1672,36 +1744,34 @@ async fn prefetch_single_tile(state: Arc<AppState>, layer: &str, style: &str, co
         return;
     };
 
-    // Resolve canonical parameter name from layer config (see wmts_get_tile for details)
-    let layer_configured = {
+    // Resolve canonical parameter name and style file from layer config (see
+    // wmts_get_tile for details). A layer that is not configured has no style
+    // to render with. Prefetch is only reached after a successful render of
+    // the same layer, so this is a config reload racing the prefetch; skip the
+    // tile rather than panic.
+    let style_file = {
         let configs = state.layer_configs.read().await;
         match configs.get_layer_by_param(model, &parameter) {
             Some(lc) => {
                 parameter = lc.parameter.clone();
-                true
+                configs.get_style_path(lc)
             }
-            None => false,
+            None => return,
         }
     };
 
-    // Prefetch renders the latest dataset with no forecast hour or level, so its
-    // key is the one a latest, dimension-less GetTile builds: same version token
-    // (see `tile_version`), or the short-lived unresolved key.
-    let dims = TileRequestDims {
-        is_observation: state.model_dimensions.is_observation(model),
-        observation_time: None,
-        run: None,
-        forecast_hour: None,
-        elevation: None,
-    };
-    let latest_version = if layer_configured && dims.needs_latest_lookup() {
+    // The neighbour's key is the key GetTile will build for it: the triggering
+    // request's dimensions (default level included), matrix set and style, and
+    // the version token of the dataset those dimensions resolve to.
+    let dims = job.dims.dims();
+    let latest_version = if dims.needs_latest_lookup() {
         resolve_latest_version(
             &state.catalog,
             &state.latest_versions,
             model,
             &parameter,
-            None,
-            None,
+            job.dims.forecast_hour,
+            job.dims.elevation.as_deref(),
         )
         .await
     } else {
@@ -1713,15 +1783,14 @@ async fn prefetch_single_tile(state: Arc<AppState>, layer: &str, style: &str, co
         ..
     } = dims.cache_plan(latest_version.as_ref());
 
-    let cache_key = CacheKey::new(
+    let TileCacheKeys { l2: cache_key, .. } = tile_cache_keys(
+        &job.tile_matrix_set,
         layer,
         style,
-        CrsCode::Epsg3857,
-        BoundingBox::new(coord.x as f64, coord.y as f64, coord.z as f64, 0.0),
-        256,
-        256,
-        dimension_suffix,
-        "png",
+        coord.z,
+        coord.x,
+        coord.y,
+        dimension_suffix.as_deref(),
     );
 
     {
@@ -1731,101 +1800,19 @@ async fn prefetch_single_tile(state: Arc<AppState>, layer: &str, style: &str, co
         }
     }
 
-    let latlon_bbox = wms_common::tile::tile_to_latlon_bounds(&coord);
-    let bbox_array = [
-        latlon_bbox.min_x as f32,
-        latlon_bbox.min_y as f32,
-        latlon_bbox.max_x as f32,
-        latlon_bbox.max_y as f32,
-    ];
-
-    // A layer that is not configured has no style to render with. Prefetch is
-    // only reached after a successful render of the same layer, so this is a
-    // config reload racing the prefetch; skip the tile rather than panic.
-    let Some(style_file) = ({
-        let configs = state.layer_configs.read().await;
-        configured_style_file(&configs, model, &parameter)
-    }) else {
-        return;
-    };
-
-    // Check if model requires full grid reads (non-geographic projection)
-    let requires_full_grid = state.model_dimensions.requires_full_grid(model);
-
-    let result = if parameter == "WIND_BARBS" {
-        // Check if model uses speed/direction (WSPD/WDIR) or U/V components (UGRD/VGRD)
-        let uses_speed_direction = matches!(model, "ndfd");
-
-        if uses_speed_direction {
-            crate::rendering::render_wind_barbs_from_speed_direction_tile(
-                &state.catalog,
-                &state.grid_processor_factory,
-                model,
-                Some(coord),
-                256,
-                256,
-                bbox_array,
-                None, // observation_time - prefetch uses latest
-                None, // forecast_hour
-                None, // level
-                Some(&style_file),
-                None, // Use default style
-            )
-            .await
-        } else {
-            crate::rendering::render_wind_barbs_tile_with_level(
-                &state.catalog,
-                &state.grid_processor_factory,
-                model,
-                Some(coord),
-                256,
-                256,
-                bbox_array,
-                None,
-                None,
-                Some(&style_file),
-                None, // Use default style
-            )
-            .await
-        }
-    } else if style == "isolines" {
-        crate::rendering::render_isolines_tile_with_level(
-            &state.catalog,
-            &state.grid_processor_factory,
+    let result = render_tile_png(
+        &state,
+        &TileRender {
             model,
-            &parameter,
-            Some(coord),
-            256,
-            256,
-            bbox_array,
-            &style_file,
-            "isolines",
-            None, // forecast_hour
-            None, // observation_time - prefetch uses latest
-            None, // level
-            true,
-        )
-        .await
-    } else {
-        crate::rendering::render_weather_data(
-            &state.catalog,
-            &state.metrics,
-            model,
-            &parameter,
-            None,
-            None,
-            None,
-            256,
-            256,
-            Some(bbox_array),
-            &style_file,
-            Some(style),
-            true,
-            &state.grid_processor_factory,
-            requires_full_grid,
-        )
-        .await
-    };
+            parameter: &parameter,
+            style,
+            style_file: &style_file,
+            tile_matrix_set: &job.tile_matrix_set,
+            coord,
+            dims: &job.dims,
+        },
+    )
+    .await;
 
     if let Ok(png_data) = result {
         let mut cache = state.cache.lock().await;
@@ -2329,8 +2316,159 @@ fn normalize_bbox_wmts(bbox: &wms_common::BoundingBox) -> (f64, f64, f64, f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tile_version::LatestVersion;
+    use crate::tile_version::{LatestVersion, TileRequestDims};
     use wms_common::cache_control::LATEST_MAX_AGE_SECS;
+
+    // ---- Neighbour prefetch (WX-053) ----
+
+    /// Prefetch walks the matrix of the request's TileMatrixSet, which is twice
+    /// as wide as high for WorldCRS84Quad. It used to assume a square matrix,
+    /// so the eastern half of a CRS84 level was never a neighbour.
+    #[test]
+    fn prefetch_neighbours_exist_in_the_requests_matrix_set() {
+        // z2: WebMercatorQuad is 4 x 4, WorldCRS84Quad is 8 x 4
+        let east_edge = TileCoord::new(2, 3, 1);
+        let mercator = get_tiles_in_rings("WebMercatorQuad", &east_edge, 1);
+        assert!(mercator.iter().all(|t| t.x < 4 && t.y < 4));
+        assert_eq!(mercator.len(), 5);
+        let crs84 = get_tiles_in_rings("WorldCRS84Quad", &east_edge, 1);
+        assert!(crs84.iter().all(|t| t.x < 8 && t.y < 4));
+        assert_eq!(crs84.len(), 8);
+        assert!(crs84.contains(&TileCoord::new(2, 4, 1)));
+        // every neighbour once, the centre never (the ring walk used to repeat
+        // the bottom-right corner and skip the bottom-left one)
+        for (rings, expected) in [(1u32, 8usize), (2, 24), (3, 48)] {
+            let centre = TileCoord::new(6, 20, 20);
+            let tiles = get_tiles_in_rings("WebMercatorQuad", &centre, rings);
+            let unique: std::collections::HashSet<_> = tiles.iter().copied().collect();
+            assert_eq!(tiles.len(), expected);
+            assert_eq!(unique.len(), expected, "duplicates in {rings} ring(s)");
+            assert!(!unique.contains(&centre));
+            let r = rings as i64;
+            for dx in -r..=r {
+                for dy in -r..=r {
+                    if (dx, dy) != (0, 0) {
+                        let t = TileCoord::new(6, (20 + dx) as u32, (20 + dy) as u32);
+                        assert!(unique.contains(&t), "missing {t:?}");
+                    }
+                }
+            }
+        }
+
+        let far_east = TileCoord::new(2, 7, 3);
+        let crs84 = get_tiles_in_rings("WorldCRS84Quad", &far_east, 2);
+        assert!(!crs84.is_empty());
+        assert!(crs84.iter().all(|t| t.x < 8 && t.y < 4));
+        for tile in crs84 {
+            assert!(
+                validate_tile_index("WorldCRS84Quad", MAX_WMTS_TILE_MATRIX, 2, tile.x, tile.y)
+                    .is_ok()
+            );
+        }
+        // z0: nothing to prefetch around the only Web Mercator tile
+        assert!(get_tiles_in_rings("WebMercatorQuad", &TileCoord::new(0, 0, 0), 2).is_empty());
+        assert_eq!(
+            get_tiles_in_rings("WorldCRS84Quad", &TileCoord::new(0, 0, 0), 2),
+            [TileCoord::new(0, 1, 0)]
+        );
+    }
+
+    /// A prefetched neighbour is keyed and bounded exactly like the GetTile
+    /// request that will read it: same dimensions (default level included),
+    /// same matrix set.
+    #[test]
+    fn a_prefetched_neighbour_has_the_key_and_bounds_gettile_uses_for_it() {
+        let latest = LatestVersion {
+            token: "r1700000000f0m0".to_string(),
+            run: None,
+        };
+        // The triggering request: no ELEVATION, FORECAST=3, WorldCRS84Quad.
+        // GetTile resolves the default level into its dims and hands the same
+        // dims to the prefetch job.
+        let request = ResolvedTileDims::for_request(
+            false,
+            None,
+            None,
+            Some(3),
+            None,
+            Some("2 m above ground"),
+        );
+        let job = PrefetchJob {
+            layer: "gfs_TMP".to_string(),
+            style: "temperature".to_string(),
+            tile_matrix_set: "WorldCRS84Quad".to_string(),
+            dims: request.clone(),
+        };
+        let neighbour = TileCoord::new(3, 9, 2);
+
+        // What prefetch_single_tile builds for the neighbour ...
+        let prefetch_suffix = job.dims.dims().cache_plan(Some(&latest)).dimension_suffix;
+        let prefetch_keys = tile_cache_keys(
+            &job.tile_matrix_set,
+            &job.layer,
+            &job.style,
+            neighbour.z,
+            neighbour.x,
+            neighbour.y,
+            prefetch_suffix.as_deref(),
+        );
+        // ... and what a later GetTile for that tile builds from its own request
+        // (again without ELEVATION, so again the default level).
+        let gettile = ResolvedTileDims::for_request(
+            false,
+            None,
+            None,
+            Some(3),
+            None,
+            Some("2 m above ground"),
+        );
+        let gettile_suffix = gettile.dims().cache_plan(Some(&latest)).dimension_suffix;
+        let gettile_keys = tile_cache_keys(
+            "WorldCRS84Quad",
+            "gfs_TMP",
+            "temperature",
+            3,
+            9,
+            2,
+            gettile_suffix.as_deref(),
+        );
+        assert_eq!(prefetch_keys.l1, gettile_keys.l1);
+        assert_eq!(prefetch_keys.l2.to_string(), gettile_keys.l2.to_string());
+        assert!(
+            prefetch_suffix
+                .as_deref()
+                .unwrap()
+                .contains("t3_2_m_above_ground@"),
+            "{prefetch_suffix:?}"
+        );
+
+        // The two matrix sets never share a key, in either cache.
+        let mercator = tile_cache_keys(
+            "WebMercatorQuad",
+            "gfs_TMP",
+            "temperature",
+            3,
+            9,
+            2,
+            prefetch_suffix.as_deref(),
+        );
+        assert_ne!(mercator.l1, prefetch_keys.l1);
+        assert_ne!(mercator.l2.to_string(), prefetch_keys.l2.to_string());
+
+        // And it is rendered over the CRS84 tile, not the Web Mercator tile with
+        // the same index.
+        let bbox = tile_latlon_bbox(&job.tile_matrix_set, &neighbour);
+        assert_eq!(bbox, [22.5, 22.5, 45.0, 45.0]);
+        assert_ne!(bbox, tile_latlon_bbox("WebMercatorQuad", &neighbour));
+
+        // One list of speed/direction models for GetTile, prefetch and warming.
+        for model in ["nbm-conus", "nbm-alaska", "ndfd"] {
+            assert!(wind_barbs_use_speed_direction(model), "{model}");
+        }
+        for model in ["gfs", "hrrr", "gfswave"] {
+            assert!(!wind_barbs_use_speed_direction(model), "{model}");
+        }
+    }
 
     // ---- Tile index validation on every route (WX-059) ----
 
@@ -2867,14 +3005,14 @@ mod tests {
     #[test]
     fn test_get_tiles_in_rings_ring1() {
         let center = TileCoord::new(4, 8, 8);
-        let tiles = get_tiles_in_rings(&center, 1);
+        let tiles = get_tiles_in_rings("WebMercatorQuad", &center, 1);
         assert_eq!(tiles.len(), 8); // 8 neighboring tiles
     }
 
     #[test]
     fn test_get_tiles_in_rings_ring2() {
         let center = TileCoord::new(4, 8, 8);
-        let tiles = get_tiles_in_rings(&center, 2);
+        let tiles = get_tiles_in_rings("WebMercatorQuad", &center, 2);
         // Ring 1: 8, Ring 2: 16 = 24 total
         assert_eq!(tiles.len(), 24);
     }
@@ -2883,7 +3021,7 @@ mod tests {
     fn test_get_tiles_edge_handling() {
         // Tile at corner of world (z=2, x=0, y=0)
         let center = TileCoord::new(2, 0, 0);
-        let tiles = get_tiles_in_rings(&center, 1);
+        let tiles = get_tiles_in_rings("WebMercatorQuad", &center, 1);
         // Should only return valid tiles (not negative coords)
         assert!(tiles.len() < 8);
         for tile in &tiles {
