@@ -702,11 +702,31 @@ fn bug_f_ogc_01_rest_handler_segment_order_matches_the_advertised_template() {
 }
 
 /// F-OGC-11. Capabilities documents hard-code `http://localhost:8080` as the service URL.
+///
+/// WMS half (WX-027, fixed): the document is built with a placeholder that the handler
+/// fills from `public_url::public_base_url` (PUBLIC_BASE_URL, else Forwarded /
+/// X-Forwarded-* / Host, else localhost). Behaviour is covered by
+/// `public_url::tests::*` and `handlers::wms::tests::capabilities_endpoints_use_the_public_base_url_not_localhost`.
 #[test]
-fn bug_f_ogc_11_capabilities_do_not_hard_code_localhost() {
+fn bug_f_ogc_11_wms_capabilities_do_not_hard_code_localhost() {
     let wms = WMS_SRC
         .matches(r#"xlink:href="http://localhost:8080/wms"#)
         .count();
+    assert_eq!(
+        wms, 0,
+        "OnlineResource points at localhost:8080 in {wms} WMS places"
+    );
+    assert!(
+        WMS_SRC.contains("public_base_url(&headers)"),
+        "the WMS handler must derive the service URL from config / the request"
+    );
+}
+
+/// F-OGC-11, WMTS half. Split from the WMS test by WX-027: `handlers/wmts.rs` belongs to
+/// another fix cluster and is converted to `public_url` in wave 2, so this half is
+/// EXPECTED TO FAIL until then.
+#[test]
+fn bug_f_ogc_11_wmts_capabilities_do_not_hard_code_localhost() {
     let wmts = WMTS_SRC
         .matches(r#"template="http://localhost:8080/wmts/rest/"#)
         .count()
@@ -714,8 +734,7 @@ fn bug_f_ogc_11_capabilities_do_not_hard_code_localhost() {
             .matches(r#"xlink:href="http://localhost:8080/wmts?"#)
             .count();
     assert_eq!(
-        (wms, wmts),
-        (0, 0),
-        "OnlineResource / ResourceURL point at localhost:8080 in {wms} WMS and {wmts} WMTS places"
+        wmts, 0,
+        "ows:Get / ResourceURL point at localhost:8080 in {wmts} WMTS places"
     );
 }

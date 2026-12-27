@@ -12,6 +12,7 @@ pub mod layer_config;
 pub mod memory_pressure;
 pub mod metrics;
 pub mod model_config;
+pub mod public_url;
 pub mod rendering;
 pub mod startup_validation;
 pub mod state;

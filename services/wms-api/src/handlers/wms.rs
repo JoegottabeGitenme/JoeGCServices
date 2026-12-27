@@ -7,7 +7,7 @@
 
 use axum::{
     extract::{Extension, Query},
-    http::{header, StatusCode},
+    http::{header, HeaderMap, StatusCode},
     response::Response,
 };
 use std::collections::HashMap;
@@ -22,6 +22,7 @@ use super::common::{
 use crate::cite;
 use crate::layer_config::LayerConfigRegistry;
 use crate::model_config::ModelDimensionRegistry;
+use crate::public_url::{fill_base_url, public_base_url, BASE_URL_PLACEHOLDER};
 use crate::state::AppState;
 use crate::wms_checks::{MapSizeLimits, WmsVersion};
 use storage::ParameterAvailability;
@@ -336,9 +337,10 @@ impl WmsParams {
 // WMS Handler Entry Point
 // ============================================================================
 
-#[instrument(skip(state))]
+#[instrument(skip(state, headers))]
 pub async fn wms_handler(
     Extension(state): Extension<Arc<AppState>>,
+    headers: HeaderMap,
     Query(query_map): Query<HashMap<String, String>>,
 ) -> Response {
     // Parse parameters with case-insensitive keys (OGC WMS 1.3.0 spec 6.8.1)
@@ -377,7 +379,11 @@ pub async fn wms_handler(
     }
 
     match request.as_deref() {
-        Some("GETCAPABILITIES") => wms_get_capabilities(state, params).await,
+        Some("GETCAPABILITIES") => {
+            // Endpoint URLs in the document must be the address clients use
+            let base_url = public_base_url(&headers);
+            wms_get_capabilities(state, params, &base_url).await
+        }
         Some("GETMAP") => wms_get_map(state, params).await,
         Some("GETFEATUREINFO") => wms_get_feature_info(state, params).await,
         Some(req) => wms_exception(
@@ -397,7 +403,7 @@ pub async fn wms_handler(
 // GetCapabilities
 // ============================================================================
 
-async fn wms_get_capabilities(state: Arc<AppState>, params: WmsParams) -> Response {
+async fn wms_get_capabilities(state: Arc<AppState>, params: WmsParams, base_url: &str) -> Response {
     // Negotiate to a version we implement (WMS 1.3.0 6.2.4). The requested string
     // itself never reaches the document: a 1.1.1 / 9.9.9 / malformed VERSION is
     // answered with the 1.3.0 document, labelled 1.3.0. The cached document is
@@ -409,18 +415,14 @@ async fn wms_get_capabilities(state: Arc<AppState>, params: WmsParams) -> Respon
     // cached, so the single cache slot below stays reserved for the full document.
     let requested = requested_layer_names(&params);
     if !requested.is_empty() {
-        return wms_get_filtered_capabilities(state, version, requested).await;
+        return wms_get_filtered_capabilities(state, version, requested, base_url).await;
     }
 
-    // Check cache first
+    // Check cache first. The cached document carries a placeholder instead of the
+    // service URL (which may come from this request's headers), so nothing one
+    // client sends is ever served to another; the URL is filled in per request.
     if let Some(cached_xml) = state.capabilities_cache.get_wms().await {
-        return Response::builder()
-            .status(StatusCode::OK)
-            // OGC WMS 1.3.0 requires text/xml for capabilities
-            .header(header::CONTENT_TYPE, "text/xml")
-            .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
-            .body(cached_xml.into())
-            .unwrap();
+        return capabilities_response(fill_base_url(&cached_xml, base_url));
     }
 
     // Build capabilities from layer configs (config-driven approach)
@@ -482,10 +484,10 @@ async fn wms_get_capabilities(state: Arc<AppState>, params: WmsParams) -> Respon
     )
     .xml;
 
-    // Cache the result
+    // Cache the result (still carrying the base-URL placeholder)
     state.capabilities_cache.set_wms(xml.clone()).await;
 
-    capabilities_response(xml)
+    capabilities_response(fill_base_url(&xml, base_url))
 }
 
 /// 200 `text/xml` capabilities response (OGC WMS 1.3.0 requires text/xml).
@@ -513,6 +515,7 @@ async fn wms_get_filtered_capabilities(
     state: Arc<AppState>,
     version: WmsVersion,
     requested: Vec<String>,
+    base_url: &str,
 ) -> Response {
     let layer_not_defined = |msg: String| {
         let e = WmsError::LayerNotDefined(msg);
@@ -568,7 +571,7 @@ async fn wms_get_filtered_capabilities(
         return layer_not_defined(layers_message(&without_data, "has no data available"));
     }
 
-    capabilities_response(doc.xml)
+    capabilities_response(fill_base_url(&doc.xml, base_url))
 }
 
 // ============================================================================
@@ -1717,6 +1720,9 @@ fn parse_bbox(bbox_str: &str, crs: Option<&str>, version: Option<&str>) -> Optio
 /// are emitted, and the CITE test layers are left out. Component layers that a
 /// requested composite (WIND_BARBS) is derived from are still read from
 /// `param_availability`, just not emitted.
+///
+/// The service endpoint URLs are written as [`BASE_URL_PLACEHOLDER`]; pass the
+/// result through [`fill_base_url`] before sending it.
 ///TODO we only need the one correct method to create a capabilities document CLAUDE!
 fn build_wms_capabilities_xml_v2(
     version: WmsVersion,
@@ -1918,7 +1924,7 @@ fn build_wms_capabilities_xml_v2(
     <Name>WMS</Name>
     <Title>Weather WMS Service</Title>
     <Abstract>Web Map Service for weather model data</Abstract>
-    <OnlineResource xlink:href="http://localhost:8080/wms"/>
+    <OnlineResource xlink:href="{base}/wms"/>
     <MaxWidth>{}</MaxWidth>
     <MaxHeight>{}</MaxHeight>
   </Service>
@@ -1926,20 +1932,20 @@ fn build_wms_capabilities_xml_v2(
     <Request>
       <GetCapabilities>
         <Format>text/xml</Format>
-        <DCPType><HTTP><Get><OnlineResource xlink:href="http://localhost:8080/wms?"/></Get></HTTP></DCPType>
+        <DCPType><HTTP><Get><OnlineResource xlink:href="{base}/wms?"/></Get></HTTP></DCPType>
       </GetCapabilities>
       <GetMap>
         <Format>image/png</Format>
         <Format>image/jpeg</Format>
         <Format>image/webp</Format>
-        <DCPType><HTTP><Get><OnlineResource xlink:href="http://localhost:8080/wms?"/></Get></HTTP></DCPType>
+        <DCPType><HTTP><Get><OnlineResource xlink:href="{base}/wms?"/></Get></HTTP></DCPType>
       </GetMap>
       <GetFeatureInfo>
         <Format>text/html</Format>
         <Format>application/json</Format>
         <Format>text/xml</Format>
         <Format>text/plain</Format>
-        <DCPType><HTTP><Get><OnlineResource xlink:href="http://localhost:8080/wms?"/></Get></HTTP></DCPType>
+        <DCPType><HTTP><Get><OnlineResource xlink:href="{base}/wms?"/></Get></HTTP></DCPType>
       </GetFeatureInfo>
     </Request>
     <Exception><Format>XML</Format></Exception>
@@ -1964,7 +1970,10 @@ fn build_wms_capabilities_xml_v2(
         size_limits.max_height,
         cite_layers,
         model_layers.join(""),
-        cite_required_dim_layers
+        cite_required_dim_layers,
+        // Service URL: a placeholder here, filled per request by `fill_base_url`
+        // (see `public_url`), so the document can be cached for all clients.
+        base = BASE_URL_PLACEHOLDER
     );
 
     CapabilitiesDoc {
@@ -2500,6 +2509,30 @@ mod tests {
             assert!(!doc.xml.contains("injected"), "{requested:?}");
             assert_eq!(doc.xml, build(None).xml, "one document for every client");
         }
+    }
+
+    #[test]
+    fn capabilities_endpoints_use_the_public_base_url_not_localhost() {
+        // F-OGC-11: the builder writes a placeholder, the handler fills in the
+        // request's public base URL.
+        let raw = build(None).xml;
+        assert_eq!(raw.matches(BASE_URL_PLACEHOLDER).count(), 4);
+        assert!(!raw.contains("localhost"));
+
+        let xml = fill_base_url(&raw, "https://weather.example.org");
+        assert!(is_well_formed(&xml));
+        assert!(!xml.contains(BASE_URL_PLACEHOLDER));
+        assert!(xml.contains(r#"<OnlineResource xlink:href="https://weather.example.org/wms"/>"#));
+        assert_eq!(
+            xml.matches(r#"<DCPType><HTTP><Get><OnlineResource xlink:href="https://weather.example.org/wms?"/></Get></HTTP></DCPType>"#)
+                .count(),
+            3,
+            "GetCapabilities, GetMap and GetFeatureInfo endpoints"
+        );
+        // two clients behind different hosts get different documents from one cached copy
+        let other = fill_base_url(&raw, "http://127.0.0.1:8080");
+        assert!(other.contains(r#"xlink:href="http://127.0.0.1:8080/wms?""#));
+        assert!(!other.contains("weather.example.org"));
     }
 
     #[test]
