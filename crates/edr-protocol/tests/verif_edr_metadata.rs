@@ -98,9 +98,14 @@ fn ok_extent_shapes() {
         json!([["2026-12-01T00:00:00Z", null]])
     );
     assert!(v["temporal"]["trs"].as_str().unwrap().contains("Gregorian"));
-    assert_eq!(v["vertical"]["interval"], json!([[500.0, 850.0]]));
-    assert_eq!(v["vertical"]["values"], json!([500.0, 700.0, 850.0]));
-    assert_eq!(v["vertical"]["vrs"], "hPa");
+    // WX-069 (owner decision): strings, a real vrs, and the unit symbol in `unit`
+    assert_eq!(v["vertical"]["interval"], json!([["500", "850"]]));
+    assert_eq!(v["vertical"]["values"], json!(["500", "700", "850"]));
+    assert!(v["vertical"]["vrs"]
+        .as_str()
+        .unwrap()
+        .starts_with("PARAMETRICCRS["));
+    assert_eq!(v["vertical"]["unit"], "hPa");
 }
 
 #[test]

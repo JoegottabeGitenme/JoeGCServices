@@ -1755,15 +1755,40 @@ components:
               type: string
         vertical:
           type: object
+          description: |
+            The numeric levels of the collection (OGC 19-086r6 Annex C.8). Level values are
+            STRINGS in their shortest decimal form (`"850"`, `"2"`), the form `z=` accepts.
+          required:
+            - interval
+            - vrs
           properties:
             interval:
               type: array
+              description: One [min, max] pair.
               items:
                 type: array
                 items:
-                  type: number
+                  type: string
+              example: [["500", "850"]]
+            values:
+              type: array
+              description: Every level available, ascending.
+              items:
+                type: string
+              example: ["500", "700", "850"]
             vrs:
               type: string
+              description: |
+                The vertical reference system as WKT2: a parametric pressure CRS for isobaric
+                levels, a vertical CRS for heights above ground or above mean sea level, an
+                "Unspecified vertical level" CRS when the reference is not known. Not a unit.
+              example: 'PARAMETRICCRS["Atmospheric pressure",PDATUM["Zero pressure"],CS[parametric,1],AXIS["pressure (hPa)",down],PARAMETRICUNIT["hectopascal",100.0]]'
+            unit:
+              type: string
+              description: |
+                Unit symbol of the level values (`hPa`, `m`); absent when the reference is
+                unspecified. (An extension member; before WX-069 `vrs` held this symbol.)
+              example: hPa
 
     Instances:
       type: object

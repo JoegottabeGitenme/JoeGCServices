@@ -8,6 +8,7 @@ use axum::{
 use edr_protocol::{
     parameters::Parameter, responses::ExceptionResponse, Collection, CollectionList,
     ConditionsCoverage, CustomDimension, DataQueries, Extent, TemporalExtent, VerticalExtent,
+    VerticalReference,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -93,16 +94,9 @@ async fn build_extent_from_catalog_filtered(
 
     // Build vertical extent from ACTUALLY AVAILABLE levels only
     let mut level_values: Vec<f64> = Vec::new();
-    let mut has_pressure_levels = false;
-    let mut has_height_levels = false;
 
-    // Determine VRS based on level_filter type
+    // The vertical reference system follows from the level_filter type
     let level_type = &collection_def.level_filter.level_type;
-    if level_type == "isobaric" || level_type.contains("pressure") {
-        has_pressure_levels = true;
-    } else if level_type.contains("height") || level_type.contains("ground") {
-        has_height_levels = true;
-    }
 
     for param in &collection_def.parameters {
         // Get available levels for this parameter from availability cache
@@ -138,15 +132,7 @@ async fn build_extent_from_catalog_filtered(
         // Sort levels
         level_values.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
 
-        let vrs = if has_pressure_levels {
-            Some("hPa".to_string())
-        } else if has_height_levels {
-            Some("m".to_string())
-        } else {
-            None
-        };
-
-        let vertical = VerticalExtent::with_levels(level_values, vrs);
+        let vertical = VerticalExtent::with_reference(level_values, vertical_reference(level_type));
         extent = extent.with_vertical(vertical);
     }
 
@@ -182,6 +168,22 @@ async fn build_extent_from_catalog_filtered(
     }
 
     extent
+}
+
+/// The vertical reference system of a collection's numeric levels, from its `level_type`
+/// (`extent.vertical.vrs` and `.unit`): isobaric levels are pressures in hPa, heights are
+/// metres above ground or above mean sea level; for anything else the reference is stated
+/// as unspecified and no unit is claimed.
+pub fn vertical_reference(level_type: &str) -> VerticalReference {
+    if level_type == "isobaric" || level_type.contains("pressure") {
+        VerticalReference::Pressure
+    } else if level_type.contains("msl") {
+        VerticalReference::HeightAboveMeanSeaLevel
+    } else if level_type.contains("height") || level_type.contains("ground") {
+        VerticalReference::HeightAboveGround
+    } else {
+        VerticalReference::Unspecified
+    }
 }
 
 /// Filter collection parameters to only those with available data.
@@ -1352,6 +1354,41 @@ fn build_astro_collection(base_url: &str) -> Collection {
 #[cfg(test)]
 mod tests {
     use edr_protocol::{Collection, CollectionList, DataQueries};
+
+    /// WX-069: `extent.vertical.vrs` is a reference system chosen by the level type, the
+    /// unit symbol is separate.
+    #[test]
+    fn the_vertical_reference_follows_the_level_type() {
+        use super::vertical_reference;
+        use edr_protocol::{VerticalExtent, VerticalReference};
+
+        assert_eq!(vertical_reference("isobaric"), VerticalReference::Pressure);
+        assert_eq!(
+            vertical_reference("height_above_ground"),
+            VerticalReference::HeightAboveGround
+        );
+        assert_eq!(
+            vertical_reference("height_above_msl"),
+            VerticalReference::HeightAboveMeanSeaLevel
+        );
+        for other in ["depth_below_surface", "cloud_layer", "mixed", "surface"] {
+            assert_eq!(
+                vertical_reference(other),
+                VerticalReference::Unspecified,
+                "{other}"
+            );
+        }
+
+        let extent = serde_json::to_value(VerticalExtent::with_reference(
+            vec![10.0, 2.0],
+            vertical_reference("height_above_ground"),
+        ))
+        .unwrap();
+        assert_eq!(extent["interval"], serde_json::json!([["2", "10"]]));
+        assert_eq!(extent["values"], serde_json::json!(["2", "10"]));
+        assert_eq!(extent["unit"], "m");
+        assert!(extent["vrs"].as_str().unwrap().starts_with("VERTCRS["));
+    }
 
     #[test]
     fn test_collection_creation() {

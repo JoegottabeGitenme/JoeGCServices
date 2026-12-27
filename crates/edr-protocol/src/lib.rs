@@ -57,7 +57,7 @@ pub use queries::{
 pub use responses::{ConformanceClasses, LandingPage};
 pub use types::{
     Crs, CustomDimension, Extent, Link, LinkVariables, SpatialExtent, TemporalExtent,
-    VerticalExtent,
+    VerticalExtent, VerticalReference,
 };
 
 /// EDR API conformance class URIs (OGC API - EDR v1.0)

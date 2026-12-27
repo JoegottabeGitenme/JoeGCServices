@@ -224,25 +224,100 @@ impl TemporalExtent {
     }
 }
 
+/// What the numbers of a vertical extent are measured in / from.
+///
+/// It decides the two members that describe the levels: `vrs`, a WKT2 description of the
+/// vertical reference system (what the EDR schema asks for), and `unit`, the plain unit
+/// symbol clients label values with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerticalReference {
+    /// Isobaric surfaces, in hPa.
+    Pressure,
+    /// Height above the local ground surface, in metres.
+    HeightAboveGround,
+    /// Height above mean sea level, in metres.
+    HeightAboveMeanSeaLevel,
+    /// Levels whose reference is not known to the service (no unit is stated).
+    Unspecified,
+}
+
+impl VerticalReference {
+    /// The reference a bare unit symbol implies (`hPa` / `mb` / `Pa`: pressure; `m`: height
+    /// above ground); `Unspecified` for anything else or no unit.
+    pub fn from_unit(unit: Option<&str>) -> Self {
+        match unit.map(str::trim) {
+            Some("hPa") | Some("mb") | Some("mbar") | Some("Pa") => Self::Pressure,
+            Some("m") => Self::HeightAboveGround,
+            _ => Self::Unspecified,
+        }
+    }
+
+    /// The WKT2 (ISO 19162) description of the reference system.
+    pub fn wkt(self) -> &'static str {
+        match self {
+            // pressure grows downwards
+            Self::Pressure => {
+                "PARAMETRICCRS[\"Atmospheric pressure\",PDATUM[\"Zero pressure\"],CS[parametric,1],AXIS[\"pressure (hPa)\",down],PARAMETRICUNIT[\"hectopascal\",100.0]]"
+            }
+            Self::HeightAboveGround => {
+                "VERTCRS[\"Height above ground level\",VDATUM[\"Ground surface (local terrain)\"],CS[vertical,1],AXIS[\"height above ground (h)\",up],LENGTHUNIT[\"metre\",1.0]]"
+            }
+            Self::HeightAboveMeanSeaLevel => {
+                "VERTCRS[\"Height above mean sea level\",VDATUM[\"Mean Sea Level\"],CS[vertical,1],AXIS[\"gravity-related height (H)\",up],LENGTHUNIT[\"metre\",1.0]]"
+            }
+            Self::Unspecified => {
+                "VERTCRS[\"Unspecified vertical level\",VDATUM[\"Unspecified\"],CS[vertical,1],AXIS[\"level\",unspecified]]"
+            }
+        }
+    }
+
+    /// The unit symbol of the level values, when one is known.
+    pub fn unit(self) -> Option<&'static str> {
+        match self {
+            Self::Pressure => Some("hPa"),
+            Self::HeightAboveGround | Self::HeightAboveMeanSeaLevel => Some("m"),
+            Self::Unspecified => None,
+        }
+    }
+}
+
+fn unspecified_vrs() -> String {
+    VerticalReference::Unspecified.wkt().to_string()
+}
+
+/// A level value as the string the extent carries: the shortest decimal form (`850`, `2`,
+/// `0.5`), which is also what `z=` accepts.
+pub fn format_vertical_level(level: f64) -> String {
+    format!("{level}")
+}
+
 /// Vertical extent with level values.
 ///
-/// Per OGC EDR spec (Table C.8):
-/// - `interval`: Array of [min, max] pairs describing the overall vertical range
-/// - `values`: Array of discrete height/level values supported by the collection
+/// Per the OGC EDR collection schema (19-086r6 Annex C.8, `extent.yaml`):
+/// - `interval`: array of [min, max] pairs of STRINGS describing the overall vertical range
+/// - `values`: array of STRINGS, the discrete levels supported by the collection
+/// - `vrs`: required; a description of the vertical reference system (WKT)
+///
+/// `unit` is a member of ours (the schema allows more): the plain unit symbol of the values
+/// (`hPa`, `m`), which `vrs` used to hold.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct VerticalExtent {
     /// Vertical level interval as [min, max] pairs.
     /// Each inner array should contain two values: minimum and maximum vertical level.
-    pub interval: Vec<Vec<Option<f64>>>,
+    pub interval: Vec<Vec<Option<String>>>,
 
     /// Available vertical level values.
     /// Lists all discrete levels available in the collection.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub values: Option<Vec<f64>>,
+    pub values: Option<Vec<String>>,
 
-    /// Vertical reference system (e.g., "hPa", "m").
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub vrs: Option<String>,
+    /// Vertical reference system, as WKT. Always present.
+    #[serde(default = "unspecified_vrs")]
+    pub vrs: String,
+
+    /// Unit symbol of the level values (e.g. "hPa", "m"), when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit: Option<String>,
 }
 
 impl VerticalExtent {
@@ -250,44 +325,72 @@ impl VerticalExtent {
     /// Use this when discrete level values are not known.
     pub fn new(min: f64, max: f64) -> Self {
         Self {
-            interval: vec![vec![Some(min), Some(max)]],
+            interval: vec![vec![
+                Some(format_vertical_level(min)),
+                Some(format_vertical_level(max)),
+            ]],
             values: None,
-            vrs: None,
+            vrs: unspecified_vrs(),
+            unit: None,
         }
     }
 
-    /// Create a vertical extent with specific level values.
+    /// Create a vertical extent with specific level values, described by the unit symbol of
+    /// the values: see [`VerticalReference::from_unit`] for the reference system it implies
+    /// (use [`VerticalExtent::with_reference`] to name the reference system itself).
     /// Sets interval to [min, max] of the levels and values to the full list.
-    pub fn with_levels(mut levels: Vec<f64>, vrs: Option<String>) -> Self {
+    pub fn with_levels(levels: Vec<f64>, unit: Option<String>) -> Self {
+        let reference = VerticalReference::from_unit(unit.as_deref());
+        let mut extent = Self::with_reference(levels, reference);
+        // a unit the reference does not know about is still the unit of the values
+        if unit.is_some() {
+            extent.unit = unit;
+        }
+        extent
+    }
+
+    /// Create a vertical extent with specific level values in a known reference system.
+    /// Sets interval to [min, max] of the levels and values to the full list (ascending).
+    pub fn with_reference(mut levels: Vec<f64>, reference: VerticalReference) -> Self {
+        let vrs = reference.wkt().to_string();
+        let unit = reference.unit().map(str::to_string);
         if levels.is_empty() {
             return Self {
                 interval: vec![],
                 values: None,
                 vrs,
+                unit,
             };
         }
 
         // Sort levels to find min/max
         levels.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-        let min = levels.first().copied();
-        let max = levels.last().copied();
+        let min = levels.first().copied().map(format_vertical_level);
+        let max = levels.last().copied().map(format_vertical_level);
 
         Self {
             interval: vec![vec![min, max]],
-            values: Some(levels),
+            values: Some(levels.into_iter().map(format_vertical_level).collect()),
             vrs,
+            unit,
         }
     }
 
     /// Add available level values (builder pattern).
     pub fn with_values(mut self, values: Vec<f64>) -> Self {
-        self.values = Some(values);
+        self.values = Some(values.into_iter().map(format_vertical_level).collect());
         self
     }
 
-    /// Set the vertical reference system (builder pattern).
+    /// Set the vertical reference system description (builder pattern).
     pub fn with_vrs(mut self, vrs: impl Into<String>) -> Self {
-        self.vrs = Some(vrs.into());
+        self.vrs = vrs.into();
+        self
+    }
+
+    /// Set the unit symbol of the values (builder pattern).
+    pub fn with_unit(mut self, unit: impl Into<String>) -> Self {
+        self.unit = Some(unit.into());
         self
     }
 }
@@ -523,10 +626,71 @@ mod tests {
     fn test_vertical_extent() {
         let extent = VerticalExtent::new(1000.0, 250.0);
         assert_eq!(extent.interval.len(), 1);
-        assert_eq!(extent.interval[0][0], Some(1000.0));
-        assert_eq!(extent.interval[0][1], Some(250.0));
+        assert_eq!(extent.interval[0][0].as_deref(), Some("1000"));
+        assert_eq!(extent.interval[0][1].as_deref(), Some("250"));
         // new() doesn't set values (for continuous ranges)
         assert!(extent.values.is_none());
+    }
+
+    /// WX-069: the EDR schema has strings for interval/values and a required `vrs` that is a
+    /// reference system; the unit symbol moves to `unit`.
+    #[test]
+    fn vertical_extent_is_strings_with_a_reference_system_and_a_unit() {
+        let pressure = serde_json::to_value(VerticalExtent::with_reference(
+            vec![850.0, 500.0, 700.0],
+            VerticalReference::Pressure,
+        ))
+        .unwrap();
+        assert_eq!(pressure["interval"], serde_json::json!([["500", "850"]]));
+        assert_eq!(pressure["values"], serde_json::json!(["500", "700", "850"]));
+        assert!(pressure["vrs"]
+            .as_str()
+            .unwrap()
+            .starts_with("PARAMETRICCRS["));
+        assert_eq!(pressure["unit"], "hPa");
+
+        let agl = serde_json::to_value(VerticalExtent::with_reference(
+            vec![2.0, 10.0, 0.5],
+            VerticalReference::HeightAboveGround,
+        ))
+        .unwrap();
+        assert_eq!(agl["values"], serde_json::json!(["0.5", "2", "10"]));
+        let vrs = agl["vrs"].as_str().unwrap();
+        assert!(vrs.starts_with("VERTCRS[") && vrs.contains("above ground"));
+        assert_eq!(agl["unit"], "m");
+
+        let msl = VerticalExtent::with_reference(
+            vec![1000.0],
+            VerticalReference::HeightAboveMeanSeaLevel,
+        );
+        assert!(msl.vrs.contains("Mean Sea Level"));
+        assert_eq!(msl.unit.as_deref(), Some("m"));
+
+        // nothing known about the levels: vrs is still there, and no unit is claimed
+        let unknown = serde_json::to_value(VerticalExtent::with_levels(vec![1.0], None)).unwrap();
+        assert!(unknown["vrs"].as_str().unwrap().starts_with("VERTCRS["));
+        assert!(unknown.get("unit").is_none());
+
+        // every vrs is balanced WKT
+        for reference in [
+            VerticalReference::Pressure,
+            VerticalReference::HeightAboveGround,
+            VerticalReference::HeightAboveMeanSeaLevel,
+            VerticalReference::Unspecified,
+        ] {
+            let wkt = reference.wkt();
+            assert_eq!(wkt.matches('[').count(), wkt.matches(']').count(), "{wkt}");
+            assert_eq!(wkt.matches('"').count() % 2, 0, "{wkt}");
+        }
+    }
+
+    /// A document written by an older server (numbers never; but no `vrs` / `unit`) still reads.
+    #[test]
+    fn vertical_extent_without_vrs_deserializes() {
+        let extent: VerticalExtent =
+            serde_json::from_str(r#"{"interval":[["500","850"]],"values":["500","850"]}"#).unwrap();
+        assert!(extent.vrs.starts_with("VERTCRS["));
+        assert_eq!(extent.unit, None);
     }
 
     #[test]
@@ -537,15 +701,17 @@ mod tests {
         );
         // interval should be a single [min, max] pair
         assert_eq!(extent.interval.len(), 1);
-        assert_eq!(extent.interval[0][0], Some(250.0)); // min (sorted)
-        assert_eq!(extent.interval[0][1], Some(1000.0)); // max (sorted)
-                                                         // values should contain all levels, sorted
+        assert_eq!(extent.interval[0][0].as_deref(), Some("250")); // min (sorted)
+        assert_eq!(extent.interval[0][1].as_deref(), Some("1000")); // max (sorted)
+
+        // values should contain all levels, sorted
         assert!(extent.values.is_some());
         let values = extent.values.unwrap();
         assert_eq!(values.len(), 6);
-        assert_eq!(values[0], 250.0); // sorted ascending
-        assert_eq!(values[5], 1000.0);
-        assert_eq!(extent.vrs, Some("hPa".to_string()));
+        assert_eq!(values[0], "250"); // sorted ascending
+        assert_eq!(values[5], "1000");
+        assert_eq!(extent.unit, Some("hPa".to_string()));
+        assert_eq!(extent.vrs, VerticalReference::Pressure.wkt());
     }
 
     #[test]
@@ -553,15 +719,17 @@ mod tests {
         let extent = VerticalExtent::with_levels(vec![], Some("hPa".to_string()));
         assert!(extent.interval.is_empty());
         assert!(extent.values.is_none());
-        assert_eq!(extent.vrs, Some("hPa".to_string()));
+        assert_eq!(extent.unit, Some("hPa".to_string()));
     }
 
     #[test]
     fn test_vertical_extent_builder() {
         let extent = VerticalExtent::new(0.0, 10000.0)
             .with_values(vec![0.0, 1000.0, 5000.0, 10000.0])
-            .with_vrs("m");
-        assert_eq!(extent.vrs, Some("m".to_string()));
+            .with_vrs(VerticalReference::HeightAboveMeanSeaLevel.wkt())
+            .with_unit("m");
+        assert_eq!(extent.unit, Some("m".to_string()));
+        assert!(extent.vrs.contains("Mean Sea Level"));
         assert!(extent.values.is_some());
         assert_eq!(extent.values.unwrap().len(), 4);
     }
