@@ -462,7 +462,15 @@ impl TileBufferConfig {
         self.tile_size + 2 * self.buffer_pixels
     }
 
-    /// Calculate the expanded bounding box for a tile.
+    /// Calculate the expanded bounding box for a tile whose rows are linear in
+    /// latitude (a `WorldCRS84Quad` tile).
+    ///
+    /// The margin is `buffer_pixels` of the tile's own pixels on each side,
+    /// with a pixel taken as `tile degrees / tile_size` in both axes. That is
+    /// only true of latitude when the tile's rows are linear in latitude. For
+    /// a Web Mercator tile use [`Self::expanded_bbox_mercator`]: there a
+    /// margin added in degrees of latitude is not a whole number of the tile's
+    /// pixels, so the centre of a render of the result is not the tile.
     ///
     /// # Arguments
     /// * `tile_bbox` - The original tile bounding box
@@ -489,6 +497,41 @@ impl TileBufferConfig {
             tile_bbox.min_y - buffer_lat,
             tile_bbox.max_x + buffer_lon,
             tile_bbox.max_y + buffer_lat,
+        )
+    }
+
+    /// Calculate the expanded bounding box for a Web Mercator tile
+    /// (`WebMercatorQuad` / XYZ), given and returned as lat/lon bounds.
+    ///
+    /// The margin is `buffer_pixels` Mercator pixels on each side: longitude
+    /// grows linearly, latitude grows by the same number of pixels in Mercator
+    /// y and is converted back. A render of the result with Mercator row
+    /// spacing, `render_width() x render_height()` pixels, therefore has the
+    /// tile exactly in rows and columns `[buffer_pixels, buffer_pixels +
+    /// tile_size)`, which is what [`Self::crop_to_tile`] keeps. The result
+    /// never reaches a pole (Mercator y is finite), so it stays renderable for
+    /// the northernmost and southernmost tile rows at any zoom.
+    ///
+    /// `tile_bbox` must be a Web Mercator tile (|latitude| below 90).
+    pub fn expanded_bbox_mercator(&self, tile_bbox: &BoundingBox) -> BoundingBox {
+        if self.buffer_pixels == 0 {
+            return *tile_bbox;
+        }
+        let fraction = self.buffer_pixels as f64 / self.tile_size as f64;
+
+        let buffer_lon = (tile_bbox.max_x - tile_bbox.min_x) * fraction;
+
+        // Mercator y on the unit sphere and back
+        let to_y = |lat: f64| lat.to_radians().tan().asinh();
+        let to_lat = |y: f64| y.sinh().atan().to_degrees();
+        let (y_min, y_max) = (to_y(tile_bbox.min_y), to_y(tile_bbox.max_y));
+        let buffer_y = (y_max - y_min) * fraction;
+
+        BoundingBox::new(
+            tile_bbox.min_x - buffer_lon,
+            to_lat(y_min - buffer_y),
+            tile_bbox.max_x + buffer_lon,
+            to_lat(y_max + buffer_y),
         )
     }
 

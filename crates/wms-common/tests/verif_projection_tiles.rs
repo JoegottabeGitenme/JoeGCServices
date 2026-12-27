@@ -4,10 +4,11 @@
 //!
 //! Run: `cargo test -p wms-common -j 3 --test verif_projection_tiles -- --test-threads=4 --nocapture`
 //!
-//! Expected to FAIL today (see `.verification/findings/projection.md`):
-//!   * `world_crs84_quad_scale_denominators_describe_the_tiles_that_are_served`   (F-PROJ-03)
-//!   * `world_crs84_quad_matrix_tile_bbox_is_in_degrees`                            (F-PROJ-03)
-//!   * `buffered_mercator_render_keeps_the_tile_in_the_cropped_rows`                (F-PROJ-05)
+//! All three were expected to FAIL on the audited revision (see
+//! `.verification/findings/projection.md`) and pass since their fixes:
+//!   * `world_crs84_quad_scale_denominators_describe_the_tiles_that_are_served`   (F-PROJ-03, WX-045)
+//!   * `world_crs84_quad_matrix_tile_bbox_is_in_degrees`                            (F-PROJ-03, WX-045)
+//!   * `buffered_mercator_render_keeps_the_tile_in_the_cropped_rows`                (F-PROJ-05, WX-048)
 
 use wms_common::tile::{
     tile_bbox, tile_to_latlon_bounds, web_mercator_tile_matrix_set, wgs84_tile_matrix_set,
@@ -232,17 +233,23 @@ fn world_crs84_quad_matrix_tile_bbox_is_in_degrees() {
     );
 }
 
-/// `TileBufferConfig::expanded_bbox` grows a Web Mercator tile's lat/lon bbox by
-/// `buffer_pixels * (degrees per pixel)`, linearly in latitude. The speed/direction wind-barb path
-/// (`render_wind_barbs_from_speed_direction_tile`) then renders that bbox in Mercator row spacing
-/// and `crop_to_tile` keeps rows `[buffer, buffer + 256)`. Those rows are the tile only if the
-/// buffer is `buffer_pixels` *Mercator* pixels. EXPECTED TO FAIL (F-PROJ-05).
+/// The speed/direction and U/V wind-barb tile paths render a Web Mercator tile with a pixel
+/// margin in Mercator row spacing and `crop_to_tile` keeps rows `[buffer, buffer + 256)`.
+/// Those rows are the tile only if the margin is `buffer_pixels` *Mercator* pixels.
+///
+/// F-PROJ-05 / WX-048: this used `TileBufferConfig::expanded_bbox`, which adds the margin
+/// linearly in degrees of latitude (right for a CRS84 tile, wrong here: +96.6 px at z3) and can
+/// pass the pole (hence the `.min(89.9)` the audit version needed). The barb paths now use
+/// `expanded_bbox_mercator` for Mercator tiles, so that is what this test checks.
 #[test]
 fn buffered_mercator_render_keeps_the_tile_in_the_cropped_rows() {
     let cfg = TileBufferConfig::new(120, 256);
     let mut report = Vec::new();
     for &(z, x, y) in &[
-        (3u32, 1u32, 2u32),
+        (0u32, 0u32, 0u32),
+        (1, 0, 0),
+        (2, 1, 0),
+        (3, 1, 2),
         (4, 3, 5),
         (5, 7, 11),
         (6, 14, 23),
@@ -250,8 +257,16 @@ fn buffered_mercator_render_keeps_the_tile_in_the_cropped_rows() {
         (10, 234, 378),
     ] {
         let tile = tile_bbox(&TileCoord::new(z, x, y));
-        let big = cfg.expanded_bbox(&tile);
-        let (top, bottom) = (merc_y(big.max_y.min(89.9)), merc_y(big.min_y));
+        let big = cfg.expanded_bbox_mercator(&tile);
+        assert!(
+            big.max_y < 90.0 && big.min_y > -90.0,
+            "z{z}/{x}/{y}: expanded bbox reaches a pole: {big:?}"
+        );
+        // columns: the margin is 120 px of longitude
+        let px_lon = (tile.max_x - tile.min_x) / 256.0;
+        assert!((tile.min_x - big.min_x - 120.0 * px_lon).abs() < 1e-9 * px_lon.max(1.0));
+        assert!((big.max_x - tile.max_x - 120.0 * px_lon).abs() < 1e-9 * px_lon.max(1.0));
+        let (top, bottom) = (merc_y(big.max_y), merc_y(big.min_y));
         let rows = cfg.render_height() as f64;
         // Mercator y of the first and one-past-last cropped row edges
         let crop_top = top - 120.0 / rows * (top - bottom);
