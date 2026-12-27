@@ -388,7 +388,7 @@ fn build_coverage_json(
                     coverage,
                     "moon_phase",
                     "Moon Phase",
-                    "Current phase of the moon.",
+                    "Current phase of the moon (eight 45-degree sectors of sun-moon elongation, centred on the principal phases).",
                     lunar_data.iter().map(|l| l.phase).collect(),
                 );
             }
@@ -408,7 +408,7 @@ fn build_coverage_json(
                     coverage,
                     "moon_age",
                     "Moon Age",
-                    "Days since last new moon.",
+                    "Days since the last new moon.",
                     "days",
                     "d",
                     lunar_data.iter().map(|l| l.age_days as f32).collect(),

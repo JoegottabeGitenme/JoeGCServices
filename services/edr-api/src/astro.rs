@@ -5,9 +5,10 @@
 //! "Astronomical Algorithms" and the `sunrise-sunset-calculator` crate for
 //! accurate rise/set times using the NREL Solar Position Algorithm.
 
-use astro::lunar;
 use astro::time as astro_time;
-use chrono::{DateTime, Datelike, NaiveDate, TimeZone, Timelike, Utc};
+use astro::{lunar, sun};
+use chrono::{DateTime, Datelike, NaiveDate, Timelike, Utc};
+use std::f64::consts::{PI, TAU};
 use sunrise_sunset_calculator::spa::SpaData;
 use sunrise_sunset_calculator::{
     SunriseSunsetParameters, SSC_DEFAULT_ATMOSPHERIC_REFRACTION, SSC_DEFAULT_ELEVATION,
@@ -74,12 +75,23 @@ impl MoonPhase {
         }
     }
 
-    /// Determine moon phase from age in days since new moon.
+    /// Determine moon phase from age in days since new moon, assuming a mean lunation.
+    ///
+    /// Same eight sectors as [`MoonPhase::from_elongation`], with the principal phases in the
+    /// middle of theirs. Prefer `from_elongation`: real lunations are not uniform.
     pub fn from_age(age_days: f64) -> Self {
-        const SYNODIC_MONTH: f64 = 29.530588853; // mean synodic month in days
-        let phase_length = SYNODIC_MONTH / 8.0;
-        let normalized_age = age_days % SYNODIC_MONTH;
-        let phase_index = (normalized_age / phase_length) as usize;
+        Self::from_elongation(age_days / SYNODIC_MONTH * 360.0)
+    }
+
+    /// Determine moon phase from the moon-sun elongation (difference of geocentric ecliptic
+    /// longitudes, degrees, growing eastward: 0 = new, 90 = first quarter, 180 = full,
+    /// 270 = last quarter).
+    ///
+    /// The circle is cut into eight 45-degree sectors centred on the four principal phases and
+    /// the four intermediate ones, so "full_moon" is elongation 157.5..202.5 (the instant of
+    /// full moon is in the middle of the bin, not on its edge).
+    pub fn from_elongation(elongation_deg: f64) -> Self {
+        let phase_index = ((elongation_deg.rem_euclid(360.0) + 22.5) / 45.0) as usize % 8;
 
         match phase_index {
             0 => Self::NewMoon,
@@ -303,7 +315,31 @@ pub fn compute_solar(lat: f64, lon: f64, datetime: &DateTime<Utc>) -> SolarData 
     }
 }
 
+/// Mean synodic month in days.
+const SYNODIC_MONTH: f64 = 29.530588853;
+
+/// Moon-sun elongation along the ecliptic (radians, 0..2pi, 0 = new, pi = full) and the
+/// illuminated fraction of the lunar disk (Meeus ch. 48: phase angle from the geocentric
+/// elongation and the two distances) at Julian Ephemeris Day `jde`.
+fn moon_elongation_and_illumination(jde: f64) -> (f64, f64) {
+    const KM_PER_AU: f64 = 149_597_870.7;
+    let (moon, moon_dist_km) = lunar::geocent_ecl_pos(jde);
+    let (sun_pos, sun_dist_au) = sun::geocent_ecl_pos(jde);
+    let elongation = (moon.long - sun_pos.long).rem_euclid(TAU);
+    let illumination = lunar::illum_frac_frm_ecl_coords(
+        moon.long,
+        moon.lat,
+        sun_pos.long,
+        moon_dist_km,
+        sun_dist_au * KM_PER_AU,
+    );
+    (elongation, illumination.clamp(0.0, 1.0))
+}
+
 /// Compute lunar data for a specific location and time.
+///
+/// Illumination and phase come from the actual sun-moon geometry (geocentric; `lat`/`lon` do
+/// not matter at this precision), the age from the actual preceding new moon.
 ///
 /// # Arguments
 /// * `lat` - Latitude in degrees (-90 to 90, negative = south)
@@ -313,36 +349,28 @@ pub fn compute_solar(lat: f64, lon: f64, datetime: &DateTime<Utc>) -> SolarData 
 /// # Returns
 /// Lunar data including moonrise, moonset, phase, illumination, etc.
 pub fn compute_lunar(_lat: f64, _lon: f64, datetime: &DateTime<Utc>) -> LunarData {
-    let jd = datetime_to_jd(datetime);
+    // The lunar and solar theories take dynamical time (TT = UT + delta T, ~69 s in the 2020s).
+    const DELTA_T_DAYS: f64 = 69.2 / 86_400.0;
+    let jde = datetime_to_jd(datetime) + DELTA_T_DAYS;
 
-    // Get moon's geocentric ecliptic position
-    let (_moon_ecl_pos, _radius) = lunar::geocent_ecl_pos(jd);
+    let (elongation, illumination) = moon_elongation_and_illumination(jde);
 
-    // Calculate moon age (days since last new moon)
-    // Simplified calculation using synodic month
-    const SYNODIC_MONTH: f64 = 29.530588853;
-
-    // Rough estimate: J2000 was near a new moon
-    const J2000: f64 = 2451545.0;
-    let days_since_j2000 = jd - J2000;
-    let lunations_since_j2000 = days_since_j2000 / SYNODIC_MONTH;
-    let fraction = lunations_since_j2000 - lunations_since_j2000.floor();
-    let mut age_days = fraction * SYNODIC_MONTH;
-
-    // Ensure age is positive and within one lunation
-    while age_days < 0.0 {
-        age_days += 29.530588853;
+    // Age = time since the last new moon (elongation 0). Start from the mean-motion estimate
+    // and refine with Newton steps on the real elongation; each step shrinks the error ~10x.
+    let mut new_moon = jde - elongation / TAU * SYNODIC_MONTH;
+    for _ in 0..6 {
+        let (e, _) = moon_elongation_and_illumination(new_moon);
+        // signed distance from conjunction, in (-pi, pi]
+        let e = if e > PI { e - TAU } else { e };
+        new_moon -= e / TAU * SYNODIC_MONTH;
+        if e.abs() < 1e-7 {
+            break;
+        }
     }
-    while age_days > 29.530588853 {
-        age_days -= 29.530588853;
-    }
+    let age_days = (jde - new_moon).max(0.0);
 
-    // Estimate illumination from age (rough approximation)
-    // More accurate would use sun-moon angle, but this is simpler
-    let illumination = (1.0 - (2.0 * std::f64::consts::PI * age_days / SYNODIC_MONTH).cos()) / 2.0;
-
-    // Determine phase from age
-    let phase = MoonPhase::from_age(age_days);
+    // Phase name from the real elongation (not from the age: lunations are not uniform)
+    let phase = MoonPhase::from_elongation(elongation.to_degrees());
 
     // For now, return None for moonrise/moonset
     // TODO: Implement accurate transit time calculations
@@ -531,6 +559,61 @@ mod tests {
 
         // Phase should have a valid string representation
         assert!(!lunar.phase.as_str().is_empty());
+    }
+
+    /// Reference instants from PyEphem: full moon 2026-01-03T10:03Z (illumination 0.9986),
+    /// new moon 2026-01-18T19:52Z (0.0009), first quarter 2026-01-26T04:48Z,
+    /// last quarter 2026-01-10T15:48Z.
+    #[test]
+    fn test_lunar_phase_illumination_and_age_at_known_phases() {
+        let at = |d, h, mi| Utc.with_ymd_and_hms(2026, 1, d, h, mi, 0).unwrap();
+        let full = compute_lunar(0.0, 0.0, &at(3, 10, 3));
+        assert_eq!(full.phase, MoonPhase::FullMoon);
+        assert!(full.illumination > 0.99, "{}", full.illumination);
+        assert!((full.age_days - 14.35).abs() < 0.05, "{}", full.age_days);
+
+        let just_after_new = compute_lunar(0.0, 0.0, &at(18, 20, 52));
+        assert_eq!(just_after_new.phase, MoonPhase::NewMoon);
+        assert!(just_after_new.illumination < 0.01);
+        assert!(
+            (just_after_new.age_days - 1.0 / 24.0).abs() < 0.01,
+            "{}",
+            just_after_new.age_days
+        );
+        let just_before_new = compute_lunar(0.0, 0.0, &at(18, 18, 52));
+        assert_eq!(just_before_new.phase, MoonPhase::NewMoon);
+        assert!(just_before_new.age_days > 29.0 && just_before_new.age_days < 30.0);
+
+        let first_quarter = compute_lunar(0.0, 0.0, &at(26, 4, 48));
+        assert_eq!(first_quarter.phase, MoonPhase::FirstQuarter);
+        assert!((first_quarter.illumination - 0.5).abs() < 0.02);
+        let last_quarter = compute_lunar(0.0, 0.0, &at(10, 15, 48));
+        assert_eq!(last_quarter.phase, MoonPhase::LastQuarter);
+        assert!((last_quarter.illumination - 0.5).abs() < 0.02);
+
+        // Between the principal phases
+        assert_eq!(
+            compute_lunar(0.0, 0.0, &at(22, 12, 0)).phase,
+            MoonPhase::WaxingCrescent
+        );
+        assert_eq!(
+            compute_lunar(0.0, 0.0, &at(7, 0, 0)).phase,
+            MoonPhase::WaningGibbous
+        );
+    }
+
+    #[test]
+    fn test_moon_phase_from_elongation_sectors() {
+        assert_eq!(MoonPhase::from_elongation(0.0), MoonPhase::NewMoon);
+        assert_eq!(MoonPhase::from_elongation(359.0), MoonPhase::NewMoon);
+        assert_eq!(MoonPhase::from_elongation(22.6), MoonPhase::WaxingCrescent);
+        assert_eq!(MoonPhase::from_elongation(90.0), MoonPhase::FirstQuarter);
+        assert_eq!(MoonPhase::from_elongation(135.0), MoonPhase::WaxingGibbous);
+        assert_eq!(MoonPhase::from_elongation(180.0), MoonPhase::FullMoon);
+        assert_eq!(MoonPhase::from_elongation(225.0), MoonPhase::WaningGibbous);
+        assert_eq!(MoonPhase::from_elongation(270.0), MoonPhase::LastQuarter);
+        assert_eq!(MoonPhase::from_elongation(315.0), MoonPhase::WaningCrescent);
+        assert_eq!(MoonPhase::from_elongation(-90.0), MoonPhase::LastQuarter);
     }
 
     #[test]
