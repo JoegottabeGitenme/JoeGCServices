@@ -153,6 +153,28 @@ impl CoverageJson {
         self
     }
 
+    /// Add a parameter of exact integers (Unix timestamps in seconds, counts) with the given
+    /// shape and axis names. Unlike the `f32` ranges these are written to JSON digit for digit.
+    pub fn with_integer_array(
+        mut self,
+        name: &str,
+        param: CovJsonParameter,
+        values: Vec<Option<i64>>,
+        shape: Vec<usize>,
+        axis_names: Vec<String>,
+    ) -> Self {
+        if let Some(ref mut params) = self.parameters {
+            params.insert(name.to_string(), param);
+        }
+        if let Some(ref mut ranges) = self.ranges {
+            ranges.insert(
+                name.to_string(),
+                NdArray::integers(values, shape, axis_names),
+            );
+        }
+        self
+    }
+
     /// Add a parameter for a time series (1D array along time axis).
     pub fn with_time_series(
         mut self,
@@ -1060,7 +1082,12 @@ impl CovJsonParameter {
 }
 
 /// N-dimensional array containing data values.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+///
+/// Values are `f32` (what the grids hold), except for an array made with
+/// [`NdArray::integers`]: those are written to JSON exactly, with `dataType: "integer"`.
+/// Unix timestamps need that: around 1.8e9 an `f32` has a spacing of 128, so a time in seconds
+/// written through `f32` is rounded by up to 64 s.
+#[derive(Debug, Clone, Deserialize, PartialEq)]
 pub struct NdArray {
     /// Type (always "NdArray").
     #[serde(rename = "type")]
@@ -1080,6 +1107,33 @@ pub struct NdArray {
 
     /// The data values (may contain null for missing data).
     pub values: Vec<Option<f32>>,
+
+    /// Exact integer values, when the array was made with [`NdArray::integers`]. They are what
+    /// is serialised as `values`; `values` then holds the same numbers rounded to `f32`, for
+    /// code that reads every range as floats (the GeoJSON conversion).
+    #[serde(skip)]
+    pub integer_values: Option<Vec<Option<i64>>>,
+}
+
+impl Serialize for NdArray {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let fields = 3 + usize::from(self.axis_names.is_some()) + usize::from(self.shape.is_some());
+        let mut out = serializer.serialize_struct("NdArray", fields)?;
+        out.serialize_field("type", &self.type_)?;
+        out.serialize_field("dataType", &self.data_type)?;
+        if let Some(axis_names) = &self.axis_names {
+            out.serialize_field("axisNames", axis_names)?;
+        }
+        if let Some(shape) = &self.shape {
+            out.serialize_field("shape", shape)?;
+        }
+        match &self.integer_values {
+            Some(integers) => out.serialize_field("values", integers)?,
+            None => out.serialize_field("values", &self.values)?,
+        }
+        out.end()
+    }
 }
 
 impl NdArray {
@@ -1091,6 +1145,7 @@ impl NdArray {
             axis_names: None,
             shape: None,
             values: vec![Some(value)],
+            integer_values: None,
         }
     }
 
@@ -1102,6 +1157,7 @@ impl NdArray {
             axis_names: None,
             shape: None,
             values: vec![None],
+            integer_values: None,
         }
     }
 
@@ -1113,6 +1169,7 @@ impl NdArray {
             axis_names: Some(axis_names),
             shape: Some(shape),
             values: values.into_iter().map(Some).collect(),
+            integer_values: None,
         }
     }
 
@@ -1128,6 +1185,19 @@ impl NdArray {
             axis_names: Some(axis_names),
             shape: Some(shape),
             values,
+            integer_values: None,
+        }
+    }
+
+    /// Create an array of exact integers (Unix timestamps, counts), with missing data support.
+    pub fn integers(values: Vec<Option<i64>>, shape: Vec<usize>, axis_names: Vec<String>) -> Self {
+        Self {
+            type_: "NdArray".to_string(),
+            data_type: "integer".to_string(),
+            axis_names: Some(axis_names),
+            shape: Some(shape),
+            values: values.iter().map(|v| v.map(|v| v as f32)).collect(),
+            integer_values: Some(values),
         }
     }
 }
@@ -1409,5 +1479,51 @@ mod tests {
         assert!(refs
             .iter()
             .any(|r| r.coordinates.contains(&"t".to_string())));
+    }
+
+    // ---- WX-083 ----
+
+    #[test]
+    fn integer_ranges_are_written_exactly() {
+        // 1782041531 is not representable as f32 (nearest: 1782041472, 59 s earlier)
+        let sunrise = 1_782_041_531_i64;
+        assert_ne!(sunrise as f32 as i64, sunrise);
+        let coverage = CoverageJson::point_series(
+            -104.99,
+            39.74,
+            vec!["2026-06-21T00:00:00Z".into(), "2026-06-22T00:00:00Z".into()],
+            None,
+        )
+        .with_integer_array(
+            "sunrise_time",
+            CovJsonParameter::new("sunrise_time"),
+            vec![Some(sunrise), None],
+            vec![2],
+            vec!["t".to_string()],
+        );
+        let json = serde_json::to_value(&coverage).unwrap();
+        let range = &json["ranges"]["sunrise_time"];
+        assert_eq!(range["dataType"], "integer");
+        assert_eq!(
+            range["values"],
+            serde_json::json!([1_782_041_531_i64, null])
+        );
+        assert_eq!(range["shape"], serde_json::json!([2]));
+        // text form: digits, no exponent or fraction
+        assert!(serde_json::to_string(&coverage)
+            .unwrap()
+            .contains("[1782041531,null]"));
+
+        // ordinary float ranges are unchanged
+        let floats = NdArray::with_missing(vec![Some(1.5), None], vec![2], vec!["t".into()]);
+        assert_eq!(
+            serde_json::to_value(&floats).unwrap(),
+            serde_json::json!({"type": "NdArray", "dataType": "float", "axisNames": ["t"],
+                               "shape": [2], "values": [1.5, null]})
+        );
+        assert_eq!(
+            serde_json::to_value(NdArray::scalar(2.0)).unwrap()["values"],
+            serde_json::json!([2.0])
+        );
     }
 }
