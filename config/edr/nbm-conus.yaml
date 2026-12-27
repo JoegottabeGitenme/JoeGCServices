@@ -170,7 +170,7 @@ collections:
         valid_range: { min: 0, max: 100 }  # percent
       - name: LLWS
         levels: [0-2000_ft]
-        valid_range: { min: 0, max: 50 }  # knots
+        valid_range: { min: 0, max: 50 }  # m/s
     run_mode: instances
 
 settings:

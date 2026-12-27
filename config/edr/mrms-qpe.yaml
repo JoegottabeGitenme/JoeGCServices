@@ -28,13 +28,13 @@ collections:
     parameters:
       - name: QPE_01H
         levels: [0]
-        valid_range: { min: -10, max: 200 }  # mm
+        valid_range: { min: 0, max: 200 }  # mm (-3 = no coverage)
       - name: QPE_24H
         levels: [0]
-        valid_range: { min: -10, max: 500 }  # mm
+        valid_range: { min: 0, max: 500 }  # mm (-3 = no coverage)
       - name: QPE_72H
         levels: [0]
-        valid_range: { min: -10, max: 1000 }  # mm
+        valid_range: { min: 0, max: 1000 }  # mm (-3 = no coverage)
     run_mode: instances
 
   - id: mrms-qpe-latest
@@ -46,13 +46,13 @@ collections:
     parameters:
       - name: QPE_01H
         levels: [0]
-        valid_range: { min: -10, max: 200 }  # mm
+        valid_range: { min: 0, max: 200 }  # mm (-3 = no coverage)
       - name: QPE_24H
         levels: [0]
-        valid_range: { min: -10, max: 500 }  # mm
+        valid_range: { min: 0, max: 500 }  # mm (-3 = no coverage)
       - name: QPE_72H
         levels: [0]
-        valid_range: { min: -10, max: 1000 }  # mm
+        valid_range: { min: 0, max: 1000 }  # mm (-3 = no coverage)
     run_mode: latest
 
 settings:

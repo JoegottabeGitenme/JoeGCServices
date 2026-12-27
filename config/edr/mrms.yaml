@@ -37,7 +37,7 @@ collections:
         valid_range: { min: -30, max: 80 }  # dBZ
       - name: PRECIP_RATE
         levels: [0]
-        valid_range: { min: 0, max: 100 }  # mm/hr
+        valid_range: { min: 0, max: 500 }  # mm/hr
       - name: PRECIP_FLAG
         levels: [0]
         valid_range: { min: 0, max: 96 }  # categorical MRMS code (0 none, 1 warm stratiform rain, 3 snow, 6 convective rain, 7 hail, 10 cold stratiform rain, 91/96 tropical mixes); -3 = no coverage -> null; see config/models/mrms.yaml
@@ -64,7 +64,7 @@ collections:
         valid_range: { min: -30, max: 80 }  # dBZ
       - name: PRECIP_RATE
         levels: [0]
-        valid_range: { min: 0, max: 100 }  # mm/hr
+        valid_range: { min: 0, max: 500 }  # mm/hr
       - name: PRECIP_FLAG
         levels: [0]
         valid_range: { min: 0, max: 96 }  # categorical MRMS code (0 none, 1 warm stratiform rain, 3 snow, 6 convective rain, 7 hail, 10 cold stratiform rain, 91/96 tropical mixes); -3 = no coverage -> null; see config/models/mrms.yaml
