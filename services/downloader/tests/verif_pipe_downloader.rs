@@ -733,9 +733,9 @@ fn verif_a_disabled_source_is_not_given_a_runner() {
     );
 }
 
-/// F-PIPE-10. The downloader's cleanup task panics on `--cleanup-interval-secs 0`.
+/// F-PIPE-10 (fixed, WX-136). The downloader's cleanup task used to panic on
+/// `--cleanup-interval-secs 0`.
 #[tokio::test]
-#[ignore = "F-PIPE-10: fails today - tokio::time::interval(0) panics inside the spawned task"]
 async fn verif_cleanup_task_survives_a_zero_interval() {
     let state = std::sync::Arc::new(state::DownloadState::open_memory().await.unwrap());
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("verif_pipe_cleanup0");
