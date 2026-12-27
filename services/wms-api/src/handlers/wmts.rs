@@ -32,7 +32,7 @@ use crate::public_url::{fill_base_url, public_base_url, BASE_URL_PLACEHOLDER};
 use crate::state::AppState;
 use crate::tile_version::{
     resolve_latest_version, tile_cache_keys, wind_barb_components, AvailabilityMemo,
-    ResolvedTileDims, TileCacheKeys, TileCachePlan,
+    ResolvedTileDims, TileCacheKeys, TileCachePlan, TimeMatch,
 };
 use storage::ParameterAvailability;
 use wms_protocol::xml_escape;
@@ -494,6 +494,10 @@ struct TileDimensions {
     run: Option<chrono::DateTime<chrono::Utc>>,
     /// `ELEVATION` as the catalog spells it; `None` is the layer's default.
     elevation: Option<String>,
+    /// Whether `observation_time` is the requested `TIME` itself, the nearest
+    /// advertised time, or unchecked. Decides how long the answer may be
+    /// cached (`tile_version::TimeMatch`).
+    time_match: TimeMatch,
 }
 
 /// Resolve and validate the dimension parameters of a tile request for
@@ -517,6 +521,8 @@ struct TileDimensions {
 ///   [`OBSERVATION_TIME_TOLERANCE_SECS`] of an advertised time, and resolved
 ///   to that time. The catalog lookup takes the nearest scan however far away
 ///   it is, so an unbounded TIME drew some other scan with HTTP 200.
+///   `time_match` says whether the request named that time exactly; without
+///   an availability to check against it is [`TimeMatch::Unverified`].
 fn resolve_tile_dimensions(
     layer: &str,
     model: &str,
@@ -544,6 +550,11 @@ fn resolve_tile_dimensions(
         observation_time,
         run,
         elevation: named_dimension(requested.elevation.as_deref()).map(str::to_string),
+        time_match: if observation_time.is_some() {
+            TimeMatch::Unverified
+        } else {
+            TimeMatch::Exact
+        },
     };
     let Some(availability) = availability else {
         return Ok(dimensions);
@@ -612,7 +623,14 @@ fn resolve_tile_dimensions(
                 &availability.times,
                 OBSERVATION_TIME_TOLERANCE_SECS,
             ) {
-                Some(advertised) => dimensions.observation_time = Some(advertised),
+                Some(advertised) => {
+                    dimensions.observation_time = Some(advertised);
+                    dimensions.time_match = if advertised == requested_time {
+                        TimeMatch::Exact
+                    } else {
+                        TimeMatch::Snapped
+                    };
+                }
                 None => {
                     return Err(TileDimensionError {
                         locator: "time",
@@ -1228,6 +1246,7 @@ async fn wmts_get_tile(
         observation_time,
         run,
         elevation: requested_elevation,
+        time_match,
     } = dimensions;
     let default_level: Option<String> = match requested_elevation {
         Some(_) => None,
@@ -1246,7 +1265,8 @@ async fn wmts_get_tile(
         forecast_hour,
         requested_elevation.as_deref(),
         default_level.as_deref(),
-    );
+    )
+    .with_time_match(time_match);
     let elevation = resolved_dims.elevation.as_deref();
 
     info!(layer = %layer, style = %style, tile_matrix_set = %tile_matrix_set, z = z, x = x, y = y, forecast_hour = ?forecast_hour, elevation = ?elevation, "GetTile request");
@@ -1279,13 +1299,14 @@ async fn wmts_get_tile(
 
     // Selection (Cache-Control), key suffix and entry lifetime, decided in one
     // place shared with prefetch and warming. Entries whose key cannot tell old
-    // data from new (no version resolved) get a TTL that cannot outlive the
-    // response's max-age.
+    // data from new (no version resolved, or a TIME that could not be checked)
+    // get a TTL that cannot outlive the response's max-age; a TIME that was
+    // answered with the nearest scan gets the short max-age.
     let TileCachePlan {
         selection,
         dimension_suffix,
         entry_ttl,
-    } = dims.cache_plan(latest_version.as_ref());
+    } = resolved_dims.cache_plan(latest_version.as_ref());
 
     // L1 and L2 keys, built by the function prefetch and warming use too. Both
     // tell the two TileMatrixSets apart (L1 by name, L2 by CRS code).
@@ -1869,7 +1890,7 @@ async fn prefetch_single_tile(state: Arc<AppState>, job: &PrefetchJob, coord: Ti
         dimension_suffix,
         entry_ttl,
         ..
-    } = dims.cache_plan(latest_version.as_ref());
+    } = job.dims.cache_plan(latest_version.as_ref());
 
     let TileCacheKeys { l2: cache_key, .. } = tile_cache_keys(
         &job.tile_matrix_set,
@@ -2529,10 +2550,92 @@ mod tests {
                 observation_time: None,
                 run: None,
                 elevation: Some("850 mb".to_string()),
+                time_match: TimeMatch::Exact,
             }
         );
         assert_eq!(named_dimension(Some("latest")), None);
         assert_eq!(named_dimension(Some("3")), Some("3"));
+    }
+
+    /// WX-035: an explicit TIME is checked against the layer's times on every
+    /// route, and only a request that names an existing scan is long-lived.
+    #[test]
+    fn an_explicit_time_must_be_near_a_scan_and_is_long_lived_only_if_exact() {
+        let r = registry();
+        let a = ParameterAvailability {
+            times: vec![
+                "2026-03-11T16:34:00Z".to_string(),
+                "2026-03-11T16:32:00Z".to_string(),
+            ],
+            forecast_hours: vec![0],
+            levels: vec![],
+            bbox: wms_common::BoundingBox::new(-130.0, 20.0, -60.0, 55.0),
+        };
+        let at = |s: &str| parse_iso8601_timestamp(s).unwrap();
+        let resolve = |time: &str, a: Option<&ParameterAvailability>| {
+            resolve_tile_dimensions(
+                "mrms_REFL",
+                "mrms",
+                &r,
+                &requested(Some(time), None, None, None),
+                a,
+            )
+        };
+        let max_age = |d: &TileDimensions| {
+            let plan = ResolvedTileDims::for_request(
+                true,
+                d.observation_time,
+                d.run,
+                d.forecast_hour,
+                None,
+                None,
+            )
+            .with_time_match(d.time_match)
+            .cache_plan(None);
+            let resp = tile_response(
+                vec![0],
+                "image/png",
+                plan.selection,
+                TILE_MAX_AGE_SECS,
+                "MISS",
+            );
+            (cache_control(&resp).to_string(), plan.entry_ttl.is_some())
+        };
+
+        // an advertised scan: the URL names what it returns
+        let exact = resolve("2026-03-11T16:34:00Z", Some(&a)).unwrap();
+        assert_eq!(exact.time_match, TimeMatch::Exact);
+        assert_eq!(max_age(&exact), ("max-age=3600".to_string(), false));
+
+        // the next scan's minute, not ingested yet: answered with the nearest
+        // scan, keyed as that scan, and NOT cacheable for an hour
+        let early = resolve("2026-03-11T16:36:00Z", Some(&a)).unwrap();
+        assert_eq!(early.observation_time, Some(at("2026-03-11T16:34:00Z")));
+        assert_eq!(early.time_match, TimeMatch::Snapped);
+        assert_eq!(max_age(&early), ("max-age=60".to_string(), false));
+
+        // nowhere near a scan (2030, or last year): an error, not the newest scan
+        for far in [
+            "2030-01-01T00:00:00Z",
+            "2025-03-11T16:34:00Z",
+            "2026-03-11T16:36:01Z",
+        ] {
+            assert_eq!(resolve(far, Some(&a)).unwrap_err().locator, "time", "{far}");
+        }
+        // the times could not be read: passed through, short-lived everywhere
+        let unverified = resolve("2026-03-11T16:36:00Z", None).unwrap();
+        assert_eq!(
+            unverified.observation_time,
+            Some(at("2026-03-11T16:36:00Z"))
+        );
+        assert_eq!(unverified.time_match, TimeMatch::Unverified);
+        assert_eq!(max_age(&unverified), ("max-age=60".to_string(), true));
+        // keywords and a missing TIME are the latest scan
+        for keyword in ["latest", "current", "default", ""] {
+            let d = resolve(keyword, Some(&a)).unwrap();
+            assert_eq!((d.observation_time, d.time_match), (None, TimeMatch::Exact));
+        }
+        assert_eq!(resolve("16:34", Some(&a)).unwrap_err().locator, "time");
     }
 
     #[tokio::test]

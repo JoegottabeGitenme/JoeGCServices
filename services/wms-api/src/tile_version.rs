@@ -292,6 +292,45 @@ pub struct TileCachePlan {
     pub entry_ttl: Option<Duration>,
 }
 
+/// How an explicit observation `TIME` relates to the times the layer holds.
+///
+/// A scan time that does not exist (yet) used to be answered with the nearest
+/// scan and cached, at the CDN and in Redis, as if the URL named it: for an
+/// hour the URL of a minute whose scan had not been ingested kept returning
+/// the previous scan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TimeMatch {
+    /// The requested time is one the layer advertises (or no time was
+    /// requested): the URL names what it returns.
+    #[default]
+    Exact,
+    /// The request was answered with the nearest advertised time (within the
+    /// tolerance). The dimensions, and so the key, carry THAT time; only the
+    /// response for the requested URL must stay short-lived, because a scan
+    /// nearer to the requested time may still arrive.
+    Snapped,
+    /// The layer's times could not be read, so the request was passed through
+    /// and the catalog picks the nearest scan, whichever that is. Neither the
+    /// response nor the cache entry may live long.
+    Unverified,
+}
+
+impl TileCachePlan {
+    /// The plan for a request whose explicit observation `TIME` matched the
+    /// layer's times as `time_match`.
+    pub fn for_time_match(mut self, time_match: TimeMatch) -> Self {
+        match time_match {
+            TimeMatch::Exact => {}
+            TimeMatch::Snapped => self.selection = TimeSelection::Latest,
+            TimeMatch::Unverified => {
+                self.selection = TimeSelection::Latest;
+                self.entry_ttl = Some(unresolved_ttl());
+            }
+        }
+        self
+    }
+}
+
 impl TileRequestDims<'_> {
     /// Whether the dataset must be looked up to build the key: the request left
     /// it to the server (no `TIME` on an observation layer), or it is a
@@ -310,7 +349,9 @@ impl TileRequestDims<'_> {
     /// `latest` is what [`resolve_latest_version`] returned; it is ignored when
     /// [`Self::needs_latest_lookup`] is false.
     ///
-    /// - Observation layer: explicit exactly when `TIME` was given.
+    /// - Observation layer: explicit exactly when `TIME` was given. (Whether
+    ///   that time is one the layer has is applied on top by
+    ///   [`ResolvedTileDims::cache_plan`], see [`TimeMatch`].)
     /// - Forecast layer: without RUN the catalog picks the newest run that has
     ///   the hour, so the tile is latest. With RUN the renderer draws that run
     ///   (`rendering::find_run_dataset`) and `latest` must be the version of
@@ -383,6 +424,8 @@ pub struct ResolvedTileDims {
     pub forecast_hour: Option<u32>,
     /// The requested `ELEVATION`, or the layer's default level without one.
     pub elevation: Option<String>,
+    /// How `observation_time` relates to the request's `TIME`.
+    pub time_match: TimeMatch,
 }
 
 impl ResolvedTileDims {
@@ -402,6 +445,26 @@ impl ResolvedTileDims {
             run,
             forecast_hour,
             elevation: elevation.or(default_level).map(str::to_string),
+            time_match: TimeMatch::Exact,
+        }
+    }
+
+    /// Record how the request's `TIME` was matched against the layer's times.
+    /// Request handlers must call this; [`Self::for_request`] alone assumes
+    /// `observation_time` is a time the layer has.
+    pub fn with_time_match(mut self, time_match: TimeMatch) -> Self {
+        self.time_match = time_match;
+        self
+    }
+
+    /// [`TileRequestDims::cache_plan`] for these dimensions, with the
+    /// [`TimeMatch`] rule applied. GetTile and neighbour prefetch use this.
+    pub fn cache_plan(&self, latest: Option<&LatestVersion>) -> TileCachePlan {
+        let plan = self.dims().cache_plan(latest);
+        if self.observation_time.is_some() {
+            plan.for_time_match(self.time_match)
+        } else {
+            plan
         }
     }
 
@@ -1269,6 +1332,39 @@ mod tests {
         .unwrap();
         assert_eq!(again, pinned);
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    /// WX-035: an explicit TIME is long-lived only when it is a time the layer
+    /// has. A snapped request keeps a normal entry under the snapped time but
+    /// a short Cache-Control; an unverified one is short everywhere.
+    #[test]
+    fn an_explicit_time_is_long_lived_only_when_the_layer_has_that_time() {
+        let scan = at(1_700_000_000);
+        let request = |m: TimeMatch| {
+            ResolvedTileDims::for_request(true, Some(scan), None, None, None, None)
+                .with_time_match(m)
+        };
+        let exact = request(TimeMatch::Exact).cache_plan(None);
+        assert_eq!(exact.selection, TimeSelection::Explicit);
+        assert_eq!(exact.entry_ttl, None);
+
+        let snapped = request(TimeMatch::Snapped).cache_plan(None);
+        assert_eq!(snapped.selection, TimeSelection::Latest);
+        assert_eq!(snapped.entry_ttl, None);
+        // same entry as the request that names the scan exactly
+        assert_eq!(snapped.dimension_suffix, exact.dimension_suffix);
+
+        let unverified = request(TimeMatch::Unverified).cache_plan(None);
+        assert_eq!(unverified.selection, TimeSelection::Latest);
+        assert_eq!(unverified.entry_ttl, Some(unresolved_ttl()));
+
+        // no TIME: the latest rules, whatever the flag says
+        let latest = ResolvedTileDims::for_request(true, None, None, None, None, None)
+            .with_time_match(TimeMatch::Unverified);
+        assert_eq!(
+            latest.cache_plan(Some(&version(1_700_000_000, 0))),
+            latest.dims().cache_plan(Some(&version(1_700_000_000, 0)))
+        );
     }
 
     #[test]
