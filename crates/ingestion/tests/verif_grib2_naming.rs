@@ -150,6 +150,13 @@ fn finding_levels_stored_under_another_entrys_description() {
                 continue;
             };
             for level in levels {
+                // A layer entry (`layer_to:`, WX-120) is not named by the tables: its
+                // display reaches the dataset through `IngestionFilter::select_layer`
+                // (proved on the real NBM message in tests/message_selection.rs), and the
+                // tables must go on describing its first surface as what it is.
+                if level.get("layer_to").is_some() {
+                    continue;
+                }
                 let Some(lc) = level.get("level_code").and_then(|v| v.as_u64()) else {
                     continue;
                 };

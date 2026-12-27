@@ -1292,6 +1292,8 @@ mod tests {
         // deterministic field, not its ensemble spread or probabilities
         assert_eq!(pick("TMP"), [186]);
         assert_eq!(pick("WIND"), [206]);
+        // WX-120: low-level wind shear = WIND over the layer, not the 10 m wind
+        assert_eq!(pick("LLWS"), [66]);
         assert_eq!(pick("VIS"), [192]);
         assert_eq!(pick("TCDC"), [96], "NBM total cloud cover is at 'surface'");
         // ceiling vs lowest cloud base: both are CEIL in the index, at different levels

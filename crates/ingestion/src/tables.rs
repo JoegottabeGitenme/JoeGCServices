@@ -64,6 +64,9 @@ pub enum ProductSelector {
     ProbabilityAbove(f64),
     /// Probability of being below `threshold` (types 0 and 4).
     ProbabilityBelow(f64),
+    /// Probability of being in `[lower, upper)` (type 2: between the limits, the lower one
+    /// included). NBM's precipitation-type probabilities: `prob >=5 <7` is snow.
+    ProbabilityBetween(f64, f64),
     /// A percentile of the forecast distribution.
     Percentile(u8),
     /// Ensemble standard deviation / spread (Code Table 4.7 types 2, 3, 4).
@@ -101,6 +104,14 @@ impl ProductSelector {
                 4 if near(*upper_limit, *t) => Some(0),
                 _ => None,
             },
+            (
+                ProductSelector::ProbabilityBetween(lower, upper),
+                ProductKind::Probability {
+                    probability_type: 2,
+                    lower_limit,
+                    upper_limit,
+                },
+            ) => (near(*lower_limit, *lower) && near(*upper_limit, *upper)).then_some(0),
             (ProductSelector::Percentile(p), ProductKind::Percentile { percentile }) => {
                 (p == percentile).then_some(0)
             }
@@ -172,9 +183,54 @@ struct ParameterEntry {
     units: Option<String>,
     /// `downsample:` of this block, as written in the config.
     downsample: Option<String>,
+    /// Level entries that name a second fixed surface (`layer_to:`), i.e. layers.
+    layers: Vec<LayerEntry>,
+}
+
+/// A `levels:` entry with `layer_to:`: the layer between two fixed surfaces.
+#[derive(Debug, Clone)]
+struct LayerEntry {
+    /// First fixed surface: type and allowed encoded values (`None` = any).
+    level_code: u8,
+    values: Option<HashSet<u32>>,
+    /// Second fixed surface: (type, encoded value).
+    to: (u8, u32),
+    /// Level name the dataset is stored under (the entry's `display`).
+    name: String,
+}
+
+/// How a message's level matched a parameter block.
+enum LevelMatch<'a> {
+    /// A plain entry: the level name is the message's own description (as always).
+    Level,
+    /// A `layer_to:` entry: the dataset is stored under this level name.
+    Layer(&'a str),
 }
 
 impl ParameterEntry {
+    /// How this block lists the message's level, if it does. A `layer_to:` entry matches
+    /// only a message with exactly that second fixed surface; a plain entry matches by the
+    /// first surface alone, whatever the second (the behaviour before `layer_to` existed).
+    fn match_level(
+        &self,
+        level_type: u8,
+        level_value: u32,
+        second: Option<(u8, u32)>,
+    ) -> Option<LevelMatch<'_>> {
+        if let Some(second) = second {
+            let layer = self.layers.iter().find(|l| {
+                l.level_code == level_type
+                    && l.to == second
+                    && l.values.as_ref().is_none_or(|v| v.contains(&level_value))
+            });
+            if let Some(layer) = layer {
+                return Some(LevelMatch::Layer(&layer.name));
+            }
+        }
+        self.accepts_level(level_type, level_value)
+            .then_some(LevelMatch::Level)
+    }
+
     /// Whether this block lists the level (type, and value when the block names values).
     fn accepts_level(&self, level_type: u8, level_value: u32) -> bool {
         match self.levels.get(&level_type) {
@@ -199,6 +255,9 @@ pub struct Selection<'a> {
     pub units: &'a str,
     /// `downsample:` of the matched block (`mean`, `max`, `min`, `nearest`), as written.
     pub downsample: Option<&'a str>,
+    /// Level name to store the dataset under when the block's matching level entry names a
+    /// second fixed surface (`layer_to:`); `None` = the message's own level description.
+    pub level_name: Option<&'a str>,
 }
 
 /// Ingestion filter built from model configuration.
@@ -265,14 +324,31 @@ impl IngestionFilter {
         product: &ProductKind,
         time_range: Option<&StatisticalRange>,
     ) -> Option<Selection<'_>> {
+        self.select_layer(code, level_type, level_value, None, product, time_range)
+    }
+
+    /// [`select`](Self::select) for a message whose second fixed surface is known:
+    /// `second_level` = (type, encoded value) of a LAYER's second surface, `None` for a
+    /// level. A config level entry with `layer_to:` matches only that layer, and the
+    /// selection then carries the level name to store ([`Selection::level_name`]); entries
+    /// without `layer_to` match as they always did, by the first surface alone.
+    pub fn select_layer(
+        &self,
+        code: (u8, u8, u8),
+        level_type: u8,
+        level_value: u32,
+        second_level: Option<(u8, u32)>,
+        product: &ProductKind,
+        time_range: Option<&StatisticalRange>,
+    ) -> Option<Selection<'_>> {
         let mut best: Option<Selection<'_>> = None;
         for entry in &self.entries {
             if !entry.codes.contains(&code) {
                 continue;
             }
-            if !entry.accepts_level(level_type, level_value) {
+            let Some(level_match) = entry.match_level(level_type, level_value, second_level) else {
                 continue;
-            }
+            };
             let Some(product_rank) = entry.product.rank(product) else {
                 continue;
             };
@@ -305,6 +381,10 @@ impl IngestionFilter {
                     valid_range: entry.valid_range,
                     units: entry.units.as_deref().unwrap_or("unknown"),
                     downsample: entry.downsample.as_deref(),
+                    level_name: match level_match {
+                        LevelMatch::Layer(name) => Some(name),
+                        LevelMatch::Level => None,
+                    },
                 });
             }
         }
@@ -499,6 +579,7 @@ impl TimeRangeSelector {
 
 impl ProductSelector {
     /// Parse `product_kind: { type: probability, above: 0.254 }` / `{ type: probability, below: X }`
+    /// / `{ type: probability, at_least: 5, below: 7 }` (the range `[5, 7)`)
     /// / `{ type: percentile, value: 50 }` / `{ type: ensemble_spread }` /
     /// `{ type: deterministic }`.
     fn from_yaml(value: &serde_yaml::Value) -> Result<Self, String> {
@@ -517,11 +598,16 @@ impl ProductSelector {
                 .ok_or_else(|| "percentile product needs 'value' (0-100)".to_string()),
             "probability" => {
                 let num = |key: &str| value.get(key).and_then(|v| v.as_f64());
-                match (num("above"), num("below")) {
-                    (Some(t), None) => Ok(Self::ProbabilityAbove(t)),
-                    (None, Some(t)) => Ok(Self::ProbabilityBelow(t)),
+                match (num("above"), num("at_least"), num("below")) {
+                    (Some(t), None, None) => Ok(Self::ProbabilityAbove(t)),
+                    (None, None, Some(t)) => Ok(Self::ProbabilityBelow(t)),
+                    (None, Some(lower), Some(upper)) if lower < upper => {
+                        Ok(Self::ProbabilityBetween(lower, upper))
+                    }
                     _ => Err(
-                        "probability product needs exactly one of 'above' or 'below'".to_string(),
+                        "probability product needs exactly one of 'above' or 'below', or \
+                         'at_least' with a larger 'below' (a range)"
+                            .to_string(),
                     ),
                 }
             }
@@ -644,6 +730,7 @@ const LEVEL_KEYS: &[&str] = &[
     "display",
     "display_template",
     "idx_level",
+    "layer_to",
 ];
 
 /// The keys of a YAML mapping that are not in `known`.
@@ -768,6 +855,7 @@ fn load_filter_from_config(
             .map_err(|e| selector_error("product_kind", e))?
             .unwrap_or(ProductSelector::Deterministic);
         let mut entry_levels: HashMap<u8, Option<HashSet<u32>>> = HashMap::new();
+        let mut entry_layers: Vec<LayerEntry> = Vec::new();
 
         for level in levels {
             let level_error = |what: String| {
@@ -819,6 +907,41 @@ fn load_filter_from_config(
                 None
             };
 
+            // `layer_to: { level_code, value }`: the entry is the LAYER from its own surface to
+            // this second one and matches only messages with that second fixed surface. It is
+            // stored under its `display`, so that the level name says it is a layer.
+            if let Some(layer_to) = level.get("layer_to") {
+                let to_code = layer_to
+                    .get("level_code")
+                    .and_then(|c| c.as_u64())
+                    .and_then(|c| u8::try_from(c).ok())
+                    .ok_or_else(|| {
+                        level_error(format!("layer_to {layer_to:?} needs a level_code (0-255)"))
+                    })?;
+                let to_value =
+                    whole(layer_to.get("value").ok_or_else(|| {
+                        level_error(format!("layer_to {layer_to:?} needs a value"))
+                    })?)?;
+                let display = level
+                    .get("display")
+                    .and_then(|d| d.as_str())
+                    .filter(|d| !d.trim().is_empty() && !d.contains("{value"))
+                    .ok_or_else(|| {
+                        level_error(
+                            "a level entry with layer_to needs a literal 'display': it is the \
+                             level name the layer is stored under"
+                                .to_string(),
+                        )
+                    })?;
+                entry_layers.push(LayerEntry {
+                    level_code,
+                    values: allowed_values,
+                    to: (to_code, to_value),
+                    name: display.to_string(),
+                });
+                continue;
+            }
+
             // Same merge rule as `insert`: a value-less level accepts every value
             match (entry_levels.get_mut(&level_code), &allowed_values) {
                 (Some(Some(existing)), Some(new)) => existing.extend(new.iter().copied()),
@@ -831,11 +954,12 @@ fn load_filter_from_config(
             filter.insert(name.clone(), level_code, LevelFilter { allowed_values });
         }
 
-        if !codes.is_empty() && !entry_levels.is_empty() {
+        if !codes.is_empty() && (!entry_levels.is_empty() || !entry_layers.is_empty()) {
             filter.entries.push(ParameterEntry {
                 name: name.clone(),
                 codes,
                 levels: entry_levels,
+                layers: entry_layers,
                 product,
                 time_range,
                 valid_range: entry_valid_range,
@@ -991,6 +1115,12 @@ fn load_model_config(
             // Extract level definitions
             if let Some(param_levels) = param.get("levels").and_then(|l| l.as_sequence()) {
                 for level in param_levels {
+                    // A layer entry (`layer_to:`) carries its own stored name through the
+                    // ingestion filter; its display must not become the description of
+                    // every message at its first surface ("surface").
+                    if level.get("layer_to").is_some() {
+                        continue;
+                    }
                     if let Some(level_code) = level.get("level_code").and_then(|v| v.as_u64()) {
                         let level_code = level_code as u8;
 
@@ -1836,6 +1966,126 @@ parameters:
             let err = with(bad).expect_err(bad).to_string();
             assert!(err.contains("Parameter X"), "{bad}: {err}");
         }
+    }
+
+    #[test]
+    fn a_level_entry_with_layer_to_matches_only_that_layer_and_names_it() {
+        // WX-120
+        let filter = filter_from(
+            r#"
+parameters:
+  - name: HLCY
+    grib2: { discipline: 0, category: 7, number: 8 }
+    valid_range: [-5000, 5000]
+    levels:
+      - { level_code: 103, value: 3000, layer_to: { level_code: 103, value: 0 }, display: "3000-0 m above ground" }
+      - { level_code: 103, value: 1000, layer_to: { level_code: 103, value: 0 }, display: "1000-0 m above ground" }
+  - name: TMP
+    grib2: { discipline: 0, category: 0, number: 0 }
+    valid_range: [150, 350]
+    levels:
+      - { level_code: 103, value: 3000, display: "3000 m above ground" }
+  - name: TSOIL
+    grib2: { discipline: 2, category: 0, number: 2 }
+    valid_range: [200, 350]
+    levels:
+      - { level_code: 106, value: 0, display: "0-10 cm below ground" }
+"#,
+        )
+        .unwrap();
+        let det = ProductKind::Deterministic;
+        let pick = |code, level: (u8, u32), second| {
+            filter
+                .select_layer(code, level.0, level.1, second, &det, None)
+                .map(|s| (s.name, s.level_name))
+        };
+        // the layer entry: only with its second surface, stored under its display
+        let hlcy = (0, 7, 8);
+        assert_eq!(
+            pick(hlcy, (103, 3000), Some((103, 0))),
+            Some(("HLCY", Some("3000-0 m above ground")))
+        );
+        assert_eq!(
+            pick(hlcy, (103, 1000), Some((103, 0))),
+            Some(("HLCY", Some("1000-0 m above ground")))
+        );
+        assert_eq!(
+            pick(hlcy, (103, 3000), None),
+            None,
+            "a level, not the layer"
+        );
+        assert_eq!(pick(hlcy, (103, 3000), Some((103, 1000))), None);
+        assert_eq!(pick(hlcy, (103, 2000), Some((103, 0))), None);
+        // `select` (no second surface known) never returns a layer entry
+        assert!(filter.select(hlcy, 103, 3000, &det, None).is_none());
+        // entries WITHOUT layer_to match exactly as before: by the first surface alone,
+        // level or layer, and keep the message's own level description
+        let tmp = (0, 0, 0);
+        assert_eq!(pick(tmp, (103, 3000), None), Some(("TMP", None)));
+        assert_eq!(pick(tmp, (103, 3000), Some((103, 0))), Some(("TMP", None)));
+        let tsoil = (2, 0, 2);
+        assert_eq!(
+            pick(tsoil, (106, 0), Some((106, 10))),
+            Some(("TSOIL", None))
+        );
+        assert_eq!(pick(tsoil, (106, 0), None), Some(("TSOIL", None)));
+
+        // a layer entry must be complete, and must name what it is stored as
+        let with = |level: &str| {
+            filter_from(&format!(
+                "parameters:\n  - name: X\n    grib2: {{ discipline: 0, category: 2, number: 1 }}\n    valid_range: [0, 1]\n    levels:\n      - {level}\n"
+            ))
+        };
+        assert!(with("{ level_code: 1, layer_to: { level_code: 103, value: 610 }, display: \"surface - 610 m above ground\" }").is_ok());
+        for bad in [
+            "{ level_code: 1, layer_to: { level_code: 103, value: 610 } }",
+            "{ level_code: 1, layer_to: { level_code: 103 }, display: layer }",
+            "{ level_code: 1, layer_to: { value: 610 }, display: layer }",
+            "{ level_code: 1, layer_to: { level_code: 103, value: 0.5 }, display: layer }",
+            "{ level_code: 1, layer_to: 610, display: layer }",
+            "{ level_code: 1, layer_to: { level_code: 103, value: 610 }, display: \"{value} m\" }",
+        ] {
+            let err = with(bad).expect_err(bad).to_string();
+            assert!(err.contains("Parameter X"), "{bad}: {err}");
+        }
+    }
+
+    #[test]
+    fn a_layer_entry_does_not_rename_the_level_type_of_its_first_surface() {
+        // WX-120: "surface - 610 m above ground" must not become the description of every
+        // surface message, nor of surface value 0
+        let dir = tempfile::tempdir().unwrap();
+        create_test_config(
+            dir.path(),
+            "layers",
+            r#"
+parameters:
+  - name: LLWS
+    grib2: { discipline: 0, category: 2, number: 1 }
+    levels:
+      - { level_code: 1, layer_to: { level_code: 103, value: 610 }, display: "surface - 610 m above ground" }
+  - name: PRES
+    grib2: { discipline: 0, category: 3, number: 0 }
+    levels:
+      - { level_code: 1, display: "surface" }
+"#,
+        );
+        let mut params = HashMap::new();
+        let mut levels = HashMap::new();
+        let mut level_values = HashMap::new();
+        load_model_config(
+            &dir.path().join("layers.yaml"),
+            &mut params,
+            &mut levels,
+            &mut level_values,
+        )
+        .unwrap();
+        assert_eq!(levels.len(), 1);
+        assert!(
+            matches!(levels.get(&1), Some(LevelDescription::Static(s)) if s == "surface"),
+            "{levels:?}"
+        );
+        assert!(level_values.is_empty(), "{level_values:?}");
     }
 
     #[test]
@@ -2717,9 +2967,12 @@ parameters:
         let hrrr = real_grib2_tables("hrrr");
         assert_eq!(hrrr.get_level_description(103, 10), "10 m above ground");
         assert_eq!(hrrr.get_level_description(103, 2), "2 m above ground");
-        // The NBM low-level wind shear layer keeps its own name
+        // The NBM low-level wind shear is a LAYER from the surface (WX-120: it was configured
+        // as the level 103/610 "0-2000 ft AGL", which no message has); its name comes from
+        // the layer entry, and the surface keeps its description
         let nbm = real_grib2_tables("nbm-conus");
-        assert_eq!(nbm.get_level_description(103, 610), "0-2000 ft AGL");
+        assert_eq!(nbm.get_level_description(103, 610), "610 m above ground");
+        assert_eq!(nbm.get_level_description(1, 0), "surface");
         assert_eq!(nbm.get_level_description(103, 10), "10 m above ground");
     }
 

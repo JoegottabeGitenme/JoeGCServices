@@ -466,20 +466,28 @@ parameters:
     valid_range: [0, 20000]
 
   # Low-Level Wind Shear Speed
+  # NBM publishes LLWS as fields over the LAYER "surface - 610 m above ground": first fixed
+  # surface type 1, second fixed surface (103, 610 m). The speed is WIND = 0/2/1 (PDT 4.0),
+  # next to WDIR 0/2/0 and DIST over the same layer. Verified with wgrib2 on the real
+  # 2026-12-26 00Z f006 CONUS message (it was configured as 0/2/15 at the LEVEL 610 m above
+  # ground, which occurs nowhere in the file). `layer_to` makes the entry match only that
+  # layer, so it is not confused with a field at the surface.
   - name: LLWS
-    description: "Low-Level Wind Shear Speed"
+    idx_name: WIND
+    description: "Low-Level Wind Shear Speed (surface to 610 m / 2000 ft AGL)"
     grib2:
       discipline: 0
       category: 2
-      number: 15
+      number: 1
     downsample: max
     levels:
-      - type: height_above_ground
-        level_code: 103
-        value: 610 # 0-2000 ft AGL
-        display: "0-2000 ft AGL"
+      - type: surface
+        level_code: 1
+        layer_to: { level_code: 103, value: 610 }
+        display: "surface - 610 m above ground"
+        idx_level: "surface - 610 m above ground"
     units: m/s
-    valid_range: [0, 50]
+    valid_range: [0, 100]
 
   # ==========================================================================
   # WINTER WEATHER ELEMENTS

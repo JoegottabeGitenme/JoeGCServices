@@ -112,7 +112,10 @@ pub async fn ingest_grib2(
             let param = &planned.param;
             let rotated = decoded.is_some();
 
-            let level = &message.product_definition.level_description;
+            let level = planned
+                .level
+                .as_ref()
+                .unwrap_or(&message.product_definition.level_description);
 
             // Lead time of this message. Normally the one forecast hour from the file name; for
             // models that opt in (sub-hourly files hold 15, 30, 45 and 60 minutes of the same
@@ -605,6 +608,9 @@ pub struct PlannedDataset {
     /// Downsampling method for the overview levels, from the config's `downsample:`;
     /// `None` = not configured (or not a method the grid processor has).
     pub downsample: Option<DownsampleMethod>,
+    /// Level name to store under instead of the message's own level description: set when
+    /// the config entry that matched names a second fixed surface (`layer_to:`).
+    pub level: Option<String>,
 }
 
 /// Which messages of a GRIB2 file are ingested, and as which parameter.
@@ -658,7 +664,7 @@ pub fn plan_messages(
         wind_pairing.observe(this, &message);
 
         let pd = &message.product_definition;
-        let Some(selection) = filter.select(
+        let Some(selection) = filter.select_layer(
             (
                 message.indicator.discipline,
                 pd.parameter_category,
@@ -666,19 +672,18 @@ pub fn plan_messages(
             ),
             pd.level_type,
             pd.level_value,
+            pd.second_level.map(|s| (s.level_type, s.raw_value)),
             &pd.product,
             pd.time_range.as_ref(),
         ) else {
             continue;
         };
 
+        let level_name = selection.level_name.unwrap_or(&pd.level_description);
         let key = if lead_from_messages {
-            format!(
-                "{}:{}:{}",
-                selection.name, pd.level_description, pd.lead_minutes
-            )
+            format!("{}:{}:{}", selection.name, level_name, pd.lead_minutes)
         } else {
-            format!("{}:{}", selection.name, pd.level_description)
+            format!("{}:{}", selection.name, level_name)
         };
         let candidate = Candidate {
             ordinal: this,
@@ -689,6 +694,7 @@ pub fn plan_messages(
                 downsample: selection
                     .downsample
                     .and_then(|d| configured_downsample(d, selection.name)),
+                level: selection.level_name.map(str::to_string),
             },
             preference: selection.preference,
         };

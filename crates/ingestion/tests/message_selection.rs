@@ -296,6 +296,71 @@ fn nbm_ice_accumulation_and_snow_level_match_the_real_messages() {
     );
 }
 
+/// WX-120. NBM low-level wind shear is WIND (0/2/1) over the LAYER "surface - 610 m above
+/// ground" (second fixed surface 103 / 610). The config entry names that second surface
+/// with `layer_to`, so the real message is stored as LLWS under a level name that says it
+/// is a layer, and nothing else at the surface can be taken for it.
+#[test]
+fn nbm_low_level_wind_shear_is_the_wind_over_the_surface_to_610_m_layer() {
+    set_config_dir();
+    let data = concat(&messages("nbm_co_20261226_00z_f006_more.grib2"));
+    let tables = build_tables_for_model("nbm-conus");
+    let filter = build_filter_for_model("nbm-conus").unwrap();
+
+    // the real message: both fixed surfaces as wgrib2 prints them
+    let mut reader = Grib2Reader::new(data.clone(), tables.clone());
+    let mut llws_ordinal = None;
+    let mut ordinal = 0;
+    while let Some(m) = reader.next_message().unwrap() {
+        let pd = &m.product_definition;
+        if (pd.parameter_category, pd.parameter_number) == (2, 1) {
+            assert_eq!(m.indicator.discipline, 0);
+            assert_eq!((pd.level_type, pd.level_value), (1, 0));
+            let second = pd.second_level.expect("a layer");
+            assert_eq!((second.level_type, second.raw_value), (103, 610));
+            assert_eq!(pd.product, ProductKind::Deterministic);
+            llws_ordinal = Some(ordinal);
+        }
+        ordinal += 1;
+    }
+    let llws_ordinal = llws_ordinal.expect("the fixture holds the LLWS wind message");
+
+    let plan = plan_messages(data, tables, &filter);
+    let planned = plan.chosen.get(&llws_ordinal).expect("LLWS is ingested");
+    assert_eq!(planned.param, "LLWS");
+    assert_eq!(planned.units, "m/s");
+    assert_eq!(
+        planned.level.as_deref(),
+        Some("surface - 610 m above ground"),
+        "the stored level name says it is the layer"
+    );
+    // every other dataset of the file keeps the message's own level description
+    for (ordinal, other) in &plan.chosen {
+        assert_eq!(other.level.is_some(), *ordinal == llws_ordinal, "{other:?}");
+    }
+
+    // only that layer: the same code at the surface (no second surface), or over another
+    // layer, is not LLWS; plain 10 m wind is still WIND
+    let det = ProductKind::Deterministic;
+    let name = |level: (u8, u32), second| {
+        filter
+            .select_layer((0, 2, 1), level.0, level.1, second, &det, None)
+            .map(|s| (s.name.to_string(), s.level_name.map(str::to_string)))
+    };
+    assert_eq!(
+        name((1, 0), Some((103, 610))),
+        Some((
+            "LLWS".to_string(),
+            Some("surface - 610 m above ground".to_string())
+        ))
+    );
+    assert_eq!(name((1, 0), None), None);
+    assert_eq!(name((1, 0), Some((103, 1000))), None);
+    assert_eq!(name((1, 0), Some((100, 610))), None);
+    assert_eq!(name((103, 610), None), None, "the old, wrong identity");
+    assert_eq!(name((103, 10), None), Some(("WIND".to_string(), None)));
+}
+
 /// WX-112, WX-107 and WX-108 on five real GFS f006 messages: REFC and TCDC are level type 10
 /// in the file ("entire atmosphere"), PWAT is type 200 ("... considered as a single layer");
 /// TCDC comes twice (instantaneous and a 0-6 hour average) and the instantaneous one is kept;

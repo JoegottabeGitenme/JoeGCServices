@@ -426,6 +426,12 @@ pub struct LevelConfig {
     /// ("0-0.1 m below ground") while HRRR uses point strings
     /// ("0.04-0.04 m below ground").
     pub idx_level: Option<String>,
+    /// Second fixed surface of a LAYER (`layer_to: { level_code, value }`), read by the
+    /// ingester (`ingestion::tables`): the entry then matches only messages over that
+    /// layer. The downloader matches the `.idx` level text, so such an entry also carries
+    /// an `idx_level` ("surface - 610 m above ground").
+    #[serde(default)]
+    pub layer_to: Option<serde_yaml::Value>,
 }
 
 /// Composite layer configuration.
