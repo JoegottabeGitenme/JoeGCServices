@@ -2,7 +2,11 @@
 
 mod zarr;
 
-pub use zarr::{parse_multiscale_metadata, MultiscaleGridProcessorFactory, ZarrGridProcessor};
+pub(crate) use zarr::note_level_fallback;
+pub use zarr::{
+    parse_multiscale_metadata, pyramid_level_fallbacks, MultiscaleGridProcessorFactory,
+    ZarrGridProcessor,
+};
 
 use async_trait::async_trait;
 

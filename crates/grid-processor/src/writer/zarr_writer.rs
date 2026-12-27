@@ -30,6 +30,22 @@ use crate::types::{
 /// `crate::cache::dataset_version`).
 pub const WRITE_ID_ATTRIBUTE: &str = "write_id";
 
+/// Array attribute (`true`) by which a writer promises that the array's shard object is stored
+/// whatever the data, even when every cell is the fill value (zarrs otherwise stores nothing
+/// for an all-fill chunk). For such an array a missing shard object means the DATA is missing
+/// (a half-deleted or half-uploaded dataset), not that the grid is empty, and readers report
+/// `DataUnavailable` instead of an all-missing grid.
+pub const SHARD_ALWAYS_STORED_ATTRIBUTE: &str = "shard_always_stored";
+
+/// Codec options of the sharded writers: the shard is stored even when it is all fill value
+/// (see [`SHARD_ALWAYS_STORED_ATTRIBUTE`]). All-fill inner chunks are still left out of the
+/// shard by the sharding codec, so an empty grid costs one small object (the shard index).
+fn always_store_shard() -> zarrs::array::codec::CodecOptions {
+    let mut options = zarrs::array::codec::CodecOptions::default();
+    options.set_store_empty_chunks(true);
+    options
+}
+
 /// A token no other write of any array shares: wall-clock nanoseconds, process id and a
 /// per-process counter. For [`WRITE_ID_ATTRIBUTE`].
 pub fn new_write_id() -> String {
@@ -394,6 +410,10 @@ impl ZarrWriter {
             WRITE_ID_ATTRIBUTE.to_string(),
             serde_json::json!(new_write_id()),
         );
+        attrs.insert(
+            SHARD_ALWAYS_STORED_ATTRIBUTE.to_string(),
+            serde_json::json!(true),
+        );
 
         // Create chunk grid for shard
         let chunk_grid: zarrs::array::ChunkGrid = shard_shape
@@ -420,7 +440,7 @@ impl ZarrWriter {
                 .map_err(|e| GridProcessorError::StorageError(e.to_string()))?;
 
         array
-            .store_array_subset_elements(&subset, data)
+            .store_array_subset_elements_opt(&subset, data, &always_store_shard())
             .map_err(|e| GridProcessorError::StorageError(e.to_string()))?;
 
         // Store the metadata LAST: `zarr.json` (with its fresh `write_id`) is what readers take
@@ -744,6 +764,10 @@ impl ZarrWriter {
             WRITE_ID_ATTRIBUTE.to_string(),
             serde_json::json!(new_write_id()),
         );
+        attrs.insert(
+            SHARD_ALWAYS_STORED_ATTRIBUTE.to_string(),
+            serde_json::json!(true),
+        );
 
         // Create chunk grid for shard
         let chunk_grid: zarrs::array::ChunkGrid = shard_shape
@@ -770,7 +794,7 @@ impl ZarrWriter {
                 .map_err(|e| GridProcessorError::StorageError(e.to_string()))?;
 
         array
-            .store_array_subset_elements(&subset, data)
+            .store_array_subset_elements_opt(&subset, data, &always_store_shard())
             .map_err(|e| GridProcessorError::StorageError(e.to_string()))?;
 
         // Store the metadata LAST: `zarr.json` (with its fresh `write_id`) is what readers take

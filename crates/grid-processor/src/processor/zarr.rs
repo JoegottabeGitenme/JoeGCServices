@@ -1,13 +1,14 @@
 //! Zarr V3 grid processor implementation.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::sync::RwLock;
 
 use async_trait::async_trait;
-use tracing::{debug, error};
+use tracing::{debug, error, warn};
 use zarrs::array::Array;
 use zarrs::array_subset::ArraySubset;
-use zarrs::storage::ReadableStorageTraits;
+use zarrs::storage::{ReadableStorageTraits, StoreKey};
 
 use crate::cache::{dataset_cache_key, dataset_version, CachedChunk, ChunkCache};
 use crate::config::GridProcessorConfig;
@@ -18,6 +19,7 @@ use crate::types::{
     PyramidLevel, RowOrigin,
 };
 use crate::window::{cell_range, Footprint, NativeWindow};
+use crate::writer::SHARD_ALWAYS_STORED_ATTRIBUTE;
 
 use super::GridProcessor;
 
@@ -33,6 +35,55 @@ fn end_index(offset_cells: f64, n: usize) -> usize {
 /// it waits on storage, and holds one decoded chunk in memory.
 const MAX_CONCURRENT_CHUNK_READS: usize = 8;
 
+/// The key of an array's single data object, if a missing object there means missing DATA.
+///
+/// The ingester writes each pyramid level as one shard object. Zarr answers a read of an absent
+/// chunk with the fill value, so a level whose shard is gone while its `zarr.json` remains
+/// (retention deletes a dataset's objects one by one, a re-ingest uploads them one by one) read
+/// as an all-missing grid, successfully: a transparent tile indistinguishable from "no echo".
+///
+/// An absent object is only proof of that when the writer always stores the shard, even for a
+/// grid that is all fill value (zarrs otherwise omits it). Writers that do say so with
+/// [`SHARD_ALWAYS_STORED_ATTRIBUTE`]; for arrays without it (written before the attribute
+/// existed, or not sharded) an absent object keeps its Zarr meaning and this returns `None`.
+fn single_data_object<S: ReadableStorageTraits + ?Sized + 'static>(
+    array: &Array<S>,
+) -> Option<StoreKey> {
+    let promised = array
+        .attributes()
+        .get(SHARD_ALWAYS_STORED_ATTRIBUTE)
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let one_object = array
+        .chunk_grid_shape()
+        .is_some_and(|shape| shape.iter().all(|n| *n == 1));
+    (promised && one_object).then(|| array.chunk_key(&vec![0; array.dimensionality()]))
+}
+
+/// Reads that were answered from a finer pyramid level because the level asked for had no
+/// data (process-wide; see [`pyramid_level_fallbacks`]).
+static LEVEL_FALLBACKS: AtomicU64 = AtomicU64::new(0);
+
+/// How many reads this process has answered from a finer pyramid level than the one chosen,
+/// because the chosen level's data was not there. For a metric / health page: a number that
+/// keeps growing means levels are missing in storage.
+pub fn pyramid_level_fallbacks() -> u64 {
+    LEVEL_FALLBACKS.load(Ordering::Relaxed)
+}
+
+/// Count and log one fall back from `level` of the dataset at `path` to the next finer level.
+pub(crate) fn note_level_fallback(path: &str, level: u32, error: &GridProcessorError) {
+    LEVEL_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+    warn!(
+        path = %path,
+        level = level,
+        fallback_level = level.saturating_sub(1),
+        error = %error,
+        pyramid_level_fallbacks_total = pyramid_level_fallbacks(),
+        "Pyramid level has no data; reading the next finer level instead"
+    );
+}
+
 /// Grid processor implementation using Zarr V3 with sharding.
 ///
 /// This processor efficiently reads grid data by:
@@ -42,6 +93,11 @@ const MAX_CONCURRENT_CHUNK_READS: usize = 8;
 pub struct ZarrGridProcessor<S: ReadableStorageTraits> {
     /// The Zarr array.
     array: Arc<Array<S>>,
+    /// The store the array is read from (for the presence check of its data object).
+    store: Arc<S>,
+    /// Key of the array's ONE data object, when it has exactly one and its writer promised to
+    /// store it whatever the data (see [`single_data_object`]). `None` otherwise.
+    data_object: Option<StoreKey>,
     /// Storage path (for cache key generation).
     path: String,
     /// Hash of the path and of the version of the array stored there, for cache keys: a
@@ -80,7 +136,7 @@ impl<S: ReadableStorageTraits + Send + Sync + 'static> ZarrGridProcessor<S> {
             Err(e) => {
                 // Might be a group (pyramid store), try level 0
                 let level0_path = format!("{}/0", path.trim_end_matches('/'));
-                Array::open(store, &level0_path)
+                Array::open(store.clone(), &level0_path)
                     .map_err(|e2| Self::classify_open_error(path, &e, &e2))?
             }
         };
@@ -97,6 +153,8 @@ impl<S: ReadableStorageTraits + Send + Sync + 'static> ZarrGridProcessor<S> {
 
         let native = NativeGrid::for_model(&metadata.model, metadata.projection);
         Ok(Self {
+            data_object: single_data_object(&array),
+            store,
             array: Arc::new(array),
             path: path.to_string(),
             path_hash,
@@ -144,7 +202,7 @@ impl<S: ReadableStorageTraits + Send + Sync + 'static> ZarrGridProcessor<S> {
                     "Failed to open as array, trying level 0 for pyramid store"
                 );
 
-                Array::open(store, &level0_path).map_err(|e2| {
+                Array::open(store.clone(), &level0_path).map_err(|e2| {
                     error!(
                         path = %path,
                         level0_path = %level0_path,
@@ -168,6 +226,8 @@ impl<S: ReadableStorageTraits + Send + Sync + 'static> ZarrGridProcessor<S> {
 
         let native = NativeGrid::for_model(&metadata.model, metadata.projection);
         Ok(Self {
+            data_object: single_data_object(&array),
+            store,
             array: Arc::new(array),
             path: path.to_string(),
             path_hash,
@@ -419,6 +479,7 @@ impl<S: ReadableStorageTraits + Send + Sync + 'static> ZarrGridProcessor<S> {
         grid_shape: (usize, usize),
         chunk_x: usize,
         chunk_y: usize,
+        data_object: Option<(&S, &StoreKey)>,
     ) -> Result<Vec<f32>> {
         let (chunk_w, chunk_h) = chunk_shape;
         let (grid_w, grid_h) = grid_shape;
@@ -469,6 +530,28 @@ impl<S: ReadableStorageTraits + Send + Sync + 'static> ZarrGridProcessor<S> {
             );
             GridProcessorError::read_failed(e.to_string())
         })?;
+
+        // All missing: is that the data, or is the data not there? (see `single_data_object`).
+        // One existence check, and only for a chunk that came back empty.
+        if let Some((store, key)) = data_object {
+            if data.iter().all(|v| v.is_nan()) {
+                match store.size_key(key) {
+                    Ok(None) => {
+                        return Err(GridProcessorError::data_unavailable(format!(
+                            "The data object of '{}' is missing while its metadata is there \
+                             — the dataset is being replaced or has expired",
+                            path.trim_start_matches('/')
+                        )));
+                    }
+                    Ok(Some(_)) => {}
+                    Err(e) => warn!(
+                        path = %path,
+                        error = %e,
+                        "Could not check that an all-missing chunk's data object exists"
+                    ),
+                }
+            }
+        }
 
         debug!(
             path = %path,
@@ -531,11 +614,21 @@ impl<S: ReadableStorageTraits + Send + Sync + 'static> ZarrGridProcessor<S> {
                 // Read from Zarr on the blocking pool so the network fetch neither stalls this
                 // task's siblings nor a runtime worker. No cache lock is held across the fetch.
                 let array = Arc::clone(&self.array);
+                let store = Arc::clone(&self.store);
+                let data_object = self.data_object.clone();
                 let path = self.path.clone();
                 let chunk_shape = self.metadata.chunk_shape;
                 let grid_shape = self.metadata.shape;
                 let fetched = tokio::task::spawn_blocking(move || {
-                    Self::read_chunk_sync(&array, &path, chunk_shape, grid_shape, chunk_x, chunk_y)
+                    Self::read_chunk_sync(
+                        &array,
+                        &path,
+                        chunk_shape,
+                        grid_shape,
+                        chunk_x,
+                        chunk_y,
+                        data_object.as_ref().map(|key| (&*store, key)),
+                    )
                 })
                 .await
                 .map_err(|e| {
@@ -1238,21 +1331,52 @@ impl<S: ReadableStorageTraits + Clone + Send + Sync + 'static> MultiscaleGridPro
     /// Read a region at the optimal resolution for the given output size.
     ///
     /// This is the main entry point for resolution-aware reading.
-    /// It selects the appropriate pyramid level and returns data from that level.
+    /// It selects the appropriate pyramid level and returns data from that level, or from the
+    /// nearest finer level that has data (see [`Self::read_region_at_or_below_level`]); the
+    /// level returned is the one the region really came from.
     pub async fn read_region_for_output(
         &self,
         bbox: &BoundingBox,
         output_size: (usize, usize),
     ) -> Result<(GridRegion, u32)> {
         let level = self.optimal_level_for(bbox, output_size);
-        let region = self.read_region_at_level(level, bbox).await?;
-        Ok((region, level))
+        self.read_region_at_or_below_level(level, bbox).await
     }
 
-    /// Read a region from a specific pyramid level.
+    /// Read a region from a specific pyramid level, and from that level only: a level whose
+    /// data is not there is the `DataUnavailable` error. A caller that can work with whatever
+    /// level has the data uses [`Self::read_region_at_or_below_level`].
     pub async fn read_region_at_level(&self, level: u32, bbox: &BoundingBox) -> Result<GridRegion> {
         let processor = self.processor_for_level(level)?;
         processor.read_region(bbox).await
+    }
+
+    /// Read a region from pyramid level `level`, or, when that level's data is not in the store
+    /// (`DataUnavailable`: its metadata or its data object is missing), from the next finer level
+    /// that has it, down to level 0. Returns the region and the level it came from, which the
+    /// caller must use to place the region's cells (a finer level has more of them).
+    ///
+    /// Each fall back is logged and counted ([`pyramid_level_fallbacks`]). The error of level 0
+    /// is returned when no level is readable; any other error is returned at once.
+    pub async fn read_region_at_or_below_level(
+        &self,
+        level: u32,
+        bbox: &BoundingBox,
+    ) -> Result<(GridRegion, u32)> {
+        let mut current = level;
+        loop {
+            let attempt = match self.processor_for_level(current) {
+                Ok(processor) => processor.read_region(bbox).await,
+                Err(e) => Err(e),
+            };
+            match attempt {
+                Err(e) if e.is_data_unavailable() && current > 0 => {
+                    note_level_fallback(&self.base_path, current, &e);
+                    current -= 1;
+                }
+                other => return other.map(|region| (region, current)),
+            }
+        }
     }
 
     /// Open the processor for one pyramid level.

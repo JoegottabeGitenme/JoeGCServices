@@ -147,7 +147,8 @@ pub use error::{GridProcessorError, Result};
 pub use factory::GridProcessorFactory;
 pub use minio_storage::{create_minio_storage, MinioConfig, MinioStorage};
 pub use processor::{
-    parse_multiscale_metadata, GridProcessor, MultiscaleGridProcessorFactory, ZarrGridProcessor,
+    parse_multiscale_metadata, pyramid_level_fallbacks, GridProcessor,
+    MultiscaleGridProcessorFactory, ZarrGridProcessor,
 };
 pub use projection::interpolation::resample_grid;
 pub use projection::{

@@ -591,3 +591,136 @@ async fn verif_FAILS_a_level_whose_data_object_is_gone_is_an_error_not_an_all_mi
         result.as_ref().map(|r| r.data.iter().filter(|v| v.is_nan()).count()).unwrap_or(0),
     );
 }
+
+// ---------------------------------------------------------------------------------------------
+// F-GRID-10, owner decision: fall back to the next finer level; error only if none is readable
+// ---------------------------------------------------------------------------------------------
+
+fn write_pyramid(store: Arc<FilesystemStore>, data: &[f32]) -> MultiscaleWriteResult {
+    ZarrWriter::new(cfg(ZarrCompression::BloscZstd))
+        .write_multiscale(
+            store,
+            "/g.zarr",
+            data,
+            W,
+            H,
+            &BoundingBox::new(GRID.0, GRID.1, GRID.2, GRID.3),
+            "test",
+            "TMP",
+            "surface",
+            "K",
+            when(),
+            0,
+            &PyramidConfig {
+                min_dimension: 4,
+                ..PyramidConfig::default()
+            },
+            DownsampleMethod::Mean,
+            RowOrigin::North,
+            ProjectionType::Geographic,
+        )
+        .unwrap()
+}
+
+fn levels_of(
+    store: &Arc<FilesystemStore>,
+    written: &MultiscaleWriteResult,
+) -> MultiscaleGridProcessorFactory<Arc<FilesystemStore>> {
+    MultiscaleGridProcessorFactory::new(
+        store.clone(),
+        "/g.zarr",
+        written.multiscale_metadata.clone(),
+        cache(),
+        cfg(ZarrCompression::BloscZstd),
+    )
+    .with_dataset_metadata(GridMetadata::from(&written.zarr_metadata))
+}
+
+/// Levels 2 and 1 have lost their shard objects (their `zarr.json` is still there). Asking for
+/// exactly level 2 is the `DataUnavailable` error; asking for "level 2 or finer" answers from
+/// level 0, says so, and counts the two fall backs. With level 0 gone too there is nothing to
+/// read and the answer is the error, not an all-missing grid.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_level_whose_data_object_is_gone_is_answered_from_the_next_finer_level() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(FilesystemStore::new(dir.path()).unwrap());
+    let bbox = BoundingBox::new(GRID.0, GRID.1, GRID.2, GRID.3);
+    let written = write_pyramid(store.clone(), &field_data());
+    assert_eq!(written.num_levels, 3, "37 x 23 -> 18 x 11 -> 9 x 5");
+    let shard = |level: usize| {
+        dir.path()
+            .join("g.zarr")
+            .join(level.to_string())
+            .join("c")
+            .join("0")
+            .join("0")
+    };
+
+    // intact: level 2 answers for itself
+    let (region, level) = levels_of(&store, &written)
+        .read_region_at_or_below_level(2, &bbox)
+        .await
+        .unwrap();
+    assert_eq!((level, region.width, region.height), (2, 9, 5));
+
+    std::fs::remove_file(shard(2)).unwrap();
+    std::fs::remove_file(shard(1)).unwrap();
+    let levels = levels_of(&store, &written);
+    let strict = levels.read_region_at_level(2, &bbox).await;
+    assert!(
+        matches!(&strict, Err(e) if e.is_data_unavailable()),
+        "exactly level 2: {:?}",
+        strict.map(|r| r.data.len())
+    );
+    let before = grid_processor::pyramid_level_fallbacks();
+    let (region, level) = levels
+        .read_region_at_or_below_level(2, &bbox)
+        .await
+        .unwrap();
+    assert_eq!((level, region.width, region.height), (0, W, H));
+    assert_eq!(same_bits(&region.data, &field_data()), None);
+    assert!(grid_processor::pyramid_level_fallbacks() >= before + 2);
+    let (_, level) = levels.read_region_for_output(&bbox, (4, 4)).await.unwrap();
+    assert_eq!(level, 0, "read_region_for_output reports the level it read");
+
+    std::fs::remove_file(shard(0)).unwrap();
+    let none = levels_of(&store, &written)
+        .read_region_at_or_below_level(2, &bbox)
+        .await;
+    assert!(
+        matches!(&none, Err(e) if e.is_data_unavailable()),
+        "no level is readable: {:?}",
+        none.map(|(r, l)| (r.data.len(), l))
+    );
+}
+
+/// The other side of that check: a grid that really is all missing (a field with no data at
+/// this hour) is written with its shard objects, and reads as an all-missing grid, not as an
+/// error. zarrs leaves an all-fill chunk out of the store unless told otherwise; the writer
+/// tells it otherwise and marks the array, and only marked arrays are checked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_all_missing_grid_is_stored_and_reads_as_all_missing() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(FilesystemStore::new(dir.path()).unwrap());
+    let bbox = BoundingBox::new(GRID.0, GRID.1, GRID.2, GRID.3);
+    let written = write_pyramid(store.clone(), &vec![f32::NAN; W * H]);
+    for level in 0..written.num_levels {
+        let shard = dir
+            .path()
+            .join("g.zarr")
+            .join(level.to_string())
+            .join("c")
+            .join("0")
+            .join("0");
+        assert!(shard.exists(), "level {level} has its shard object");
+    }
+    let levels = levels_of(&store, &written);
+    for want in 0..written.num_levels as u32 {
+        let (region, level) = levels
+            .read_region_at_or_below_level(want, &bbox)
+            .await
+            .unwrap();
+        assert_eq!(level, want);
+        assert!(!region.data.is_empty() && region.data.iter().all(|v| v.is_nan()));
+    }
+}

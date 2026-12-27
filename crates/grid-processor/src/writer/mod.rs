@@ -7,5 +7,5 @@ mod zarr_writer;
 
 pub use zarr_writer::{
     new_write_id, MultiscaleWriteResult, ZarrMetadata, ZarrWriteResult, ZarrWriter,
-    WRITE_ID_ATTRIBUTE,
+    SHARD_ALWAYS_STORED_ATTRIBUTE, WRITE_ID_ATTRIBUTE,
 };

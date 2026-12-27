@@ -234,31 +234,44 @@ where
                 return Ok(empty());
             }
 
-            let level = match (&multiscale, overview_size) {
+            let mut level = match (&multiscale, overview_size) {
                 (Some(ms), Some(size)) => footprint.coarsest_level_for(&ms.levels, size),
                 _ => 0,
             };
-            let (processor, scale) = match (level, multiscale) {
-                (level, Some(ms)) if level > 0 => {
-                    let scale = ms.get_level(level).map_or(1.0, |l| l.scale);
-                    let levels = MultiscaleGridProcessorFactory::new(
-                        store.clone(),
-                        zarr_path,
-                        ms,
-                        chunk_cache.clone(),
-                        config.clone(),
-                    )
-                    .with_dataset_metadata(metadata.clone());
-                    (levels.processor_for_level(level)?, scale)
+            // The level chosen, or the next finer one that has its data in the store (a level
+            // half-deleted by retention or half-uploaded by a re-ingest is `DataUnavailable`);
+            // level 0's own error if none has.
+            loop {
+                let opened = match (level, &multiscale) {
+                    (level, Some(ms)) if level > 0 => {
+                        let scale = ms.get_level(level).map_or(1.0, |l| l.scale);
+                        MultiscaleGridProcessorFactory::new(
+                            store.clone(),
+                            zarr_path,
+                            ms.clone(),
+                            chunk_cache.clone(),
+                            config.clone(),
+                        )
+                        .with_dataset_metadata(metadata.clone())
+                        .processor_for_level(level)
+                        .map(|processor| (processor, scale))
+                    }
+                    _ => native_level().map(|processor| (processor, 1.0)),
+                };
+                let read = match opened {
+                    Ok((processor, scale)) => processor.read_native_window(&footprint, scale).await,
+                    Err(e) => Err(e),
+                };
+                match read {
+                    Err(e) if e.is_data_unavailable() && level > 0 => {
+                        crate::processor::note_level_fallback(zarr_path, level, &e);
+                        level -= 1;
+                    }
+                    Err(e) => return Err(e),
+                    Ok(Some(window)) => return Ok((AreaData::Window(window), level)),
+                    Ok(None) => return Ok(empty()),
                 }
-                _ => (native_level()?, 1.0),
-            };
-            return Ok(
-                match processor.read_native_window(&footprint, scale).await? {
-                    Some(window) => (AreaData::Window(window), level),
-                    None => empty(),
-                },
-            );
+            }
         }
     }
 
