@@ -414,10 +414,10 @@ mod tests {
     fn test_resample_buffer() {
         let result = with_resample_buffer(256, 256, |buf| {
             assert_eq!(buf.len(), 256 * 256);
-            buf[0] = 3.14;
+            buf[0] = 2.5;
             buf[0]
         });
-        assert!((result - 3.14).abs() < 0.001);
+        assert!((result - 2.5).abs() < 0.001);
     }
 
     #[test]
