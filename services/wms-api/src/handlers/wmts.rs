@@ -30,8 +30,8 @@ use crate::layer_config::LayerConfigRegistry;
 use crate::model_config::ModelDimensionRegistry;
 use crate::state::AppState;
 use crate::tile_version::{
-    resolve_latest_version, tile_cache_keys, wind_barb_components, ResolvedTileDims, TileCacheKeys,
-    TileCachePlan,
+    resolve_latest_version, tile_cache_keys, wind_barb_components, AvailabilityMemo,
+    ResolvedTileDims, TileCacheKeys, TileCachePlan,
 };
 use storage::ParameterAvailability;
 
@@ -340,10 +340,16 @@ pub async fn wmts_kvp_handler(
             // Per WMTS 1.0.0 spec, "default" means use the advertised default value
             use super::common::is_default_dimension_value;
 
-            if let Ok(Some(availability)) = state
-                .catalog
-                .get_parameter_availability(model, &parameter)
-                .await
+            if let Some(availability) = availability_for_validation(
+                &state,
+                model,
+                &parameter,
+                params.time.as_deref(),
+                params.run.as_deref(),
+                params.forecast.as_deref(),
+                params.elevation.as_deref(),
+            )
+            .await
             {
                 // Validate elevation if provided (skip if "default")
                 if let Some(ref elev) = params.elevation {
@@ -526,10 +532,16 @@ pub async fn wmts_rest_handler(
     // Per WMTS 1.0.0 spec, "default" means use the advertised default value
     use super::common::is_default_dimension_value;
 
-    if let Ok(Some(availability)) = state
-        .catalog
-        .get_parameter_availability(model, &parameter)
-        .await
+    if let Some(availability) = availability_for_validation(
+        &state,
+        model,
+        &parameter,
+        params.time.as_deref(),
+        params.run.as_deref(),
+        params.forecast.as_deref(),
+        params.elevation.as_deref(),
+    )
+    .await
     {
         // Validate elevation if provided (skip if "default")
         if let Some(ref elev) = params.elevation {
@@ -639,6 +651,84 @@ pub async fn wmts_rest_handler(
         format,
     )
     .await
+}
+
+// ============================================================================
+// Dimension validation input
+// ============================================================================
+
+/// A dimension value the request names, or `None` when it is absent or one of
+/// the keywords that mean "the server picks" (`default`, `latest`): those are
+/// never validated against the catalog.
+fn named_dimension(value: Option<&str>) -> Option<&str> {
+    value.filter(|v| *v != "latest" && !super::common::is_default_dimension_value(v))
+}
+
+/// Whether `availability` contains every dimension value the request names,
+/// by the rules of the validation in the KVP and REST handlers. Used to decide
+/// whether a memoised availability is good enough to validate this request or
+/// has to be refreshed first (a scan newer than the memo).
+fn availability_covers(
+    availability: &storage::ParameterAvailability,
+    time: Option<&str>,
+    run: Option<&str>,
+    forecast: Option<&str>,
+    elevation: Option<&str>,
+) -> bool {
+    let level_ok = named_dimension(elevation).is_none_or(|elev| {
+        let normalized = elev.replace('_', " ");
+        availability.levels.is_empty()
+            || availability
+                .levels
+                .iter()
+                .any(|l| l.eq_ignore_ascii_case(&normalized) || l.eq_ignore_ascii_case(elev))
+    });
+    let forecast_ok = named_dimension(forecast).is_none_or(|hour| {
+        availability.forecast_hours.is_empty()
+            || hour
+                .parse::<i32>()
+                .map_or(true, |h| availability.forecast_hours.contains(&h))
+    });
+    let run_ok = named_dimension(run).is_none_or(|run| {
+        availability.times.is_empty() || availability.times.iter().any(|t| t == run)
+    });
+    let time_ok = named_dimension(time).is_none_or(|time| {
+        availability.times.is_empty()
+            || availability.times.iter().any(|t| t == time)
+            || find_nearest_time(time, &availability.times, chrono::Duration::minutes(2)).is_some()
+    });
+    level_ok && forecast_ok && run_ok && time_ok
+}
+
+/// The layer's available dimension values, for validating a tile request, or
+/// `None` when there is nothing to validate against.
+///
+/// No catalog access at all for a request that names no dimension (the usual
+/// map tile), and a per-layer memo ([`AvailabilityMemo`]) for the others, so a
+/// tile that is in the cache is not held up by an aggregate query per request.
+async fn availability_for_validation(
+    state: &AppState,
+    model: &str,
+    parameter: &str,
+    time: Option<&str>,
+    run: Option<&str>,
+    forecast: Option<&str>,
+    elevation: Option<&str>,
+) -> Option<Arc<storage::ParameterAvailability>> {
+    if [time, run, forecast, elevation]
+        .into_iter()
+        .all(|value| named_dimension(value).is_none())
+    {
+        return None;
+    }
+    AvailabilityMemo::global()
+        .get(
+            model,
+            parameter,
+            |availability| availability_covers(availability, time, run, forecast, elevation),
+            || state.catalog.get_parameter_availability(model, parameter),
+        )
+        .await
 }
 
 /// The variables of the RESTful tile `ResourceURL` template, in the order the
@@ -2318,6 +2408,62 @@ mod tests {
     use super::*;
     use crate::tile_version::{LatestVersion, TileRequestDims};
     use wms_common::cache_control::LATEST_MAX_AGE_SECS;
+
+    // ---- Dimension validation input (WX-055) ----
+
+    #[test]
+    fn availability_covers_follows_the_validation_rules() {
+        let a = ParameterAvailability {
+            times: vec!["2026-12-01T00:00:00Z".to_string()],
+            forecast_hours: vec![0, 3],
+            levels: vec!["2 m above ground".to_string()],
+            bbox: wms_common::BoundingBox::new(-180.0, -90.0, 180.0, 90.0),
+        };
+        // nothing named, or only "the server picks" keywords
+        assert!(availability_covers(&a, None, None, None, None));
+        assert!(availability_covers(
+            &a,
+            Some("latest"),
+            Some("default"),
+            Some("default"),
+            None
+        ));
+        assert_eq!(named_dimension(Some("latest")), None);
+        assert_eq!(named_dimension(Some("3")), Some("3"));
+        // named and present
+        assert!(availability_covers(
+            &a,
+            None,
+            Some("2026-12-01T00:00:00Z"),
+            Some("3"),
+            Some("2_m_above_ground")
+        ));
+        // a time within the 2 minute snap
+        assert!(availability_covers(
+            &a,
+            Some("2026-12-01T00:01:00Z"),
+            None,
+            None,
+            None
+        ));
+        // named and absent: the memo must be refreshed before rejecting
+        assert!(!availability_covers(
+            &a,
+            Some("2026-12-01T06:00:00Z"),
+            None,
+            None,
+            None
+        ));
+        assert!(!availability_covers(
+            &a,
+            None,
+            Some("2026-12-02T00:00:00Z"),
+            None,
+            None
+        ));
+        assert!(!availability_covers(&a, None, None, Some("6"), None));
+        assert!(!availability_covers(&a, None, None, None, Some("500 mb")));
+    }
 
     // ---- Neighbour prefetch (WX-053) ----
 

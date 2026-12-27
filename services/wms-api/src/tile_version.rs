@@ -66,7 +66,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
-use storage::{CacheKey, Catalog, CatalogEntry};
+use storage::{CacheKey, Catalog, CatalogEntry, ParameterAvailability};
 use tokio::sync::Mutex as AsyncMutex;
 use tracing::debug;
 use wms_common::cache_control::{TimeSelection, LATEST_MAX_AGE_SECS};
@@ -621,6 +621,190 @@ impl LatestVersionMemo {
                 seen.answer
             }
         }
+    }
+}
+
+// ============================================================================
+// Dimension availability memo
+// ============================================================================
+
+/// How long the dimension values of a layer (its runs / times, forecast hours
+/// and levels) are served from memory before the catalog is asked again.
+pub const AVAILABILITY_MEMO_TTL: Duration = Duration::from_secs(10);
+
+/// Longest a tile request waits for the availability aggregate. It scans all
+/// rows of a model/parameter, so it gets more room than the version point
+/// query, but nowhere near the pool's 30 s acquire timeout.
+pub const AVAILABILITY_LOOKUP_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// When a request names a value the memoised answer does not contain (a scan
+/// that arrived a second ago), the catalog is asked again, but at most this
+/// often per layer, so a client sending bogus values cannot turn every request
+/// into a query.
+pub const AVAILABILITY_RECHECK: Duration = Duration::from_secs(1);
+
+/// Keys are (model, parameter) as they appear in the request's layer name,
+/// before the layer is known to exist; the cap guards against a name sweep.
+const AVAILABILITY_MEMO_MAX_ENTRIES: usize = 2048;
+
+struct AvailabilitySlot {
+    /// Last answer of the catalog; kept when a refresh fails.
+    answer: Option<Arc<ParameterAvailability>>,
+    /// When the catalog was last asked (successfully or not).
+    checked_at: Option<Instant>,
+    fresh_until: Option<Instant>,
+    refresh: Arc<AsyncMutex<()>>,
+}
+
+/// Short-lived memo of [`Catalog::get_parameter_availability`] per layer, for
+/// the dimension validation of tile requests.
+///
+/// That aggregate used to run for every KVP and REST GetTile before the tile
+/// cache was looked at: a map view of 30 cached tiles cost 30 aggregates, and
+/// with the database slow every cached tile waited for it. Like
+/// [`LatestVersionMemo`]: one caller per layer asks the catalog, bounded by a
+/// timeout; everyone else, and every caller while the catalog is failing, gets
+/// the last good answer.
+pub struct AvailabilityMemo {
+    ttl: Duration,
+    lookup_timeout: Duration,
+    failure_retry: Duration,
+    recheck: Duration,
+    slots: Mutex<HashMap<(String, String), AvailabilitySlot>>,
+}
+
+impl Default for AvailabilityMemo {
+    fn default() -> Self {
+        Self::with_timing(
+            AVAILABILITY_MEMO_TTL,
+            AVAILABILITY_LOOKUP_TIMEOUT,
+            FAILURE_RETRY,
+            AVAILABILITY_RECHECK,
+        )
+    }
+}
+
+impl AvailabilityMemo {
+    pub fn with_timing(
+        ttl: Duration,
+        lookup_timeout: Duration,
+        failure_retry: Duration,
+        recheck: Duration,
+    ) -> Self {
+        Self {
+            ttl,
+            lookup_timeout,
+            failure_retry,
+            recheck,
+            slots: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// The memo shared by the tile handlers of this process.
+    pub fn global() -> &'static AvailabilityMemo {
+        static MEMO: std::sync::OnceLock<AvailabilityMemo> = std::sync::OnceLock::new();
+        MEMO.get_or_init(AvailabilityMemo::default)
+    }
+
+    fn lock_slots(&self) -> std::sync::MutexGuard<'_, HashMap<(String, String), AvailabilitySlot>> {
+        self.slots.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// (answer, usable without asking the catalog, refresh lock)
+    fn peek(
+        &self,
+        key: &(String, String),
+        now: Instant,
+        satisfies: &dyn Fn(&ParameterAvailability) -> bool,
+    ) -> (
+        Option<Arc<ParameterAvailability>>,
+        bool,
+        Arc<AsyncMutex<()>>,
+    ) {
+        let mut slots = self.lock_slots();
+        if !slots.contains_key(key) && slots.len() >= AVAILABILITY_MEMO_MAX_ENTRIES {
+            slots.clear();
+        }
+        let slot = slots
+            .entry(key.clone())
+            .or_insert_with(|| AvailabilitySlot {
+                answer: None,
+                checked_at: None,
+                fresh_until: None,
+                refresh: Arc::new(AsyncMutex::new(())),
+            });
+        let fresh = slot.fresh_until.is_some_and(|until| now < until);
+        let just_checked = slot
+            .checked_at
+            .is_some_and(|at| now.saturating_duration_since(at) < self.recheck);
+        let usable = fresh
+            && match &slot.answer {
+                Some(answer) => just_checked || satisfies(answer),
+                None => true,
+            };
+        (slot.answer.clone(), usable, slot.refresh.clone())
+    }
+
+    /// The availability of `model`/`parameter`, from memory while fresh.
+    ///
+    /// `satisfies` says whether an answer contains the values the request
+    /// names; a memoised answer that does not is re-checked against the
+    /// catalog (rate-limited, see [`AVAILABILITY_RECHECK`]) before the request
+    /// is rejected with it. `None` when the catalog has no data for the layer
+    /// or could never be asked; the caller then skips validation, as it always
+    /// did on a catalog error.
+    pub async fn get<F, Fut, E>(
+        &self,
+        model: &str,
+        parameter: &str,
+        satisfies: impl Fn(&ParameterAvailability) -> bool,
+        lookup: F,
+    ) -> Option<Arc<ParameterAvailability>>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<Option<ParameterAvailability>, E>>,
+        E: std::fmt::Display,
+    {
+        let key = (model.to_string(), parameter.to_string());
+        let (answer, usable, refresh) = self.peek(&key, Instant::now(), &satisfies);
+        if usable {
+            return answer;
+        }
+
+        let _refreshing = match refresh.clone().try_lock_owned() {
+            Ok(guard) => guard,
+            // Someone else is already asking the catalog.
+            Err(_) if answer.is_some() => return answer,
+            Err(_) => {
+                let _wait = refresh.lock().await;
+                return self.peek(&key, Instant::now(), &satisfies).0;
+            }
+        };
+        let (answer, usable, _) = self.peek(&key, Instant::now(), &satisfies);
+        if usable {
+            return answer;
+        }
+
+        let outcome = tokio::time::timeout(self.lookup_timeout, lookup()).await;
+        let now = Instant::now();
+        let mut slots = self.lock_slots();
+        let slot = slots.get_mut(&key)?;
+        slot.checked_at = Some(now);
+        match outcome {
+            Ok(Ok(found)) => {
+                slot.answer = found.map(Arc::new);
+                slot.fresh_until = Some(now + self.ttl);
+            }
+            Ok(Err(e)) => {
+                debug!(error = %e, model = %model, parameter = %parameter, "availability lookup failed");
+                slot.fresh_until = Some(now + self.failure_retry);
+            }
+            Err(_) => {
+                debug!(model = %model, parameter = %parameter, "availability lookup timed out");
+                slot.fresh_until = Some(now + self.failure_retry);
+            }
+        }
+        slot.answer.clone()
     }
 }
 
@@ -1302,6 +1486,154 @@ mod tests {
             "must not wait for a hanging catalog"
         );
         assert_eq!(answer, Some(good));
+    }
+
+    // ---- Dimension availability memo (WX-055) ----
+
+    fn availability(times: &[&str]) -> ParameterAvailability {
+        ParameterAvailability {
+            times: times.iter().map(|t| t.to_string()).collect(),
+            forecast_hours: vec![0, 3],
+            levels: vec!["2 m above ground".to_string()],
+            bbox: BoundingBox::new(-180.0, -90.0, 180.0, 90.0),
+        }
+    }
+
+    fn availability_memo(ttl: Duration, recheck: Duration) -> AvailabilityMemo {
+        AvailabilityMemo::with_timing(
+            ttl,
+            Duration::from_millis(50),
+            Duration::from_secs(60),
+            recheck,
+        )
+    }
+
+    type AvailabilityResult = Result<Option<ParameterAvailability>, String>;
+
+    fn counted(
+        calls: &Arc<AtomicUsize>,
+        answer: AvailabilityResult,
+    ) -> impl FnOnce() -> std::future::Ready<AvailabilityResult> {
+        let calls = calls.clone();
+        move || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            std::future::ready(answer)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_view_full_of_tiles_costs_one_availability_query() {
+        let memo = availability_memo(Duration::from_secs(60), Duration::from_secs(60));
+        let calls = Arc::new(AtomicUsize::new(0));
+        for _ in 0..40 {
+            let got = memo
+                .get(
+                    "gfs",
+                    "TMP",
+                    |a| a.forecast_hours.contains(&3),
+                    counted(&calls, Ok(Some(availability(&["t1"])))),
+                )
+                .await;
+            assert_eq!(got.unwrap().times, ["t1"]);
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        // another layer is another key
+        memo.get("gfs", "RH", |_| true, counted(&calls, Ok(None)))
+            .await;
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn a_value_newer_than_the_memo_is_rechecked_before_it_is_rejected() {
+        // recheck interval 0: every miss may ask again
+        let memo = availability_memo(Duration::from_secs(60), Duration::ZERO);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let has = |t: &'static str| move |a: &ParameterAvailability| a.times.iter().any(|x| x == t);
+
+        memo.get(
+            "mrms",
+            "REFL",
+            has("t1"),
+            counted(&calls, Ok(Some(availability(&["t1"])))),
+        )
+        .await;
+        // a scan that arrived after the memo was filled
+        let got = memo
+            .get(
+                "mrms",
+                "REFL",
+                has("t2"),
+                counted(&calls, Ok(Some(availability(&["t1", "t2"])))),
+            )
+            .await;
+        assert_eq!(got.unwrap().times, ["t1", "t2"]);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        // ... but bogus values do not buy a query per request
+        let memo = availability_memo(Duration::from_secs(60), Duration::from_secs(60));
+        let calls = Arc::new(AtomicUsize::new(0));
+        for _ in 0..20 {
+            let got = memo
+                .get(
+                    "mrms",
+                    "REFL",
+                    has("bogus"),
+                    counted(&calls, Ok(Some(availability(&["t1"])))),
+                )
+                .await;
+            assert_eq!(got.unwrap().times, ["t1"]);
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_slow_or_failing_catalog_does_not_hold_up_tile_requests() {
+        let memo = availability_memo(Duration::ZERO, Duration::ZERO);
+        let calls = Arc::new(AtomicUsize::new(0));
+        memo.get(
+            "gfs",
+            "TMP",
+            |_| true,
+            counted(&calls, Ok(Some(availability(&["t1"])))),
+        )
+        .await;
+
+        // ttl 0: the next request refreshes. The catalog hangs: cut off after
+        // the 50 ms lookup timeout, last good answer served.
+        let started = Instant::now();
+        let got = memo
+            .get(
+                "gfs",
+                "TMP",
+                |_| true,
+                || std::future::pending::<AvailabilityResult>(),
+            )
+            .await;
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(got.unwrap().times, ["t1"]);
+
+        // and during the failure back-off (60 s here) it is not asked again
+        let got = memo
+            .get(
+                "gfs",
+                "TMP",
+                |_| true,
+                counted(&calls, Err("down".to_string())),
+            )
+            .await;
+        assert_eq!(got.unwrap().times, ["t1"]);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // a layer never resolved and a failing catalog: nothing to validate with
+        let got = memo
+            .get(
+                "gfs",
+                "RH",
+                |_| true,
+                counted(&calls, Err("down".to_string())),
+            )
+            .await;
+        assert!(got.is_none());
     }
 
     #[tokio::test]
