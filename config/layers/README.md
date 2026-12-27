@@ -48,6 +48,7 @@ layers:
 | `units.display` | No | Display units for legends |
 | `units.conversion` | No | Unit conversion function name |
 | `levels` | No | Available vertical levels |
+| `level_styles` | No | Default style per level: map of a `levels[].value` to a style name of `style_file`. Used when a request has no style (`STYLES=` / `default`) for that level; levels not listed use the style file's default. The style mapped to the default level is advertised as the layer's default style. Example: `gfs_HGT` in `gfs.yaml` |
 | `composite` | No | True if layer combines multiple parameters |
 | `requires` | No | Required parameters for composite layers |
 | `accumulation` | No | True for accumulated values (precipitation) |

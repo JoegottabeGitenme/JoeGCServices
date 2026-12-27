@@ -183,8 +183,9 @@ layers:
       native: gpm
       display: m
     levels:
-      # 500 mb is the default because styles/geopotential.json is tuned for it (480-600 dkm).
-      # Every other level sits outside that range and renders in the end colours.
+      # 500 mb is the default level. Each pressure surface sits in its own height range
+      # (1000 mb about 10 dkm, 10 mb about 3100 dkm), so one colour ramp cannot serve them
+      # all: `level_styles` below names the default style per level.
       - value: "500 mb"
         default: true
       # Lower troposphere
@@ -203,6 +204,23 @@ layers:
       - value: "30 mb"
       - value: "20 mb"
       - value: "10 mb"
+    # Default style per level (used when STYLES / Style is empty or "default").
+    # Keys are level values from `levels`, values are styles of `style_file`.
+    level_styles:
+      "1000 mb": height_1000mb
+      "925 mb": height_925mb
+      "850 mb": height_850mb
+      "700 mb": height_700mb
+      "500 mb": gradient
+      "300 mb": height_300mb
+      "250 mb": height_250mb
+      "200 mb": height_200mb
+      "100 mb": height_100mb
+      "70 mb": height_70mb
+      "50 mb": height_50mb
+      "30 mb": height_30mb
+      "20 mb": height_20mb
+      "10 mb": height_10mb
 
   # ==========================================================================
   # Moisture Layers
@@ -402,7 +420,7 @@ layers:
     parameter: ICETK
     title: "Sea Ice Thickness"
     abstract: "Average thickness of sea ice in the grid cell"
-    style_file: sea_ice.json
+    style_file: ice_thickness.json
     units:
       native: m
       display: m

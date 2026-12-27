@@ -17,10 +17,9 @@ use std::sync::Arc;
 use tracing::{error, info, instrument, warn};
 
 use super::common::{
-    collect_capabilities_availability, convert_png_to_jpeg, convert_png_to_webp,
-    get_styles_xml_from_file, layers_message, match_advertised_time, mercator_to_wgs84,
-    parse_layer_names, resolve_capabilities_filter, wms_exception, CapabilitiesDoc,
-    DimensionParams, OBSERVATION_TIME_TOLERANCE_SECS,
+    collect_capabilities_availability, convert_png_to_jpeg, convert_png_to_webp, layers_message,
+    match_advertised_time, mercator_to_wgs84, parse_layer_names, resolve_capabilities_filter,
+    wms_exception, CapabilitiesDoc, DimensionParams, OBSERVATION_TIME_TOLERANCE_SECS,
 };
 use crate::capabilities_cache::CapabilitiesKind;
 use crate::cite;
@@ -1639,6 +1638,16 @@ async fn render_weather_data(
 
     info!(forecast_hour = ?forecast_hour, observation_time = ?observation_time, level = ?level, bbox = ?parsed_bbox, style = style, "Parsed WMS parameters");
 
+    // No explicit style: the layer may name a default style per level
+    // (`level_styles`, e.g. one height ramp per pressure surface of gfs_HGT)
+    let level_style: Option<String> = state
+        .layer_configs
+        .read()
+        .await
+        .get_layer_by_param(model, &parameter)
+        .map(|l| l.effective_style(style, level.as_deref()).to_string());
+    let style = level_style.as_deref().unwrap_or(style);
+
     // Check CRS for projection
     let crs_str = crs.unwrap_or("EPSG:4326");
     let use_mercator = crs_str.contains("3857");
@@ -2133,11 +2142,13 @@ fn build_wms_capabilities_xml_v2(
             }
 
             // Build dimensions for this specific layer
-            let dimensions_xml = build_layer_dimensions_xml(availability, is_observational);
+            let dimensions_xml =
+                build_layer_dimensions_xml(availability, is_observational, Some(layer));
 
-            // Get styles from style file
+            // Get styles from style file; the layer's per-level default style
+            // for its default level is listed first
             let style_path = layer_configs.get_style_path(layer);
-            let styles_xml = get_styles_xml_from_file(&style_path);
+            let styles_xml = super::common::get_styles_xml_for_layer(&style_path, Some(layer));
 
             // Build bounding box (normalize longitude to -180/180)
             let (west, east, south, north) = normalize_bbox(&availability.bbox);
@@ -2220,8 +2231,11 @@ fn build_wms_capabilities_xml_v2(
                     bbox: wind1.bbox.clone(),
                 };
 
-                let dimensions_xml =
-                    build_layer_dimensions_xml(&wind_availability, is_observational);
+                let dimensions_xml = build_layer_dimensions_xml(
+                    &wind_availability,
+                    is_observational,
+                    model_config.get_layer_by_parameter("WIND_BARBS"),
+                );
 
                 let (west, east, south, north) = normalize_bbox(&wind1.bbox);
 
@@ -2342,9 +2356,16 @@ fn build_wms_capabilities_xml_v2(
 }
 
 /// Build dimension XML for a specific layer based on its actual data availability.
+///
+/// `layer` is the layer's configuration (`None` in tests / for a layer without
+/// one). The ELEVATION default is the level a request without ELEVATION is
+/// really answered with - the layer's configured default level - when the
+/// catalog holds it; it used to be the highest pressure level whatever the
+/// server served by default.
 fn build_layer_dimensions_xml(
     availability: &ParameterAvailability,
     is_observational: bool,
+    layer: Option<&crate::layer_config::LayerConfig>,
 ) -> String {
     let mut dimensions = String::new();
 
@@ -2413,7 +2434,10 @@ fn build_layer_dimensions_xml(
             b_val.cmp(&a_val)
         });
         let level_values = sorted_levels.join(",");
-        let default_level = sorted_levels.first().map(|s| s.as_str()).unwrap_or("");
+        let default_level = layer
+            .and_then(|l| l.advertised_default_level(&sorted_levels))
+            .or(sorted_levels.first().map(|s| s.as_str()))
+            .unwrap_or("");
         dimensions.push_str(&format!(
             r#"<Dimension name="ELEVATION" units="" default="{}">{}</Dimension>"#,
             xml_escape(default_level),
@@ -2866,7 +2890,7 @@ mod tests {
             &[0],
             &["<500 mb", "a&b \"quoted\" level"],
         );
-        let dims = build_layer_dimensions_xml(&a, false);
+        let dims = build_layer_dimensions_xml(&a, false, None);
         let doc = format!("<Layer>{dims}</Layer>");
         assert!(is_well_formed(&doc), "{doc}");
         assert!(dims.contains("&lt;500 mb"), "{dims}");

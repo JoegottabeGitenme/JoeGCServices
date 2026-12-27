@@ -21,10 +21,10 @@ use tracing::{debug, error, info, instrument};
 use wms_common::{cache_control::TimeSelection, tile::wgs84_tile_to_latlon_bounds, TileCoord};
 
 use super::common::{
-    convert_png_to_jpeg, convert_png_to_webp, get_valid_styles_from_file,
-    get_wmts_styles_xml_from_file, layers_message, match_advertised_time, parse_iso8601_timestamp,
-    parse_layer_names, resolve_capabilities_filter, wmts_exception, wmts_exception_with_locator,
-    CapabilitiesDoc, DimensionParams, WmtsDimensionParams, OBSERVATION_TIME_TOLERANCE_SECS,
+    convert_png_to_jpeg, convert_png_to_webp, get_valid_styles_from_file, layers_message,
+    match_advertised_time, parse_iso8601_timestamp, parse_layer_names, resolve_capabilities_filter,
+    wmts_exception, wmts_exception_with_locator, CapabilitiesDoc, DimensionParams,
+    WmtsDimensionParams, OBSERVATION_TIME_TOLERANCE_SECS,
 };
 use crate::layer_config::LayerConfigRegistry;
 use crate::model_config::ModelDimensionRegistry;
@@ -1821,6 +1821,18 @@ pub(crate) async fn render_tile_png(
     let bbox_array = tile_latlon_bbox(tile_matrix_set, &coord);
     let elevation = dims.elevation.as_deref();
 
+    // No explicit style: the layer may name a default style per level
+    // (`level_styles`). Resolved here, with the level actually rendered, so
+    // GetTile, prefetch and warming agree; the cache keys keep the requested
+    // style name and already tell the levels apart.
+    let level_style: Option<String> = state
+        .layer_configs
+        .read()
+        .await
+        .get_layer_by_param(model, parameter)
+        .map(|l| l.effective_style(style, elevation).to_string());
+    let style = level_style.as_deref().unwrap_or(style);
+
     // Row spacing of the requested tile: Mercator only for WebMercatorQuad. A
     // WorldCRS84Quad tile is linear in latitude (its bbox is too), so it must
     // not be resampled or positioned with Mercator rows.
@@ -2235,11 +2247,13 @@ fn build_wmts_capabilities_xml_v2(
 
             // Build dimensions for this specific layer
             let time_dimensions = build_layer_time_dimensions_wmts(availability, is_observational);
-            let elevation_dim = build_layer_elevation_dimension_wmts(&availability.levels);
+            let elevation_dim =
+                build_layer_elevation_dimension_wmts(&availability.levels, Some(layer));
 
-            // Get styles from style file
+            // Get styles from style file; isDefault marks the layer's
+            // per-level default style for its default level
             let style_path = layer_configs.get_style_path(layer);
-            let styles = get_wmts_styles_xml_from_file(&style_path);
+            let styles = super::common::get_wmts_styles_xml_for_layer(&style_path, Some(layer));
 
             // Build bounding box
             let (west, east, south, north) = normalize_bbox_wmts(&availability.bbox);
@@ -2338,7 +2352,10 @@ fn build_wmts_capabilities_xml_v2(
                 let layer_id = xml_escape(&wind_barbs_name).into_owned();
                 let time_dimensions =
                     build_layer_time_dimensions_wmts(&wind_availability, is_observational);
-                let elevation_dim = build_layer_elevation_dimension_wmts(&wind_availability.levels);
+                let elevation_dim = build_layer_elevation_dimension_wmts(
+                    &wind_availability.levels,
+                    model_config.get_layer_by_parameter("WIND_BARBS"),
+                );
 
                 let (west, east, south, north) = normalize_bbox_wmts(&wind1.bbox);
 
@@ -2517,7 +2534,13 @@ fn build_layer_time_dimensions_wmts(
 }
 
 /// Build elevation dimension XML for WMTS layer.
-fn build_layer_elevation_dimension_wmts(levels: &[String]) -> String {
+///
+/// `<Default>` is the level a request without `elevation` is really answered
+/// with - the configured default level of `layer` - when the catalog holds it.
+fn build_layer_elevation_dimension_wmts(
+    levels: &[String],
+    layer: Option<&crate::layer_config::LayerConfig>,
+) -> String {
     if levels.len() <= 1 {
         return String::new();
     }
@@ -2534,7 +2557,10 @@ fn build_layer_elevation_dimension_wmts(levels: &[String]) -> String {
         .map(|v| format!("        <Value>{}</Value>", xml_escape(&v.to_string())))
         .collect::<Vec<_>>()
         .join("\n");
-    let default = sorted.first().map(|s| s.as_str()).unwrap_or("");
+    let default = layer
+        .and_then(|l| l.advertised_default_level(&sorted))
+        .or(sorted.first().map(|s| s.as_str()))
+        .unwrap_or("");
 
     format!(
         r#"
@@ -3974,7 +4000,7 @@ mod tests {
     #[test]
     fn capabilities_text_from_the_catalog_is_escaped() {
         let levels = ["a<b & c".to_string(), "500 mb".to_string()];
-        let xml = build_layer_elevation_dimension_wmts(&levels);
+        let xml = build_layer_elevation_dimension_wmts(&levels, None);
         assert!(xml.contains("<Value>a&lt;b &amp; c</Value>"), "{xml}");
         assert!(xml.contains("<Default>a&lt;b &amp; c</Default>"), "{xml}");
         let a = ParameterAvailability {

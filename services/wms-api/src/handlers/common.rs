@@ -612,21 +612,67 @@ pub fn parse_iso8601_timestamp(s: &str) -> Option<chrono::DateTime<chrono::Utc>>
 
 /// Load styles from a JSON file and generate WMS-compatible XML for capabilities
 pub fn get_styles_xml_from_file(style_file: &str) -> String {
+    get_styles_xml_for_layer(style_file, None)
+}
+
+/// `<Abstract>` text of a style that is the configured default of some levels
+/// of `layer` (`level_styles`), e.g. "Default style for ELEVATION 850 mb".
+fn level_default_abstract(
+    layer: Option<&crate::layer_config::LayerConfig>,
+    style: &str,
+) -> Option<String> {
+    let levels = layer?.levels_with_default_style(style);
+    if levels.is_empty() {
+        return None;
+    }
+    Some(format!("Default style for ELEVATION {}", levels.join(", ")))
+}
+
+/// The styles of `style_file` as WMS capabilities XML for `layer`.
+///
+/// The first `<Style>` is the layer's default (WMS convention): the style the
+/// layer config names for the layer's default level (`level_styles`), else the
+/// one the style file marks `default`. A style that is the default of other
+/// levels says so in its `<Abstract>` - WMS has one style list per layer, not
+/// per ELEVATION value, so that is where a client can read which style a
+/// request without STYLES gets at each level.
+pub fn get_styles_xml_for_layer(
+    style_file: &str,
+    layer: Option<&crate::layer_config::LayerConfig>,
+) -> String {
     // Try to load and parse the style file
     if let Ok(content) = std::fs::read_to_string(style_file) {
         if let Ok(json) = serde_json::from_str::<serde_json::Value>(&content) {
             if let Some(styles) = json.get("styles").and_then(|s| s.as_object()) {
                 let mut xml_parts = Vec::new();
+                let style_xml = |name: &str, title: &str| {
+                    let abstract_xml = level_default_abstract(layer, name)
+                        .map(|text| format!("<Abstract>{}</Abstract>", xml_escape(&text)))
+                        .unwrap_or_default();
+                    format!(
+                        "<Style><Name>{}</Name><Title>{}</Title>{}</Style>",
+                        xml_escape(name),
+                        xml_escape(title),
+                        abstract_xml
+                    )
+                };
 
-                // Find the default style name (style with default: true, or first style)
-                let default_style_name = styles
-                    .iter()
-                    .find(|(_, def)| {
-                        def.get("default")
-                            .and_then(|d| d.as_bool())
-                            .unwrap_or(false)
-                    })
-                    .map(|(name, _)| name.clone());
+                // Find the default style name: the layer's per-level default for
+                // its default level, else the style with default: true
+                let default_style_name = layer
+                    .and_then(|l| l.default_style())
+                    .filter(|name| styles.contains_key(*name))
+                    .map(str::to_string)
+                    .or_else(|| {
+                        styles
+                            .iter()
+                            .find(|(_, def)| {
+                                def.get("default")
+                                    .and_then(|d| d.as_bool())
+                                    .unwrap_or(false)
+                            })
+                            .map(|(name, _)| name.clone())
+                    });
 
                 // Output default style first (WMS convention)
                 if let Some(ref default_name) = default_style_name {
@@ -635,11 +681,7 @@ pub fn get_styles_xml_from_file(style_file: &str) -> String {
                             .get("name")
                             .and_then(|n| n.as_str())
                             .unwrap_or(default_name);
-                        xml_parts.push(format!(
-                            "<Style><Name>{}</Name><Title>{}</Title></Style>",
-                            xml_escape(default_name),
-                            xml_escape(title)
-                        ));
+                        xml_parts.push(style_xml(default_name, title));
                     }
                 }
 
@@ -656,11 +698,7 @@ pub fn get_styles_xml_from_file(style_file: &str) -> String {
                         .and_then(|n| n.as_str())
                         .unwrap_or(style_key);
 
-                    xml_parts.push(format!(
-                        "<Style><Name>{}</Name><Title>{}</Title></Style>",
-                        xml_escape(name),
-                        xml_escape(title)
-                    ));
+                    xml_parts.push(style_xml(name, title));
                 }
 
                 if !xml_parts.is_empty() {
@@ -676,21 +714,39 @@ pub fn get_styles_xml_from_file(style_file: &str) -> String {
 
 /// Load styles from a JSON file and generate WMTS-compatible XML for capabilities
 pub fn get_wmts_styles_xml_from_file(style_file: &str) -> String {
+    get_wmts_styles_xml_for_layer(style_file, None)
+}
+
+/// The styles of `style_file` as WMTS capabilities XML for `layer`:
+/// `isDefault` marks the layer's default style, chosen as in
+/// [`get_styles_xml_for_layer`], and per-level defaults are named in
+/// `ows:Abstract`.
+pub fn get_wmts_styles_xml_for_layer(
+    style_file: &str,
+    layer: Option<&crate::layer_config::LayerConfig>,
+) -> String {
     // Try to load and parse the style file
     if let Ok(content) = std::fs::read_to_string(style_file) {
         if let Ok(json) = serde_json::from_str::<serde_json::Value>(&content) {
             if let Some(styles) = json.get("styles").and_then(|s| s.as_object()) {
                 let mut xml_parts = Vec::new();
 
-                // First, find the style marked as default (or use first if none marked)
-                let default_style_name = styles
-                    .iter()
-                    .find(|(_, def)| {
-                        def.get("default")
-                            .and_then(|d| d.as_bool())
-                            .unwrap_or(false)
+                // First, find the default style: the layer's per-level default
+                // for its default level, else the style marked as default (or
+                // the first if none is marked)
+                let default_style_name = layer
+                    .and_then(|l| l.default_style())
+                    .filter(|name| styles.contains_key(*name))
+                    .or_else(|| {
+                        styles
+                            .iter()
+                            .find(|(_, def)| {
+                                def.get("default")
+                                    .and_then(|d| d.as_bool())
+                                    .unwrap_or(false)
+                            })
+                            .map(|(name, _)| name.as_str())
                     })
-                    .map(|(name, _)| name.as_str())
                     .or_else(|| styles.keys().next().map(|s| s.as_str()));
 
                 for (style_key, style_def) in styles {
@@ -707,13 +763,17 @@ pub fn get_wmts_styles_xml_from_file(style_file: &str) -> String {
                     } else {
                         ""
                     };
+                    let abstract_xml = level_default_abstract(layer, style_key)
+                        .map(|text| format!("<ows:Abstract>{}</ows:Abstract>", xml_escape(&text)))
+                        .unwrap_or_default();
 
                     // Per WMTS schema (wmtsGetCapabilities_response.xsd), Style children order:
                     // ows:Title, ows:Abstract, ows:Keywords, ows:Identifier, LegendURL
                     xml_parts.push(format!(
-                        r#"<Style{}><ows:Title>{}</ows:Title><ows:Identifier>{}</ows:Identifier></Style>"#,
+                        r#"<Style{}><ows:Title>{}</ows:Title>{}<ows:Identifier>{}</ows:Identifier></Style>"#,
                         default_attr,
                         xml_escape(title),
+                        abstract_xml,
                         xml_escape(identifier)
                     ));
                 }
