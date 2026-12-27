@@ -340,18 +340,15 @@ async fn location_query(
     // older than the header admits, and the CDN would keep it on top.
     let cache_entry_ttl = server_cache_ttl(time_selection);
 
-    // Build cache key early to check cache before expensive operations
-    // Include format in cache key to ensure different formats are cached separately
-    let cache_key = LocationCacheKey::new(
+    // Build cache key early to check cache before expensive operations. Its format component is
+    // the NEGOTIATED format (from `f` or `Accept`), so two Accept values never share an entry.
+    let cache_key = location_cache_key(
         &collection_id,
         &location_id,
-        instance_id.clone(),
-        params.datetime.clone(),
-        params.parameter_name.clone(),
-        params.z.clone(),
-        params.f.clone(),
-    )
-    .with_run(params.run.clone(), params.forecast_hour.clone());
+        instance_id.as_deref(),
+        &params,
+        output_format,
+    );
 
     // Check cache first
     if let Some((cached_data, cached_content_type)) = state.location_cache.get(&cache_key).await {
@@ -364,6 +361,7 @@ async fn location_query(
             .status(StatusCode::OK)
             .header(header::CONTENT_TYPE, cached_content_type)
             .header(header::CACHE_CONTROL, cache_control)
+            .header(header::VARY, "Accept")
             .header("X-Cache", "HIT")
             .body(axum::body::Body::from(cached_data))
             .unwrap();
@@ -802,9 +800,34 @@ async fn location_query(
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, content_type)
         .header(header::CACHE_CONTROL, cache_control)
+        .header(header::VARY, "Accept")
         .header("X-Cache", "MISS")
         .body(json.into())
         .unwrap()
+}
+
+/// The response-cache key of a `/locations/{id}` query: every request component that changes
+/// the body, with the format taken from the NEGOTIATED output format rather than the raw `f`
+/// parameter (with no `f` the format comes from `Accept`, and two `Accept` values must not share
+/// an entry: WX-093).
+pub fn location_cache_key(
+    collection_id: &str,
+    location_id: &str,
+    instance_id: Option<&str>,
+    params: &LocationQueryParams,
+    output_format: OutputFormat,
+) -> LocationCacheKey {
+    LocationCacheKey::new(
+        collection_id,
+        location_id,
+        instance_id.map(str::to_string),
+        params.datetime.clone(),
+        params.parameter_name.clone(),
+        params.z.clone(),
+        params.f.clone(),
+    )
+    .with_run(params.run.clone(), params.forecast_hour.clone())
+    .for_output_format(output_format)
 }
 
 fn error_response(status: StatusCode, exc: ExceptionResponse) -> Response {

@@ -6,6 +6,7 @@
 use axum::http::{header, HeaderMap, HeaderValue};
 use bytes::Bytes;
 use edr_api::content_negotiation::{negotiate_format, OutputFormat};
+use edr_api::handlers::locations::{location_cache_key, LocationQueryParams};
 use edr_api::location_cache::{LocationCache, LocationCacheKey};
 
 fn accept(value: &'static str) -> HeaderMap {
@@ -14,25 +15,24 @@ fn accept(value: &'static str) -> HeaderMap {
     h
 }
 
-/// The key `location_query` must build: every request component, with the format component
-/// taken from the NEGOTIATED output format (`LocationCacheKey::for_output_format`).
+/// The key `location_query` builds: the handler's own `location_cache_key`, whose format
+/// component is the NEGOTIATED output format (`LocationCacheKey::for_output_format`).
 ///
-/// Before WX-093 the handler passed the raw `f` query parameter as the format (still shown here
-/// as the constructor argument, as handlers/locations.rs does); with no `f=` that is `None` for
-/// every `Accept`, which is the bug. `for_output_format` overrides it.
+/// Before WX-093 the handler passed the raw `f` query parameter as the format; with no `f=`
+/// that is `None` for every `Accept`, which is the bug.
 fn handler_key(f: Option<&str>, headers: &HeaderMap) -> LocationCacheKey {
     let negotiated = negotiate_format(headers, f).ok().unwrap();
-    LocationCacheKey::new(
-        "hrrr-surface",
-        "KJFK",
-        None,
-        None,
-        Some("TMP".to_string()),
-        None,
-        f.map(str::to_string),
-    )
-    .with_run(None, None)
-    .for_output_format(negotiated)
+    let params = LocationQueryParams {
+        z: None,
+        datetime: None,
+        parameter_name: Some("TMP".to_string()),
+        crs: None,
+        f: f.map(str::to_string),
+        run: None,
+        forecast_hour: None,
+        collections: None,
+    };
+    location_cache_key("hrrr-surface", "KJFK", None, &params, negotiated)
 }
 
 /// F-STOR-02. Two requests for the same URL that differ only in their `Accept`
