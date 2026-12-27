@@ -484,24 +484,21 @@ pub async fn wmts_rest_handler(
     Path(path): Path<String>,
     Query(params): Query<WmtsDimensionParams>,
 ) -> Response {
-    let parts: Vec<&str> = path.trim_start_matches('/').split('/').collect();
-    if parts.len() < 6 {
+    let Some(RestTilePath {
+        layer,
+        style,
+        tile_matrix_set,
+        z,
+        row,
+        col,
+    }) = parse_rest_tile_path(&path)
+    else {
         return wmts_exception(
             "InvalidParameterValue",
             "Invalid path",
             StatusCode::BAD_REQUEST,
         );
-    }
-
-    // URL format: {layer}/{style}/{TileMatrixSet}/{z}/{x}/{y}.png
-    let layer = parts[0];
-    let style = parts[1];
-    let tile_matrix_set = parts[2];
-    let z: u32 = parts[3].parse().unwrap_or(0);
-    let x: u32 = parts[4].parse().unwrap_or(0);
-    let last = parts[5];
-    let (y_str, _) = last.rsplit_once('.').unwrap_or((last, "png"));
-    let y: u32 = y_str.parse().unwrap_or(0);
+    };
 
     // Validate TileMatrixSet
     if tile_matrix_set != "WebMercatorQuad" && tile_matrix_set != "WorldCRS84Quad" {
@@ -637,8 +634,8 @@ pub async fn wmts_rest_handler(
         style,
         tile_matrix_set,
         z,
-        x,
-        y,
+        col,
+        row,
         forecast_hour,
         observation_time,
         run,
@@ -646,6 +643,42 @@ pub async fn wmts_rest_handler(
         "image/png",
     )
     .await
+}
+
+/// The variables of the RESTful tile `ResourceURL` template, in the order the
+/// capabilities document advertises them.
+#[derive(Debug, PartialEq, Eq)]
+struct RestTilePath<'a> {
+    layer: &'a str,
+    style: &'a str,
+    tile_matrix_set: &'a str,
+    /// `{TileMatrix}`
+    z: u32,
+    /// `{TileRow}` (y)
+    row: u32,
+    /// `{TileCol}` (x)
+    col: u32,
+}
+
+/// Parse the path below `/wmts/rest/` according to the advertised template
+/// `{layer}/{Style}/{TileMatrixSet}/{TileMatrix}/{TileRow}/{TileCol}.{ext}`
+/// (WMTS 1.0.0 section 10.2.1). The row comes BEFORE the column here; only the
+/// separate `/tiles/{layer}/{style}/{z}/{x}/{y}` route uses the XYZ order.
+fn parse_rest_tile_path(path: &str) -> Option<RestTilePath<'_>> {
+    let parts: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+    if parts.len() < 6 {
+        return None;
+    }
+    let last = parts[5];
+    let (col_str, _) = last.rsplit_once('.').unwrap_or((last, "png"));
+    Some(RestTilePath {
+        layer: parts[0],
+        style: parts[1],
+        tile_matrix_set: parts[2],
+        z: parts[3].parse().unwrap_or(0),
+        row: parts[4].parse().unwrap_or(0),
+        col: col_str.parse().unwrap_or(0),
+    })
 }
 
 /// XYZ tile handler for Leaflet/OpenLayers
@@ -2106,6 +2139,46 @@ mod tests {
     use super::*;
     use crate::tile_version::LatestVersion;
     use wms_common::cache_control::LATEST_MAX_AGE_SECS;
+
+    // ---- RESTful path order (WX-044) ----
+
+    /// An off-diagonal tile requested through the advertised template
+    /// `{TileMatrix}/{TileRow}/{TileCol}` must reach the renderer as that row
+    /// and column, not transposed.
+    #[test]
+    fn rest_path_follows_the_advertised_row_then_col_template() {
+        // The template the capabilities document advertises, filled in the way
+        // a client fills it.
+        let template = "{layer}/{Style}/{TileMatrixSet}/{TileMatrix}/{TileRow}/{TileCol}.png";
+        let source = include_str!("wmts.rs");
+        assert!(
+            source.contains("{{TileMatrixSet}}/{{TileMatrix}}/{{TileRow}}/{{TileCol}}.png"),
+            "capabilities template changed: update this test and parse_rest_tile_path"
+        );
+        let path = template
+            .replace("{layer}", "gfs_TMP")
+            .replace("{Style}", "temperature")
+            .replace("{TileMatrixSet}", "WorldCRS84Quad")
+            .replace("{TileMatrix}", "4")
+            .replace("{TileRow}", "5")
+            .replace("{TileCol}", "29");
+        let parsed = parse_rest_tile_path(&path).expect("valid path");
+        assert_eq!(
+            parsed,
+            RestTilePath {
+                layer: "gfs_TMP",
+                style: "temperature",
+                tile_matrix_set: "WorldCRS84Quad",
+                z: 4,
+                row: 5,
+                col: 29,
+            }
+        );
+        // Leading slash (axum wildcard) and other extensions parse the same.
+        let parsed = parse_rest_tile_path("/gfs_TMP/default/WebMercatorQuad/3/2/6.jpg").unwrap();
+        assert_eq!((parsed.z, parsed.row, parsed.col), (3, 2, 6));
+        assert!(parse_rest_tile_path("gfs_TMP/default/WebMercatorQuad/3/2").is_none());
+    }
 
     // ---- Cache-Control on tile responses ----
     //
