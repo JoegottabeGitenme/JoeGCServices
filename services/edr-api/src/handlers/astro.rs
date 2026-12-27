@@ -365,7 +365,7 @@ fn build_coverage_json(
                     coverage,
                     "sun_altitude",
                     "Sun Altitude",
-                    "Sun elevation angle above horizon.",
+                    "Sun elevation angle above the horizon (geometric, no refraction; negative below the horizon).",
                     "degrees",
                     "deg",
                     solar_data.iter().map(|s| s.altitude as f32).collect(),

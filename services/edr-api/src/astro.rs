@@ -5,10 +5,14 @@
 //! "Astronomical Algorithms" and the `sunrise-sunset-calculator` crate for
 //! accurate rise/set times using the NREL Solar Position Algorithm.
 
+use astro::lunar;
 use astro::time as astro_time;
-use astro::{lunar, sun};
 use chrono::{DateTime, Datelike, NaiveDate, TimeZone, Timelike, Utc};
-use sunrise_sunset_calculator::SunriseSunsetParameters;
+use sunrise_sunset_calculator::spa::SpaData;
+use sunrise_sunset_calculator::{
+    SunriseSunsetParameters, SSC_DEFAULT_ATMOSPHERIC_REFRACTION, SSC_DEFAULT_ELEVATION,
+    SSC_DEFAULT_PRESSURE, SSC_DEFAULT_TEMPERATURE,
+};
 
 /// Solar data for a specific location and time.
 #[derive(Debug, Clone)]
@@ -19,7 +23,8 @@ pub struct SolarData {
     pub sunset: Option<i64>,
     /// Solar noon time (Unix timestamp) - when sun is highest
     pub solar_noon: i64,
-    /// Sun altitude/elevation angle in degrees (-90 to 90, negative = below horizon)
+    /// Sun altitude/elevation angle in degrees (-90 to 90, negative = below horizon).
+    /// Geometric (no refraction); NaN when the date is outside the solar algorithm's range.
     pub altitude: f64,
     /// Sun azimuth in degrees (0=N, 90=E, 180=S, 270=W)
     pub azimuth: f64,
@@ -188,6 +193,61 @@ pub fn compute_sunrise_sunset(lat: f64, lon: f64, date: NaiveDate) -> (Option<i6
     }
 }
 
+/// Unix seconds (fractional) to Julian Day (UT).
+fn unix_to_jd(unix: f64) -> f64 {
+    unix / 86400.0 + 2440587.5
+}
+
+/// Run the NREL Solar Position Algorithm for one instant.
+///
+/// `refraction` selects the atmosphere the rise/set search uses (the defaults of
+/// `sunrise-sunset-calculator`); without it the elevation is the geometric (airless) one.
+/// Returns `None` when the instant is outside the algorithm's range (years -2000..6000) or the
+/// coordinates are out of bounds.
+fn spa_at(lat: f64, lon: f64, unix: f64, refraction: bool) -> Option<SpaData> {
+    let mut data = SpaData {
+        jd: unix_to_jd(unix),
+        delta_t: 0.0,
+        longitude: lon,
+        latitude: lat,
+        elevation: SSC_DEFAULT_ELEVATION,
+        pressure: if refraction {
+            SSC_DEFAULT_PRESSURE
+        } else {
+            0.0
+        },
+        temperature: SSC_DEFAULT_TEMPERATURE,
+        atmos_refract: SSC_DEFAULT_ATMOSPHERIC_REFRACTION,
+        ..Default::default()
+    };
+    data.calculate().ok()?;
+    Some(data)
+}
+
+/// Topocentric position of the sun's centre in the sky: `(altitude, azimuth)` in degrees.
+///
+/// Altitude is the geometric elevation above the astronomical horizon (-90..90, no atmospheric
+/// refraction); azimuth is measured clockwise from true north (0..360, 90 = east).
+/// Computed with the NREL SPA (ecliptic -> equatorial -> hour angle from apparent sidereal time
+/// and longitude -> horizontal, with parallax). Agrees with PyEphem to better than 0.01 degrees.
+///
+/// Returns `None` outside the SPA's supported date range.
+pub fn sun_position(lat: f64, lon: f64, datetime: &DateTime<Utc>) -> Option<(f64, f64)> {
+    let unix = datetime.timestamp() as f64 + datetime.timestamp_subsec_nanos() as f64 / 1e9;
+    let spa = spa_at(lat, lon, unix, false)?;
+    let phi = lat.to_radians();
+    let h = spa.h_prime.to_radians();
+    let dec = spa.delta_prime.to_radians();
+    // Meeus 13.5 gives the azimuth westward from south; +180 makes it eastward from north.
+    let azimuth = (h
+        .sin()
+        .atan2(h.cos() * phi.sin() - dec.tan() * phi.cos())
+        .to_degrees()
+        + 180.0)
+        .rem_euclid(360.0);
+    Some((spa.e0, azimuth))
+}
+
 /// Compute solar data for a specific location and time.
 ///
 /// # Arguments
@@ -198,15 +258,7 @@ pub fn compute_sunrise_sunset(lat: f64, lon: f64, date: NaiveDate) -> (Option<i6
 /// # Returns
 /// Solar data including sunrise, sunset, position, etc.
 pub fn compute_solar(lat: f64, lon: f64, datetime: &DateTime<Utc>) -> SolarData {
-    let jd = datetime_to_jd(datetime);
-
-    // Get sun's geocentric ecliptic position
-    let (sun_ecl_pos, _radius) = sun::geocent_ecl_pos(jd);
-
-    // Estimate altitude and azimuth from ecliptic position
-    // This is a simplified calculation - full accuracy requires coordinate transforms
-    let altitude = sun_ecl_pos.lat.to_degrees();
-    let azimuth = sun_ecl_pos.long.to_degrees();
+    let (altitude, azimuth) = sun_position(lat, lon, datetime).unwrap_or((f64::NAN, f64::NAN));
 
     // Use noon of current day as solar noon estimate
     let solar_noon_dt = Utc
@@ -339,6 +391,27 @@ mod tests {
 
         // Azimuth should be valid (0-360)
         assert!(solar.azimuth >= 0.0 && solar.azimuth < 360.0);
+        assert!((-90.0..=90.0).contains(&solar.altitude));
+    }
+
+    #[test]
+    fn test_sun_position_against_ephem_and_cardinal_directions() {
+        let at = |y, mo, d, h| Utc.with_ymd_and_hms(y, mo, d, h, 0, 0).unwrap();
+        // Reference: PyEphem (pressure 0). Denver 2026-06-21T18Z alt 69.110 az 136.697.
+        let (alt, az) = sun_position(39.7392, -104.9903, &at(2026, 6, 21, 18)).unwrap();
+        assert!((alt - 69.110).abs() < 0.05, "alt {alt}");
+        assert!((az - 136.697).abs() < 0.05, "az {az}");
+        // London midnight in December: far below the horizon, roughly north.
+        let (alt, az) = sun_position(51.5, -0.12, &at(2026, 12, 21, 0)).unwrap();
+        assert!((alt - -61.934).abs() < 0.05, "alt {alt}");
+        assert!(!(20.0..=340.0).contains(&az), "az {az}");
+        // Greenwich: morning sun east of south, afternoon sun west of south.
+        let (_, az_am) = sun_position(51.5, 0.0, &at(2026, 3, 20, 9)).unwrap();
+        let (_, az_pm) = sun_position(51.5, 0.0, &at(2026, 3, 20, 15)).unwrap();
+        assert!(az_am > 90.0 && az_am < 180.0, "morning azimuth {az_am}");
+        assert!(az_pm > 180.0 && az_pm < 270.0, "afternoon azimuth {az_pm}");
+        // Dates outside the algorithm's range do not panic.
+        assert!(sun_position(0.0, 0.0, &at(9000, 1, 1, 0)).is_none());
     }
 
     #[test]
