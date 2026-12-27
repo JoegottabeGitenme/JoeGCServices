@@ -12,7 +12,8 @@
 use chrono::{TimeZone, Utc};
 use wms_api::layer_config::LayerConfigRegistry;
 use wms_api::tile_version::{
-    l1_cache_key, tile_cache_keys, LatestVersion, ResolvedTileDims, TileRequestDims, TILE_GEOMETRY,
+    l1_cache_key, style_revision, style_revision_of, tile_cache_keys, LatestVersion,
+    ResolvedTileDims, TileRequestDims, TILE_GEOMETRY,
 };
 use wms_api::warming::{warming_dims, WARMING_TILE_MATRIX_SET};
 
@@ -203,6 +204,17 @@ fn warmed_tiles_use_the_dimension_suffix_gettile_reads() {
 fn warming_l1_key_has_the_shape_gettile_looks_up() {
     let (layer, style, z, x, y) = ("gfs_TMP", "temperature", 3u32, 1u32, 2u32);
     let suffix = format!("t0_2_m_above_ground@r1700000000f0m0.{TILE_GEOMETRY}");
+    // WX-057: every key also names the revision of the layer's style file.
+    let style_file = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../config/styles/temperature.json"
+    );
+    let revision = style_revision(style_file);
+    assert_eq!(
+        revision,
+        style_revision_of(style_file, Some(&std::fs::read(style_file).unwrap()))
+    );
+    let keyed_suffix = format!("{suffix}.{revision}");
 
     // What warm_single_tile builds (warming.rs) ...
     let warming_keys = tile_cache_keys(
@@ -213,22 +225,41 @@ fn warming_l1_key_has_the_shape_gettile_looks_up() {
         x,
         y,
         Some(&suffix),
+        style_file,
     );
     // ... and the L1 key a GetTile on TileMatrixSet=WebMercatorQuad (or the XYZ route) reads.
-    let gettile_key = l1_cache_key("WebMercatorQuad", layer, style, z, x, y, Some(&suffix));
+    let gettile_key = l1_cache_key(
+        "WebMercatorQuad",
+        layer,
+        style,
+        z,
+        x,
+        y,
+        Some(&keyed_suffix),
+    );
 
     assert_eq!(warming_keys.l1, gettile_key);
     assert_eq!(
         gettile_key,
-        "WebMercatorQuad:gfs_TMP:temperature:3_1_2:t0_2_m_above_ground@r1700000000f0m0.g4"
-            .replace("g4", TILE_GEOMETRY)
+        format!(
+            "WebMercatorQuad:gfs_TMP:temperature:3_1_2:t0_2_m_above_ground@r1700000000f0m0.{TILE_GEOMETRY}.{revision}"
+        )
     );
     // The L2 key is the one GetTile builds too (same function, same arguments).
     assert_eq!(
         warming_keys.l2.to_string(),
-        tile_cache_keys("WebMercatorQuad", layer, style, z, x, y, Some(&suffix))
-            .l2
-            .to_string()
+        tile_cache_keys(
+            "WebMercatorQuad",
+            layer,
+            style,
+            z,
+            x,
+            y,
+            Some(&suffix),
+            style_file
+        )
+        .l2
+        .to_string()
     );
     // The hand-rolled shape the audit found is not what anything reads.
     let old_shape = format!("{}:{}:EPSG:3857:{}_{}_{}:{}", layer, style, z, x, y, suffix);

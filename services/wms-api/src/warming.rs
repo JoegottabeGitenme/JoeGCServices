@@ -276,6 +276,7 @@ async fn warm_single_tile(
         coord.x,
         coord.y,
         dimension_suffix.as_deref(),
+        &style_file,
     );
 
     // Check if already in L1 cache

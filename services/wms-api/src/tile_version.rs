@@ -431,9 +431,75 @@ pub fn tile_matrix_set_crs(tile_matrix_set: &str) -> CrsCode {
     }
 }
 
+// ============================================================================
+// Style revision
+// ============================================================================
+
+/// How long a style file's revision is remembered before the file is read
+/// again. An edited style reaches the cache keys within this time, on every
+/// pod, without a reload call.
+pub const STYLE_REVISION_TTL: Duration = Duration::from_secs(5);
+
+/// FNV-1a, 64 bit: the revision must be the same in every process and build
+/// that shares the Redis cache, which `std`'s hasher does not promise.
+fn fnv1a(seed: u64, bytes: &[u8]) -> u64 {
+    bytes.iter().fold(seed, |hash, byte| {
+        (hash ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3)
+    })
+}
+
+/// Revision of a style file with the given contents (`None`: unreadable).
+/// Names the file too, so pointing a layer at another file is a new revision
+/// even when the two files are byte-identical copies today.
+pub fn style_revision_of(style_file: &str, contents: Option<&[u8]>) -> String {
+    let hash = fnv1a(0xcbf2_9ce4_8422_2325, style_file.as_bytes());
+    let hash = fnv1a(hash, &[0]);
+    let hash = match contents {
+        Some(bytes) => fnv1a(hash, bytes),
+        None => hash,
+    };
+    format!("s{:08x}", (hash >> 32) as u32 ^ hash as u32)
+}
+
+/// The current revision of `style_file`: a short hash of its path and
+/// contents, re-read at most every [`STYLE_REVISION_TTL`].
+///
+/// It is part of every tile cache key ([`tile_cache_keys`]) and of the palette
+/// cache key. `TILE_GEOMETRY` covers where a tile draws its data; nothing
+/// covered HOW it is drawn: after a style edit (or a deploy that changes a
+/// style JSON) Redis kept serving tiles in the old colours for its whole TTL,
+/// `/api/config/reload` did not touch Redis, and the in-process palette cache
+/// was never invalidated at all. With the revision in the key those entries
+/// are simply never read again.
+pub fn style_revision(style_file: &str) -> String {
+    static MEMO: std::sync::OnceLock<Mutex<HashMap<String, (Instant, String)>>> =
+        std::sync::OnceLock::new();
+    let memo = MEMO.get_or_init(|| Mutex::new(HashMap::new()));
+    let now = Instant::now();
+    {
+        let memo = memo.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((read_at, revision)) = memo.get(style_file) {
+            if now.saturating_duration_since(*read_at) < STYLE_REVISION_TTL {
+                return revision.clone();
+            }
+        }
+    }
+    // A few kB of JSON every few seconds per style file; not worth a task.
+    let contents = std::fs::read(style_file).ok();
+    let revision = style_revision_of(style_file, contents.as_deref());
+    let mut memo = memo.lock().unwrap_or_else(|e| e.into_inner());
+    if memo.len() >= 1024 {
+        memo.clear();
+    }
+    memo.insert(style_file.to_string(), (now, revision.clone()));
+    revision
+}
+
 /// L1 and L2 keys of a tile, for every reader and writer of the tile caches
 /// (GetTile, neighbour prefetch, startup warming). `dimension_suffix` is
-/// [`TileCachePlan::dimension_suffix`].
+/// [`TileCachePlan::dimension_suffix`]; `style_file` is the layer's style file,
+/// whose [`style_revision`] is appended to it.
+#[allow(clippy::too_many_arguments)]
 pub fn tile_cache_keys(
     tile_matrix_set: &str,
     layer: &str,
@@ -442,7 +508,14 @@ pub fn tile_cache_keys(
     x: u32,
     y: u32,
     dimension_suffix: Option<&str>,
+    style_file: &str,
 ) -> TileCacheKeys {
+    let revision = style_revision(style_file);
+    let suffix = match dimension_suffix {
+        Some(dimensions) => format!("{dimensions}.{revision}"),
+        None => revision,
+    };
+    let dimension_suffix = Some(suffix.as_str());
     TileCacheKeys {
         l1: l1_cache_key(tile_matrix_set, layer, style, z, x, y, dimension_suffix),
         l2: CacheKey::new(
@@ -1486,6 +1559,75 @@ mod tests {
             "must not wait for a hanging catalog"
         );
         assert_eq!(answer, Some(good));
+    }
+
+    // ---- Style revision (WX-057) ----
+
+    #[test]
+    fn a_style_edit_changes_every_tile_key_of_layers_using_that_file() {
+        let before = style_revision_of("config/styles/temperature.json", Some(b"{\"a\":1}"));
+        let after = style_revision_of("config/styles/temperature.json", Some(b"{\"a\":2}"));
+        assert_ne!(before, after);
+        // deterministic (shared Redis: every pod must compute the same revision)
+        assert_eq!(
+            before,
+            style_revision_of("config/styles/temperature.json", Some(b"{\"a\":1}"))
+        );
+        assert_eq!(before.len(), 9);
+        assert!(before.starts_with('s'));
+        // the same bytes under another file name, and an unreadable file
+        assert_ne!(
+            before,
+            style_revision_of("config/styles/wind.json", Some(b"{\"a\":1}"))
+        );
+        assert_ne!(
+            before,
+            style_revision_of("config/styles/temperature.json", None)
+        );
+
+        // On disk: two files, same dims, different contents -> different L1 and L2 keys.
+        let dir = std::env::temp_dir().join(format!("wx057-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (old, new) = (dir.join("old.json"), dir.join("new.json"));
+        std::fs::write(&old, b"{\"ramp\":\"blue\"}").unwrap();
+        std::fs::write(&new, b"{\"ramp\":\"red\"}").unwrap();
+        let suffix = format!("t0@r1f0m0.{TILE_GEOMETRY}");
+        let key = |file: &std::path::Path| {
+            tile_cache_keys(
+                "WebMercatorQuad",
+                "gfs_TMP",
+                "temperature",
+                3,
+                1,
+                2,
+                Some(&suffix),
+                file.to_str().unwrap(),
+            )
+        };
+        let (a, b) = (key(&old), key(&new));
+        assert_ne!(a.l1, b.l1);
+        assert_ne!(a.l2.to_string(), b.l2.to_string());
+        assert_eq!(a.l1, key(&old).l1);
+        let revision = style_revision(old.to_str().unwrap());
+        assert!(
+            a.l1.ends_with(&format!(".{TILE_GEOMETRY}.{revision}")),
+            "{}",
+            a.l1
+        );
+        assert!(a.l2.to_string().contains(&revision));
+        // a tile without dimension suffix still carries the revision
+        let bare = tile_cache_keys(
+            "WebMercatorQuad",
+            "l",
+            "s",
+            0,
+            0,
+            0,
+            None,
+            old.to_str().unwrap(),
+        );
+        assert!(bare.l1.ends_with(&revision));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // ---- Dimension availability memo (WX-055) ----

@@ -1234,16 +1234,17 @@ async fn wmts_get_tile(
     // The layer config lookup is case-insensitive, so "AVGSURFT" matches "AvgSurfT".
     // Using the config's parameter name ensures catalog queries match what the ingester stored
     // (important for CF-convention NetCDF data with mixed-case variable names like AvgSurfT).
-    let layer_configured = {
+    let key_style_file: Option<String> = {
         let configs = state.layer_configs.read().await;
         match configs.get_layer_by_param(model, &parameter) {
             Some(lc) => {
                 parameter = lc.parameter.clone();
-                true
+                Some(configs.get_style_path(lc))
             }
-            None => false,
+            None => None,
         }
     };
+    let layer_configured = key_style_file.is_some();
 
     // Get effective elevation - preserve original value for data lookup
     // URL encoding uses %20 for space, which becomes a space when parsed
@@ -1319,6 +1320,7 @@ async fn wmts_get_tile(
         x,
         y,
         dimension_suffix.as_deref(),
+        key_style_file.as_deref().unwrap_or(""),
     );
 
     // Get tile bounds based on TileMatrixSet
@@ -1881,6 +1883,7 @@ async fn prefetch_single_tile(state: Arc<AppState>, job: &PrefetchJob, coord: Ti
         coord.x,
         coord.y,
         dimension_suffix.as_deref(),
+        &style_file,
     );
 
     {
@@ -2546,6 +2549,7 @@ mod tests {
             dims: request.clone(),
         };
         let neighbour = TileCoord::new(3, 9, 2);
+        const STYLE: &str = "no-such-dir/temperature.json";
 
         // What prefetch_single_tile builds for the neighbour ...
         let prefetch_suffix = job.dims.dims().cache_plan(Some(&latest)).dimension_suffix;
@@ -2557,6 +2561,7 @@ mod tests {
             neighbour.x,
             neighbour.y,
             prefetch_suffix.as_deref(),
+            STYLE,
         );
         // ... and what a later GetTile for that tile builds from its own request
         // (again without ELEVATION, so again the default level).
@@ -2577,6 +2582,7 @@ mod tests {
             9,
             2,
             gettile_suffix.as_deref(),
+            STYLE,
         );
         assert_eq!(prefetch_keys.l1, gettile_keys.l1);
         assert_eq!(prefetch_keys.l2.to_string(), gettile_keys.l2.to_string());
@@ -2597,6 +2603,7 @@ mod tests {
             9,
             2,
             prefetch_suffix.as_deref(),
+            STYLE,
         );
         assert_ne!(mercator.l1, prefetch_keys.l1);
         assert_ne!(mercator.l2.to_string(), prefetch_keys.l2.to_string());
