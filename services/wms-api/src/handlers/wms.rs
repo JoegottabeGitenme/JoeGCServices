@@ -24,7 +24,7 @@ use crate::layer_config::LayerConfigRegistry;
 use crate::model_config::ModelDimensionRegistry;
 use crate::public_url::{fill_base_url, public_base_url, BASE_URL_PLACEHOLDER};
 use crate::state::AppState;
-use crate::wms_checks::{MapSizeLimits, WmsVersion};
+use crate::wms_checks::{parse_bgcolor, MapSizeLimits, WmsVersion};
 use storage::ParameterAvailability;
 use wms_protocol::xml_escape;
 
@@ -809,18 +809,8 @@ async fn wms_get_map(state: Arc<AppState>, params: WmsParams) -> Response {
         None => false, // Default is FALSE (opaque) per spec
     };
 
-    // Parse BGCOLOR parameter (format: 0xRRGGBB)
-    let bgcolor = params.bgcolor.as_ref().and_then(|bg| {
-        let hex = bg.trim_start_matches("0x").trim_start_matches("0X");
-        if hex.len() == 6 {
-            let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
-            let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
-            let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
-            Some([r, g, b])
-        } else {
-            None
-        }
-    });
+    // Parse BGCOLOR parameter (format: 0xRRGGBB); anything else means the default
+    let bgcolor = params.bgcolor.as_deref().and_then(parse_bgcolor);
 
     // Time the rendering
     let timer = Timer::start();

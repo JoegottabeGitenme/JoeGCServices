@@ -215,9 +215,66 @@ fn parse_version_number(s: &str) -> Option<(u32, u32, u32)> {
     Some(v)
 }
 
+// ============================================================================
+// BGCOLOR
+// ============================================================================
+
+/// Parse `BGCOLOR=0xRRGGBB` (WMS 1.3.0 7.3.3.10); the `0x` prefix is optional.
+///
+/// Returns `None` for anything that is not exactly six ASCII hex digits, in
+/// which case the caller uses the default (white). Works on bytes: slicing the
+/// string by byte offsets panicked on multi-byte input such as `aébcd`, which is
+/// six bytes long but has no character boundary at offset 2.
+pub fn parse_bgcolor(value: &str) -> Option<[u8; 3]> {
+    let hex = value
+        .strip_prefix("0x")
+        .or_else(|| value.strip_prefix("0X"))
+        .unwrap_or(value)
+        .as_bytes();
+    if hex.len() != 6 {
+        return None;
+    }
+    let digit = |b: u8| (b as char).to_digit(16).map(|d| d as u8);
+    let channel = |i: usize| Some(digit(hex[i])? * 16 + digit(hex[i + 1])?);
+    Some([channel(0)?, channel(2)?, channel(4)?])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ------------------------------------------------------------------
+    // WX-029: BGCOLOR
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn bgcolor_parses_six_hex_digits_with_optional_prefix() {
+        assert_eq!(parse_bgcolor("0xFF8000"), Some([255, 128, 0]));
+        assert_eq!(parse_bgcolor("0Xff8000"), Some([255, 128, 0]));
+        assert_eq!(parse_bgcolor("000000"), Some([0, 0, 0]));
+        assert_eq!(parse_bgcolor("aBcDeF"), Some([0xab, 0xcd, 0xef]));
+    }
+
+    #[test]
+    fn bgcolor_rejects_everything_else_without_panicking() {
+        for bad in [
+            "",
+            "0x",
+            "fff",
+            "0xFFFFFFF",
+            "gggggg",
+            "+f+f+f",  // from_str_radix would have accepted a sign
+            "aébcd",   // 6 bytes, char boundary inside: used to panic
+            "0xaébcd", // same behind the prefix
+            "ééé",     // 6 bytes, all multi-byte
+            "\u{1F600}ab",
+            "ＦＦＦＦＦＦ",
+            "0x0xFFFFFF",
+            " FFFFFF",
+        ] {
+            assert_eq!(parse_bgcolor(bad), None, "{bad:?}");
+        }
+    }
 
     // ------------------------------------------------------------------
     // WX-026: version negotiation
