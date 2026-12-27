@@ -18,6 +18,7 @@ pub mod state;
 pub mod tile_version;
 pub mod validation;
 pub mod warming;
+pub mod wms_checks;
 
 // Re-export handlers module for backwards compatibility
 // The handlers module is now split into submodules:

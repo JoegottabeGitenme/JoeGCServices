@@ -23,6 +23,7 @@ use crate::cite;
 use crate::layer_config::LayerConfigRegistry;
 use crate::model_config::ModelDimensionRegistry;
 use crate::state::AppState;
+use crate::wms_checks::MapSizeLimits;
 use storage::ParameterAvailability;
 
 // ============================================================================
@@ -608,6 +609,11 @@ async fn wms_get_map(state: Arc<AppState>, params: WmsParams) -> Response {
         );
     }
 
+    // Bound WIDTH/HEIGHT before anything is allocated or rendered
+    if let Err(e) = MapSizeLimits::from_env().check(width, height) {
+        return wms_exception(e.code, &e.message, StatusCode::BAD_REQUEST);
+    }
+
     // Validate CRS
     if let Err(e) = validate_crs(crs) {
         return wms_exception(e.code(), &e.message(), e.status_code());
@@ -931,6 +937,11 @@ async fn wms_get_feature_info(state: Arc<AppState>, params: WmsParams) -> Respon
     let width = params.width.unwrap_or(256);
     let height = params.height.unwrap_or(256);
     let crs = params.crs.as_deref().unwrap_or("EPSG:4326");
+
+    // The map-request part of GetFeatureInfo obeys the same size limits as GetMap
+    if let Err(e) = MapSizeLimits::from_env().check(width, height) {
+        return wms_exception(e.code, &e.message, StatusCode::BAD_REQUEST);
+    }
 
     // Validate CRS
     if let Err(e) = validate_crs(Some(crs)) {
@@ -1892,6 +1903,7 @@ fn build_wms_capabilities_xml_v2(
     // Add CITE test layers if enabled
     // Regular CITE layers go first so they get selected by tests
     // (A layer-filtered document carries only the requested layers.)
+    let size_limits = MapSizeLimits::from_env();
     let (cite_layers, cite_required_dim_layers) = if allowed.is_some() {
         (String::new(), String::new())
     } else {
@@ -1911,6 +1923,8 @@ fn build_wms_capabilities_xml_v2(
     <Title>Weather WMS Service</Title>
     <Abstract>Web Map Service for weather model data</Abstract>
     <OnlineResource xlink:href="http://localhost:8080/wms"/>
+    <MaxWidth>{}</MaxWidth>
+    <MaxHeight>{}</MaxHeight>
   </Service>
   <Capability>
     <Request>
@@ -1950,6 +1964,8 @@ fn build_wms_capabilities_xml_v2(
   </Capability>
 </WMS_Capabilities>"#,
         version,
+        size_limits.max_width,
+        size_limits.max_height,
         cite_layers,
         model_layers.join(""),
         cite_required_dim_layers
@@ -2411,6 +2427,20 @@ mod tests {
             .expect("advertised name must resolve");
         assert!(f.allowed.contains("nbm-conus_WIND_BARBS"));
         assert!(!f.lookups.is_empty());
+    }
+
+    #[test]
+    fn capabilities_advertise_max_width_and_height_in_schema_order() {
+        let doc = build(None);
+        let l = MapSizeLimits::from_env();
+        let want = format!(
+            "<MaxWidth>{}</MaxWidth>\n    <MaxHeight>{}</MaxHeight>\n  </Service>",
+            l.max_width, l.max_height
+        );
+        assert!(doc.xml.contains(&want), "{}", &doc.xml[..900]);
+        // capabilities_1_3_0.xsd Service: ... OnlineResource, ..., MaxWidth, MaxHeight
+        assert!(doc.xml.find("<OnlineResource").unwrap() < doc.xml.find("<MaxWidth>").unwrap());
+        assert!(is_well_formed(&doc.xml));
     }
 
     #[test]

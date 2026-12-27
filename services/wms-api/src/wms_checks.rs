@@ -1,0 +1,199 @@
+//! Pure request checks for the WMS handlers.
+//!
+//! The HTTP handlers need a full `AppState` (database, object store, caches), so
+//! everything that decides whether a request is acceptable lives here as plain
+//! functions that can be unit-tested without any of that.
+
+/// A rejected request: OGC service-exception code plus message (always HTTP 400).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequestError {
+    /// Service-exception code (WMS 1.3.0 Table E.1, or `InvalidParameterValue` /
+    /// `MissingParameterValue` where the table has no entry).
+    pub code: &'static str,
+    /// Human-readable message. May contain request values; the exception writer
+    /// escapes it.
+    pub message: String,
+}
+
+impl RequestError {
+    /// Build an error with the given code.
+    pub fn new(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+
+    /// `InvalidParameterValue`.
+    pub fn invalid_parameter(message: impl Into<String>) -> Self {
+        Self::new("InvalidParameterValue", message)
+    }
+}
+
+// ============================================================================
+// Map size limits
+// ============================================================================
+
+/// Default maximum GetMap WIDTH / HEIGHT in pixels (same as EDR's `MAX_PNG_DIMENSION`).
+pub const DEFAULT_MAX_MAP_DIMENSION: u32 = 4096;
+
+/// Upper bounds on the size of a requested map.
+///
+/// WIDTH and HEIGHT feed several `width * height` allocations (resample buffers,
+/// palette indices, RGBA composites, the encoded image), so they are checked
+/// before anything is allocated. The limits are advertised as `<MaxWidth>` /
+/// `<MaxHeight>` in the capabilities document (WMS 1.3.0 7.2.4.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MapSizeLimits {
+    /// Largest accepted WIDTH (pixels).
+    pub max_width: u32,
+    /// Largest accepted HEIGHT (pixels).
+    pub max_height: u32,
+    /// Largest accepted WIDTH * HEIGHT (pixels).
+    pub max_pixels: u64,
+}
+
+impl Default for MapSizeLimits {
+    fn default() -> Self {
+        Self::new(DEFAULT_MAX_MAP_DIMENSION, DEFAULT_MAX_MAP_DIMENSION, None)
+    }
+}
+
+impl MapSizeLimits {
+    /// Limits with an optional total-pixel cap (default and upper bound:
+    /// `max_width * max_height`). A zero value falls back to the default, so a
+    /// bad setting can neither disable the service nor the limit.
+    pub fn new(max_width: u32, max_height: u32, max_pixels: Option<u64>) -> Self {
+        let or_default = |v: u32| {
+            if v == 0 {
+                DEFAULT_MAX_MAP_DIMENSION
+            } else {
+                v
+            }
+        };
+        let max_width = or_default(max_width);
+        let max_height = or_default(max_height);
+        let area = max_width as u64 * max_height as u64;
+        let max_pixels = max_pixels.filter(|p| *p > 0).unwrap_or(area).min(area);
+        Self {
+            max_width,
+            max_height,
+            max_pixels,
+        }
+    }
+
+    /// Build from setting strings (`None` or unparsable = default).
+    pub fn from_settings(
+        max_width: Option<&str>,
+        max_height: Option<&str>,
+        max_pixels: Option<&str>,
+    ) -> Self {
+        let dim = |v: Option<&str>| {
+            v.and_then(|s| s.trim().parse::<u32>().ok())
+                .unwrap_or(DEFAULT_MAX_MAP_DIMENSION)
+        };
+        Self::new(
+            dim(max_width),
+            dim(max_height),
+            max_pixels.and_then(|s| s.trim().parse::<u64>().ok()),
+        )
+    }
+
+    /// Process-wide limits from `WMS_MAX_WIDTH`, `WMS_MAX_HEIGHT` and
+    /// `WMS_MAX_PIXELS` (read once).
+    pub fn from_env() -> Self {
+        static LIMITS: std::sync::OnceLock<MapSizeLimits> = std::sync::OnceLock::new();
+        *LIMITS.get_or_init(|| {
+            let var = |name: &str| std::env::var(name).ok();
+            Self::from_settings(
+                var("WMS_MAX_WIDTH").as_deref(),
+                var("WMS_MAX_HEIGHT").as_deref(),
+                var("WMS_MAX_PIXELS").as_deref(),
+            )
+        })
+    }
+
+    /// Reject a map larger than the limits.
+    ///
+    /// WMS 1.3.0 Table E.1 has no code for an oversized map
+    /// (`InvalidDimensionValue` is about sample dimensions such as TIME), so the
+    /// general `InvalidParameterValue` is used.
+    pub fn check(&self, width: u32, height: u32) -> Result<(), RequestError> {
+        if width > self.max_width {
+            return Err(RequestError::invalid_parameter(format!(
+                "WIDTH {} exceeds the maximum of {} (MaxWidth)",
+                width, self.max_width
+            )));
+        }
+        if height > self.max_height {
+            return Err(RequestError::invalid_parameter(format!(
+                "HEIGHT {} exceeds the maximum of {} (MaxHeight)",
+                height, self.max_height
+            )));
+        }
+        if width as u64 * height as u64 > self.max_pixels {
+            return Err(RequestError::invalid_parameter(format!(
+                "WIDTH x HEIGHT ({} x {}) exceeds the maximum of {} pixels",
+                width, height, self.max_pixels
+            )));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // ------------------------------------------------------------------
+    // WX-022: WIDTH / HEIGHT limits
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn map_size_limits_default_to_4096_square() {
+        let l = MapSizeLimits::default();
+        assert_eq!((l.max_width, l.max_height), (4096, 4096));
+        assert_eq!(l.max_pixels, 4096 * 4096);
+        assert!(l.check(1, 1).is_ok());
+        assert!(l.check(256, 256).is_ok());
+        assert!(l.check(4096, 4096).is_ok());
+    }
+
+    #[test]
+    fn map_size_limits_reject_oversized_maps_with_a_service_exception_code() {
+        let l = MapSizeLimits::default();
+        for (w, h) in [
+            (4097, 1),
+            (1, 4097),
+            (30000, 30000),
+            (u32::MAX, u32::MAX),
+            (u32::MAX, 1),
+        ] {
+            let e = l.check(w, h).expect_err("oversized map must be rejected");
+            assert_eq!(e.code, "InvalidParameterValue", "{w}x{h}");
+        }
+        // the total-pixel cap applies even when each side is within its own limit
+        let l = MapSizeLimits::new(8192, 8192, Some(4096 * 4096));
+        assert!(l.check(8192, 2048).is_ok());
+        assert!(l.check(8192, 2049).is_err());
+        assert!(l.check(8192, 8192).is_err());
+    }
+
+    #[test]
+    fn map_size_limits_settings_are_parsed_defensively() {
+        let d = MapSizeLimits::default();
+        assert_eq!(MapSizeLimits::from_settings(None, None, None), d);
+        assert_eq!(
+            MapSizeLimits::from_settings(Some("abc"), Some("0"), Some("-1")),
+            d
+        );
+        let l = MapSizeLimits::from_settings(Some("2048"), Some(" 1024 "), None);
+        assert_eq!(
+            (l.max_width, l.max_height, l.max_pixels),
+            (2048, 1024, 2048 * 1024)
+        );
+        // a pixel cap above the area of the two limits cannot widen them
+        let l = MapSizeLimits::from_settings(Some("100"), Some("100"), Some("999999999999"));
+        assert_eq!(l.max_pixels, 10_000);
+    }
+}
