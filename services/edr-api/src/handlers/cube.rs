@@ -130,6 +130,18 @@ async fn cube_query(
     params: CubeQueryParams,
     headers: HeaderMap,
 ) -> Response {
+    // `run` names the run like the instance path does, and a single `forecast-hour` is that
+    // run's instant (WX-078): both used to be validated and then ignored.
+    let mut params = params;
+    let instance_id = match super::forecast_params::run_as_instance(
+        instance_id,
+        params.run.as_deref(),
+        params.forecast_hour.as_deref(),
+        &mut params.datetime,
+    ) {
+        Ok(instance_id) => instance_id,
+        Err(e) => return error_response(StatusCode::BAD_REQUEST, e),
+    };
     // Start timing and extract client info
     let timer = Timer::start();
     let client_ip = extract_client_ip(&headers);
