@@ -71,22 +71,16 @@ impl WmtsKvpParams {
         let mut params = Self::default();
         let map: HashMap<String, String> = query
             .split('&')
-            .filter_map(|pair| {
-                let mut parts = pair.splitn(2, '=');
-                let key = parts.next()?.to_uppercase();
-                let value = parts
-                    .next()
-                    .map(|v| {
-                        // Simple percent-decoding for common cases
-                        v.replace("%2F", "/")
-                            .replace("%3A", ":")
-                            .replace("%2C", ",")
-                            .replace("%2c", ",")
-                            .replace("%20", " ")
-                            .replace("+", " ")
-                    })
-                    .unwrap_or_default();
-                Some((key, value))
+            .filter(|pair| !pair.is_empty())
+            .map(|pair| {
+                let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+                // Names and values are both percent-encoded (RFC 3986 2.1: any
+                // octet may be escaped, hex digits in either case); names are
+                // then matched case-insensitively.
+                (
+                    decode_query_component(key).to_uppercase(),
+                    decode_query_component(value),
+                )
             })
             .collect();
 
@@ -110,6 +104,44 @@ impl WmtsKvpParams {
         params.elevation = map.get("ELEVATION").cloned();
         params
     }
+}
+
+/// Decode one name or value of a URL query string
+/// (`application/x-www-form-urlencoded`, the encoding of OGC KVP requests):
+/// `+` is a space and `%XX` is the octet `XX`, with the hex digits in either
+/// case (RFC 3986 section 2.1). A `%` that is not followed by two hex digits is
+/// kept literally, and octets that are not valid UTF-8 become U+FFFD, the same
+/// leniency as the `form_urlencoded` crate behind axum's `Query` (used by the
+/// WMS route).
+fn decode_query_component(raw: &str) -> String {
+    fn hex(byte: u8) -> Option<u8> {
+        (byte as char).to_digit(16).map(|d| d as u8)
+    }
+
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => out.push(b' '),
+            b'%' => {
+                let escaped = bytes
+                    .get(i + 1)
+                    .zip(bytes.get(i + 2))
+                    .and_then(|(&hi, &lo)| Some(hex(hi)? << 4 | hex(lo)?));
+                match escaped {
+                    Some(octet) => {
+                        out.push(octet);
+                        i += 2;
+                    }
+                    None => out.push(b'%'),
+                }
+            }
+            other => out.push(other),
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 // ============================================================================
@@ -2152,6 +2184,36 @@ mod tests {
     use super::*;
     use crate::tile_version::LatestVersion;
     use wms_common::cache_control::LATEST_MAX_AGE_SECS;
+
+    // ---- KVP decoding (WX-050) ----
+
+    #[test]
+    fn kvp_names_and_values_are_percent_decoded() {
+        assert_eq!(decode_query_component("image%2fpng"), "image/png");
+        assert_eq!(decode_query_component("image%2Fpng"), "image/png");
+        assert_eq!(
+            decode_query_component("2%20m+above%20ground"),
+            "2 m above ground"
+        );
+        assert_eq!(decode_query_component("00%3a00%2B00%3A00"), "00:00+00:00");
+        assert_eq!(decode_query_component("caf%C3%A9"), "café");
+        // malformed escapes are kept, not dropped and not a panic
+        assert_eq!(decode_query_component("100%"), "100%");
+        assert_eq!(decode_query_component("%zz%4"), "%zz%4");
+        assert_eq!(decode_query_component("%ff"), "\u{fffd}");
+
+        let p = WmtsKvpParams::from_query_string(
+            "%73ervice=WMTS&request=GetTile&%4CAYER=nbm%2Dconus%5FTMP&FORMAT=image%2fpng\
+             &TIME=2026-12-01T00%3a00%3a00Z&ELEVATION=2%20m%20above%20ground&TILEROW=%33&&TILECOL",
+        );
+        assert_eq!(p.service.as_deref(), Some("WMTS"));
+        assert_eq!(p.layer.as_deref(), Some("nbm-conus_TMP"));
+        assert_eq!(p.format.as_deref(), Some("image/png"));
+        assert_eq!(p.time.as_deref(), Some("2026-12-01T00:00:00Z"));
+        assert_eq!(p.elevation.as_deref(), Some("2 m above ground"));
+        assert_eq!(p.tile_row, Some(3));
+        assert_eq!(p.tile_col, None);
+    }
 
     // ---- RESTful path order (WX-044) ----
 
