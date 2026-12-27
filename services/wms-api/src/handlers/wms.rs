@@ -1815,8 +1815,9 @@ fn build_wms_capabilities_xml_v2(
                 west,  // miny = west longitude
                 north, // maxx = north latitude
                 east,  // maxy = east longitude
-                styles_xml,
-                dimensions_xml
+                // capabilities_1_3_0.xsd: ... BoundingBox, Dimension, ..., Style, ...
+                dimensions_xml,
+                styles_xml
             );
             layer_xml_parts.push(layer_xml);
             emitted.push(key);
@@ -1883,7 +1884,7 @@ fn build_wms_capabilities_xml_v2(
 
                 // WMS 1.3.0 EPSG:4326 uses lat/lon axis order for BoundingBox
                 let wind_layer_xml = format!(
-                    r#"<Layer queryable="1"><Name>{}_WIND_BARBS</Name><Title>{} - Wind Barbs</Title><CRS>EPSG:4326</CRS><CRS>EPSG:3857</CRS><EX_GeographicBoundingBox><westBoundLongitude>{}</westBoundLongitude><eastBoundLongitude>{}</eastBoundLongitude><southBoundLatitude>{}</southBoundLatitude><northBoundLatitude>{}</northBoundLatitude></EX_GeographicBoundingBox><BoundingBox CRS="EPSG:4326" minx="{}" miny="{}" maxx="{}" maxy="{}"/><Style><Name>default</Name><Title>Default Barbs</Title></Style>{}</Layer>"#,
+                    r#"<Layer queryable="1"><Name>{}_WIND_BARBS</Name><Title>{} - Wind Barbs</Title><CRS>EPSG:4326</CRS><CRS>EPSG:3857</CRS><EX_GeographicBoundingBox><westBoundLongitude>{}</westBoundLongitude><eastBoundLongitude>{}</eastBoundLongitude><southBoundLatitude>{}</southBoundLatitude><northBoundLatitude>{}</northBoundLatitude></EX_GeographicBoundingBox><BoundingBox CRS="EPSG:4326" minx="{}" miny="{}" maxx="{}" maxy="{}"/>{}<Style><Name>default</Name><Title>Default Barbs</Title></Style></Layer>"#,
                     xml_escape(model_id),
                     xml_escape(&model_config.display_name),
                     west,
@@ -2576,6 +2577,47 @@ mod tests {
                 "{bbox} {crs:?} {version:?}"
             );
         }
+    }
+
+    #[test]
+    fn layer_children_follow_the_capabilities_schema_order() {
+        // F-OGC-15: capabilities_1_3_0.xsd orders Layer children
+        // Name, Title, ..., CRS, EX_GeographicBoundingBox, BoundingBox, Dimension, ..., Style.
+        let doc = build(None);
+        for name in ["hrrr_DPT", "hrrr_TMP", "hrrr_UGRD", "hrrr_WIND_BARBS"] {
+            let layer = layer_element(&doc.xml, name).unwrap();
+            let pos = |needle: &str| {
+                layer
+                    .find(needle)
+                    .unwrap_or_else(|| panic!("{name}: no {needle}"))
+            };
+            let last_dimension = layer.rfind("<Dimension ").expect("has dimensions");
+            assert!(pos("<Title>") < pos("<CRS>"), "{name}");
+            assert!(pos("<CRS>") < pos("<EX_GeographicBoundingBox>"), "{name}");
+            assert!(
+                pos("<EX_GeographicBoundingBox>") < pos("<BoundingBox "),
+                "{name}"
+            );
+            assert!(pos("<BoundingBox ") < pos("<Dimension "), "{name}");
+            assert!(
+                last_dimension < pos("<Style>"),
+                "{name}: <Style> is written before a <Dimension>:\n{layer}"
+            );
+        }
+    }
+
+    /// Developer aid, not a check: writes the full capabilities document to the file
+    /// named by `WMS_CAPS_OUT` so it can be validated against the OGC schema, e.g.
+    /// `WMS_CAPS_OUT=/tmp/caps.xml cargo test -p wms-api --lib -- --ignored dump_capabilities`
+    /// then `xmllint --noout --schema capabilities_1_3_0.xsd /tmp/caps.xml`.
+    #[test]
+    #[ignore = "writes a file; run explicitly with WMS_CAPS_OUT set"]
+    fn dump_capabilities_for_schema_validation() {
+        let Ok(path) = std::env::var("WMS_CAPS_OUT") else {
+            return;
+        };
+        let xml = fill_base_url(&build(None).xml, "https://weather.example.org");
+        std::fs::write(path, xml).unwrap();
     }
 
     #[test]
