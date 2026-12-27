@@ -48,7 +48,10 @@ use wms_protocol::xml_escape;
 pub struct WmtsKvpParams {
     pub service: Option<String>,
     pub request: Option<String>,
+    /// `VERSION` (GetTile).
     pub version: Option<String>,
+    /// `AcceptVersions` (GetCapabilities, OWS Common 1.1 7.3.2).
+    pub accept_versions: Option<String>,
     pub layer: Option<String>,
     /// Not a WMTS KVP parameter: accepted on GetCapabilities only, as the
     /// plural spelling of the vendor `layer` filter (same as WMS `layers`).
@@ -87,10 +90,8 @@ impl WmtsKvpParams {
 
         params.service = map.get("SERVICE").cloned();
         params.request = map.get("REQUEST").cloned();
-        params.version = map
-            .get("VERSION")
-            .or_else(|| map.get("ACCEPTVERSIONS"))
-            .cloned();
+        params.version = map.get("VERSION").cloned();
+        params.accept_versions = map.get("ACCEPTVERSIONS").cloned();
         params.layer = map.get("LAYER").cloned();
         params.layers = map.get("LAYERS").cloned();
         params.style = map.get("STYLE").cloned();
@@ -156,6 +157,60 @@ fn decode_query_component(raw: &str) -> String {
 // WMTS Handler Entry Points
 // ============================================================================
 
+/// The WMTS version this service implements.
+const WMTS_VERSION: &str = "1.0.0";
+
+/// A request for a version this service does not implement.
+#[derive(Debug, PartialEq, Eq)]
+struct VersionError {
+    code: &'static str,
+    locator: &'static str,
+    message: String,
+}
+
+/// Version rules of a WMTS KVP request (they used not to be checked at all, so
+/// `VERSION=2.0.0` was answered as 1.0.0).
+///
+/// - GetCapabilities: `AcceptVersions` is a list in order of preference (OWS
+///   Common 1.1 7.3.2); if it does not contain a version the server
+///   implements the answer is `VersionNegotiationFailed`. Without it the
+///   server answers with its own version. A stray `VERSION` is ignored, as the
+///   standard defines none for this operation and clients commonly send one.
+/// - Any other operation: `VERSION`, if sent, must be `1.0.0`
+///   (`InvalidParameterValue`). A missing `VERSION` stays accepted: hand-built
+///   tile URLs routinely omit it.
+fn check_wmts_version(
+    request: &str,
+    version: Option<&str>,
+    accept_versions: Option<&str>,
+) -> Result<(), VersionError> {
+    if request.eq_ignore_ascii_case("GetCapabilities") {
+        match accept_versions {
+            Some(list) if !list.split(',').any(|v| v.trim() == WMTS_VERSION) => Err(VersionError {
+                code: "VersionNegotiationFailed",
+                locator: "acceptversions",
+                message: format!(
+                    "None of the versions in AcceptVersions '{}' is supported. Supported: {}",
+                    list, WMTS_VERSION
+                ),
+            }),
+            _ => Ok(()),
+        }
+    } else {
+        match version {
+            Some(v) if v.trim() != WMTS_VERSION => Err(VersionError {
+                code: "InvalidParameterValue",
+                locator: "version",
+                message: format!(
+                    "VERSION '{}' is not supported. Supported: {}",
+                    v, WMTS_VERSION
+                ),
+            }),
+            _ => Ok(()),
+        }
+    }
+}
+
 /// WMTS KVP (Key-Value Pair) handler with case-insensitive parameter parsing
 #[instrument(skip(state, headers))]
 pub async fn wmts_kvp_handler(
@@ -203,7 +258,29 @@ pub async fn wmts_kvp_handler(
         Some(r) => r,
     };
 
+    if let Err(e) = check_wmts_version(
+        request,
+        params.version.as_deref(),
+        params.accept_versions.as_deref(),
+    ) {
+        return wmts_exception_with_locator(
+            e.code,
+            &e.message,
+            Some(e.locator),
+            StatusCode::BAD_REQUEST,
+        );
+    }
+
     match request.to_uppercase().as_str() {
+        // An operation the standard defines and this server does not offer
+        // (no layer advertises an InfoFormat): OperationNotSupported, which
+        // OWS Common 1.1 Table 25 pairs with HTTP 501, not a bad REQUEST value.
+        "GETFEATUREINFO" => wmts_exception_with_locator(
+            "OperationNotSupported",
+            "GetFeatureInfo is not supported by this WMTS. Use WMS GetFeatureInfo.",
+            Some("GetFeatureInfo"),
+            StatusCode::NOT_IMPLEMENTED,
+        ),
         "GETCAPABILITIES" => {
             // The advertised endpoints follow PUBLIC_BASE_URL, else the
             // request's Forwarded / X-Forwarded-* / Host headers.
@@ -332,7 +409,7 @@ pub async fn wmts_kvp_handler(
             // Validate TILEMATRIX (zoom level) and TILEROW / TILECOL against the
             // matrix: the same check the REST and XYZ routes make.
             if let Err(e) =
-                validate_tile_index(tile_matrix_set, MAX_WMTS_TILE_MATRIX, z, tile_col, tile_row)
+                validate_tile_index(tile_matrix_set, MAX_TILE_MATRIX, z, tile_col, tile_row)
             {
                 return e.into_response();
             }
@@ -412,7 +489,7 @@ pub async fn wmts_rest_handler(
 
     // Same matrix / row / column bounds as the KVP route. Before the bbox is
     // computed and before any cache key is built.
-    if let Err(e) = validate_tile_index(tile_matrix_set, MAX_WMTS_TILE_MATRIX, z, col, row) {
+    if let Err(e) = validate_tile_index(tile_matrix_set, MAX_TILE_MATRIX, z, col, row) {
         return e.into_response();
     }
 
@@ -780,13 +857,15 @@ fn parse_tile_index(what: &'static str, value: &str) -> Result<u32, TilePathErro
     })
 }
 
-/// Largest TileMatrix (zoom) of both matrix sets in GetCapabilities.
-const MAX_WMTS_TILE_MATRIX: u32 = 18;
-
-/// Largest zoom of the XYZ route: the last level of
-/// `wms_common::tile::web_mercator_tile_matrix_set`, which is what that route
-/// has always served (it is not described by the capabilities document).
-const MAX_XYZ_ZOOM: u32 = 22;
+/// Largest TileMatrix (zoom) of both matrix sets, on every route: what
+/// GetCapabilities advertises, and what KVP, REST and XYZ accept. It is the
+/// last level of `wms_common::tile::web_mercator_tile_matrix_set` /
+/// `wgs84_tile_matrix_set`.
+///
+/// KVP and REST used to stop at 18 (the advertised range) while the XYZ route
+/// served 0-22, so the same tile existed under one URL form and was an error
+/// under the others.
+const MAX_TILE_MATRIX: u32 = 22;
 
 /// A tile index outside its matrix.
 #[derive(Debug, PartialEq, Eq)]
@@ -818,12 +897,15 @@ impl TileIndexError {
                 "tilecol",
             ),
         };
-        wmts_exception_with_locator(
-            "TileOutOfRange",
-            &message,
-            Some(locator),
-            StatusCode::BAD_REQUEST,
-        )
+        // WMTS 1.0.0 Table 23: TileOutOfRange is for a TileRow / TileCol outside
+        // the matrix. A TileMatrix the set does not have is an invalid value
+        // of that parameter.
+        let code = if locator == "tilematrix" {
+            "InvalidParameterValue"
+        } else {
+            "TileOutOfRange"
+        };
+        wmts_exception_with_locator(code, &message, Some(locator), StatusCode::BAD_REQUEST)
     }
 }
 
@@ -845,7 +927,7 @@ fn validate_tile_index(
     if z > max_zoom {
         return Err(TileIndexError::Matrix { z, max: max_zoom });
     }
-    // z <= 22 here (callers pass 18 or 22), so the shifts cannot overflow
+    // z <= 22 here (MAX_TILE_MATRIX), so the shifts cannot overflow
     let rows = 1u32 << z;
     let cols = if tile_matrix_set == "WorldCRS84Quad" {
         rows << 1
@@ -933,7 +1015,7 @@ pub async fn xyz_tile_handler(
         Ok(parts) => parts,
         Err(e) => return e.into_response(),
     };
-    if let Err(e) = validate_tile_index("WebMercatorQuad", MAX_XYZ_ZOOM, z, x, y_val) {
+    if let Err(e) = validate_tile_index("WebMercatorQuad", MAX_TILE_MATRIX, z, x, y_val) {
         return e.into_response();
     }
 
@@ -2067,7 +2149,7 @@ async fn prefetch_single_tile(state: Arc<AppState>, job: &PrefetchJob, coord: Ti
 // ============================================================================
 
 fn build_tile_matrices() -> String {
-    (0..=18)
+    (0..=MAX_TILE_MATRIX)
         .map(|z| {
             let n = 2u32.pow(z);
             let scale = 559082264.0287178 / (n as f64);
@@ -2100,7 +2182,7 @@ fn build_wgs84_tile_matrices() -> String {
     wms_common::tile::wgs84_tile_matrix_set()
         .tile_matrices
         .iter()
-        .take(19)
+        .take(MAX_TILE_MATRIX as usize + 1)
         .map(|m| {
             let (z, scale, n_cols, n_rows) = (
                 &m.identifier,
@@ -2620,6 +2702,60 @@ mod tests {
         assert_eq!(leaders, 1);
     }
 
+    // ---- VERSION / AcceptVersions / unsupported operations (WX-041) ----
+
+    #[test]
+    fn version_and_accept_versions_are_checked() {
+        // GetCapabilities negotiates through AcceptVersions
+        assert_eq!(check_wmts_version("GetCapabilities", None, None), Ok(()));
+        assert_eq!(
+            check_wmts_version("getcapabilities", None, Some("1.0.0")),
+            Ok(())
+        );
+        assert_eq!(
+            check_wmts_version("GetCapabilities", None, Some("2.0.0, 1.0.0")),
+            Ok(())
+        );
+        let e = check_wmts_version("GetCapabilities", None, Some("2.0.0,1.1.0")).unwrap_err();
+        assert_eq!(
+            (e.code, e.locator),
+            ("VersionNegotiationFailed", "acceptversions")
+        );
+        // a stray VERSION on GetCapabilities is not a WMTS parameter: ignored
+        assert_eq!(
+            check_wmts_version("GetCapabilities", Some("9.9.9"), None),
+            Ok(())
+        );
+
+        // GetTile: VERSION must be 1.0.0 when sent
+        assert_eq!(check_wmts_version("GetTile", Some("1.0.0"), None), Ok(()));
+        assert_eq!(check_wmts_version("GetTile", None, None), Ok(()));
+        let e = check_wmts_version("GetTile", Some("2.0.0"), None).unwrap_err();
+        assert_eq!((e.code, e.locator), ("InvalidParameterValue", "version"));
+        // AcceptVersions means nothing on GetTile
+        assert_eq!(
+            check_wmts_version("GetTile", Some("1.0.0"), Some("2.0.0")),
+            Ok(())
+        );
+
+        let p = WmtsKvpParams::from_query_string("version=1.0.0&AcceptVersions=1.0.0,2.0.0");
+        assert_eq!(p.version.as_deref(), Some("1.0.0"));
+        assert_eq!(p.accept_versions.as_deref(), Some("1.0.0,2.0.0"));
+    }
+
+    /// GetFeatureInfo is a WMTS operation this server does not implement:
+    /// OperationNotSupported / 501, not "invalid REQUEST value".
+    #[test]
+    fn getfeatureinfo_is_operation_not_supported() {
+        let source = include_str!("wmts.rs");
+        let handler = &source[source.find("pub async fn wmts_kvp_handler").unwrap()..];
+        let handler = &handler[..handler.find("pub async fn wmts_rest_handler").unwrap()];
+        let arm = &handler[handler.find(r#""GETFEATUREINFO" =>"#).expect("arm")..];
+        let arm = &arm[..arm.find(r#""GETCAPABILITIES" =>"#).unwrap()];
+        assert!(arm.contains(r#""OperationNotSupported""#));
+        assert!(arm.contains("StatusCode::NOT_IMPLEMENTED"));
+    }
+
     // ---- Request dimensions (WX-055, WX-028, WX-031) ----
 
     fn requested(
@@ -2928,8 +3064,7 @@ mod tests {
         assert!(crs84.iter().all(|t| t.x < 8 && t.y < 4));
         for tile in crs84 {
             assert!(
-                validate_tile_index("WorldCRS84Quad", MAX_WMTS_TILE_MATRIX, 2, tile.x, tile.y)
-                    .is_ok()
+                validate_tile_index("WorldCRS84Quad", MAX_TILE_MATRIX, 2, tile.x, tile.y).is_ok()
             );
         }
         // z0: nothing to prefetch around the only Web Mercator tile
@@ -3087,17 +3222,19 @@ mod tests {
         // (2u32.pow(41) overflowed in wgs84_tile_to_latlon_bounds)
         let p = parse_rest_tile_path("gfs_TMP/default/WorldCRS84Quad/40/0/0.png").unwrap();
         assert_eq!(
-            validate_tile_index(p.tile_matrix_set, MAX_WMTS_TILE_MATRIX, p.z, p.col, p.row),
-            Err(TileIndexError::Matrix { z: 40, max: 18 })
+            validate_tile_index(p.tile_matrix_set, MAX_TILE_MATRIX, p.z, p.col, p.row),
+            Err(TileIndexError::Matrix { z: 40, max: 22 })
         );
-        for z in [19, 31, 32, 40, u32::MAX] {
-            assert!(validate_tile_index("WorldCRS84Quad", MAX_WMTS_TILE_MATRIX, z, 0, 0).is_err());
-            assert!(validate_tile_index("WebMercatorQuad", MAX_XYZ_ZOOM, z.max(23), 0, 0).is_err());
+        for z in [23, 31, 32, 40, u32::MAX] {
+            assert!(validate_tile_index("WorldCRS84Quad", MAX_TILE_MATRIX, z, 0, 0).is_err());
+            assert!(
+                validate_tile_index("WebMercatorQuad", MAX_TILE_MATRIX, z.max(23), 0, 0).is_err()
+            );
         }
 
         // /tiles/gfs_TMP/default/5/4000000000/7: off-world column, one cache key each
         assert_eq!(
-            validate_tile_index("WebMercatorQuad", MAX_XYZ_ZOOM, 5, 4_000_000_000, 7),
+            validate_tile_index("WebMercatorQuad", MAX_TILE_MATRIX, 5, 4_000_000_000, 7),
             Err(TileIndexError::Col {
                 col: 4_000_000_000,
                 z: 5,
@@ -3105,7 +3242,7 @@ mod tests {
             })
         );
         assert_eq!(
-            validate_tile_index("WebMercatorQuad", MAX_XYZ_ZOOM, 5, 7, 32),
+            validate_tile_index("WebMercatorQuad", MAX_TILE_MATRIX, 5, 7, 32),
             Err(TileIndexError::Row {
                 row: 32,
                 z: 5,
@@ -3114,6 +3251,11 @@ mod tests {
         );
 
         // bounds per matrix set: CRS84 is 2^(z+1) x 2^z, Web Mercator 2^z x 2^z
+        // the same zoom range on every route and in both sets
+        for set in ["WebMercatorQuad", "WorldCRS84Quad"] {
+            assert!(validate_tile_index(set, MAX_TILE_MATRIX, 19, 0, 0).is_ok());
+            assert!(validate_tile_index(set, MAX_TILE_MATRIX, 22, 0, 0).is_ok());
+        }
         assert!(validate_tile_index("WorldCRS84Quad", 18, 0, 1, 0).is_ok());
         assert!(validate_tile_index("WorldCRS84Quad", 18, 0, 2, 0).is_err());
         assert!(validate_tile_index("WorldCRS84Quad", 18, 0, 0, 1).is_err());
@@ -3126,25 +3268,46 @@ mod tests {
         );
         assert!(validate_tile_index("WebMercatorQuad", 18, 18, 1 << 18, 0).is_err());
         // XYZ keeps the zooms it has always served
-        assert!(validate_tile_index("WebMercatorQuad", MAX_XYZ_ZOOM, 22, (1 << 22) - 1, 0).is_ok());
+        assert!(
+            validate_tile_index("WebMercatorQuad", MAX_TILE_MATRIX, 22, (1 << 22) - 1, 0).is_ok()
+        );
         assert_eq!(
             wms_common::tile::web_mercator_tile_matrix_set()
                 .tile_matrices
                 .len() as u32,
-            MAX_XYZ_ZOOM + 1
+            MAX_TILE_MATRIX + 1
         );
     }
 
     #[tokio::test]
     async fn tile_index_errors_are_400_tile_out_of_range() {
-        let resp = TileIndexError::Matrix { z: 40, max: 18 }.into_response();
+        // an unknown TileMatrix is an invalid parameter value ...
+        let resp = TileIndexError::Matrix { z: 40, max: 22 }.into_response();
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
         let body = axum::body::to_bytes(resp.into_body(), 1 << 20)
             .await
             .unwrap();
         let text = String::from_utf8_lossy(&body);
         assert!(
-            text.contains("TileOutOfRange") && text.contains("tilematrix"),
+            text.contains("InvalidParameterValue")
+                && !text.contains("TileOutOfRange")
+                && text.contains("tilematrix"),
+            "{text}"
+        );
+        // ... a row or column outside its matrix is TileOutOfRange
+        let resp = TileIndexError::Row {
+            row: 9,
+            z: 3,
+            max: 7,
+        }
+        .into_response();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(resp.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let text = String::from_utf8_lossy(&body);
+        assert!(
+            text.contains("TileOutOfRange") && text.contains("tilerow"),
             "{text}"
         );
 
@@ -3616,6 +3779,18 @@ mod tests {
         let matrices = build_tile_matrices();
         assert!(matrices.contains("<ows:Identifier>0</ows:Identifier>"));
         assert!(matrices.contains("<ows:Identifier>18</ows:Identifier>"));
+        // every level the tile routes accept is advertised, and no other
+        assert_eq!(
+            matrices.matches("<TileMatrix>").count() as u32,
+            MAX_TILE_MATRIX + 1
+        );
+        assert!(matrices.contains(&format!(
+            "<ows:Identifier>{MAX_TILE_MATRIX}</ows:Identifier>"
+        )));
+        assert_eq!(
+            build_wgs84_tile_matrices().matches("<TileMatrix>").count() as u32,
+            MAX_TILE_MATRIX + 1
+        );
         assert!(matrices.contains("<TileWidth>256</TileWidth>"));
     }
 
@@ -3630,7 +3805,7 @@ mod tests {
             .skip(1)
             .map(|s| s.split('<').next().unwrap().parse().unwrap())
             .collect();
-        assert_eq!(scales.len(), 19, "levels 0..=18");
+        assert_eq!(scales.len(), 23, "levels 0..=22");
         assert_eq!(scales[0], 279541132.0143589);
         assert!(
             xml.contains("<MatrixWidth>2</MatrixWidth>\n        <MatrixHeight>1</MatrixHeight>")
