@@ -10,9 +10,10 @@
 
 use chrono::{DateTime, Duration, TimeZone, Utc};
 use edr_api::temporal_interpolation::{
-    calculate_weight, expand_interval_with_step, find_bracketing_times, interpolate_parameter_f32,
-    interpolate_parameter_in_time, interpolation_class, linear_interpolate_f32,
-    parse_iso8601_duration, InterpolationClass,
+    calculate_weight, expand_interval_bounded, expand_interval_with_step, find_bracketing_times,
+    interpolate_parameter_f32, interpolate_parameter_in_time, interpolation_class,
+    interval_step_count, linear_interpolate_f32, parse_iso8601_duration, InterpolationClass,
+    IntervalExpansionError,
 };
 use edr_protocol::{coverage_json::CovJsonParameter, CoverageJson};
 
@@ -246,29 +247,47 @@ fn bug_a_list_with_an_unavailable_instant_shifts_the_values_under_the_wrong_time
     );
 }
 
-/// F-MET-15. The astro handler expands `datetime=start/end` with `step` into a `Vec` of every
-/// instant FIRST (`handlers/astro.rs:236`) and only then rejects more than 1000 of them
-/// (`handlers/astro.rs:134`). Nothing bounds the interval or the step, so the expansion itself is
-/// the cost: two days at `step=PT1S` is 172 801 instants here; `1970-01-01/2026-01-01` at PT1S is
-/// 1.77e9 instants = 21 GB of `DateTime<Utc>` (12 bytes each) before the limit is looked at.
+/// F-MET-15. The astro handler used to expand `datetime=start/end` with `step` into a `Vec` of
+/// every instant FIRST (`expand_interval_with_step`) and only then reject more than 1000 of them.
+/// Nothing bounded the interval or the step, so the expansion itself was the cost: two days at
+/// `step=PT1S` is 172 801 instants; `1970-01-01/2026-01-01` at PT1S is 1.77e9 instants = 21 GB.
+///
+/// Fix (WX-091): the handlers (astro, position) call `expand_interval_bounded`, which counts
+/// the instants arithmetically and refuses before allocating. This test now drives that
+/// function, with the handler's own limit; `expand_interval_with_step` remains as the documented
+/// unbounded helper and is no longer reachable from a request.
 #[test]
 fn bug_an_interval_is_fully_materialised_before_the_1000_step_limit_is_applied() {
-    const ASTRO_LIMIT: usize = 1000; // handlers/astro.rs:134
+    const ASTRO_LIMIT: usize = edr_api::handlers::astro::MAX_TIME_STEPS;
+    assert_eq!(ASTRO_LIMIT, 1000);
     let start = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
     let end = Utc.with_ymd_and_hms(2026, 1, 3, 0, 0, 0).unwrap();
     let step = parse_iso8601_duration("PT1S").unwrap();
+    assert_eq!(interval_step_count(start, end, step), Some(172_801));
+    assert_eq!(
+        expand_interval_bounded(start, end, step, ASTRO_LIMIT),
+        Err(IntervalExpansionError::TooManySteps {
+            requested: 172_801,
+            max: ASTRO_LIMIT
+        }),
+        "a request limited to {ASTRO_LIMIT} instants must be refused without expanding it"
+    );
+
+    // the sizes the finding quotes are refused in no time and with no allocation to speak of
     let started = std::time::Instant::now();
-    let times = expand_interval_with_step(start, end, step);
-    eprintln!(
-        "{} instants ({} bytes) materialised in {:?} for a request the handler then refuses",
-        times.len(),
-        times.len() * std::mem::size_of::<DateTime<Utc>>(),
-        started.elapsed()
-    );
-    assert!(
-        times.len() <= ASTRO_LIMIT + 1,
-        "{} instants were allocated for a request limited to {ASTRO_LIMIT}; the allocation grows \
-         without bound with the interval (decades at PT1S = tens of GB)",
-        times.len()
-    );
+    for (from, to) in [(1970, 2026), (2000, 2100), (1970, 9999)] {
+        let start = Utc.with_ymd_and_hms(from, 1, 1, 0, 0, 0).unwrap();
+        let end = Utc.with_ymd_and_hms(to, 12, 31, 0, 0, 0).unwrap();
+        let err = expand_interval_bounded(start, end, step, ASTRO_LIMIT).unwrap_err();
+        assert!(
+            matches!(err, IntervalExpansionError::TooManySteps { requested, .. } if requested > 1_000_000_000),
+            "{err:?}"
+        );
+    }
+    assert!(started.elapsed() < std::time::Duration::from_millis(200));
+
+    // and a request within the limit still gets every instant, both ends included
+    let times = expand_interval_bounded(start, end, Duration::hours(1), ASTRO_LIMIT).unwrap();
+    assert_eq!(times.len(), 49);
+    assert_eq!((times[0], times[48]), (start, end));
 }

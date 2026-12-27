@@ -31,7 +31,7 @@ use crate::metrics::{
 };
 use crate::state::AppState;
 use crate::temporal_interpolation::{
-    calculate_weight, expand_interval_with_step, find_bracketing_times, linear_interpolate_f32,
+    calculate_weight, expand_interval_bounded, find_bracketing_times, linear_interpolate_f32,
     parse_iso8601_duration,
 };
 use crate::validation::validate_z_against_vertical_extent;
@@ -778,8 +778,20 @@ async fn position_query(
                             }
                         }
 
-                        target_times =
-                            expand_interval_with_step(start, end, step_duration.unwrap());
+                        target_times = match expand_interval_bounded(
+                            start,
+                            end,
+                            step_duration.unwrap(),
+                            model_config.limits.max_time_steps,
+                        ) {
+                            Ok(times) => times,
+                            Err(e) => {
+                                return error_response(
+                                    StatusCode::BAD_REQUEST,
+                                    ExceptionResponse::bad_request(e.to_string()),
+                                );
+                            }
+                        };
                     } else {
                         return error_response(
                             StatusCode::BAD_REQUEST,

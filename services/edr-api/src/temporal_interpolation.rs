@@ -264,7 +264,99 @@ pub fn interpolate_parameter_in_time(
     value.is_finite().then_some(value)
 }
 
+/// Why an interval could not be expanded by [`expand_interval_bounded`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IntervalExpansionError {
+    /// The step is zero or negative.
+    NonPositiveStep,
+    /// The interval holds more instants than the caller allows. Nothing was allocated.
+    TooManySteps {
+        /// Instants the interval would expand to (saturated at `u64::MAX`).
+        requested: u64,
+        /// The caller's limit.
+        max: usize,
+    },
+}
+
+impl std::fmt::Display for IntervalExpansionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NonPositiveStep => write!(f, "step must be greater than zero"),
+            Self::TooManySteps { requested, max } => write!(
+                f,
+                "Too many time steps requested: {}. Maximum is {}.",
+                requested, max
+            ),
+        }
+    }
+}
+
+impl std::error::Error for IntervalExpansionError {}
+
+/// Exact length of a duration in nanoseconds (no overflow: i128).
+fn duration_nanos(d: Duration) -> i128 {
+    d.num_seconds() as i128 * 1_000_000_000 + d.subsec_nanos() as i128
+}
+
+/// Number of instants `start, start + step, ...` that are `<= end`, computed arithmetically
+/// (nothing is allocated, whatever the interval).
+///
+/// Returns 0 if `start > end` and `None` if `step` is zero or negative. Saturates at `u64::MAX`.
+pub fn interval_step_count(
+    start: DateTime<Utc>,
+    end: DateTime<Utc>,
+    step: Duration,
+) -> Option<u64> {
+    let step_ns = duration_nanos(step);
+    if step_ns <= 0 {
+        return None;
+    }
+    if start > end {
+        return Some(0);
+    }
+    let span_ns = duration_nanos(end.signed_duration_since(start));
+    Some(u64::try_from(span_ns / step_ns + 1).unwrap_or(u64::MAX))
+}
+
+/// Expand `start..=end` at `step` intervals, refusing BEFORE allocating anything when the
+/// result would hold more than `max_steps` instants.
+///
+/// This is the variant request handlers must use: `start`, `end` and `step` come from the
+/// query string, and `1970-01-01/9999-12-31` at `PT1S` is 2.5e11 instants.
+/// An empty vector is returned if `start > end`.
+pub fn expand_interval_bounded(
+    start: DateTime<Utc>,
+    end: DateTime<Utc>,
+    step: Duration,
+    max_steps: usize,
+) -> Result<Vec<DateTime<Utc>>, IntervalExpansionError> {
+    let count =
+        interval_step_count(start, end, step).ok_or(IntervalExpansionError::NonPositiveStep)?;
+    if count > max_steps as u64 {
+        return Err(IntervalExpansionError::TooManySteps {
+            requested: count,
+            max: max_steps,
+        });
+    }
+    let mut times = Vec::with_capacity(count as usize);
+    let mut current = start;
+    for _ in 0..count {
+        times.push(current);
+        // `current + step` panics when the sum leaves chrono's range; the last iteration's sum
+        // may be past `end` by up to one (arbitrarily large) step.
+        match current.checked_add_signed(step) {
+            Some(next) => current = next,
+            None => break,
+        }
+    }
+    Ok(times)
+}
+
 /// Expand a datetime interval into a list of times at regular step intervals.
+///
+/// **Unbounded**: the vector grows with `(end - start) / step`. Never call this with values
+/// taken from a request; use [`expand_interval_bounded`] (or check [`interval_step_count`]
+/// first).
 ///
 /// Given a start time, end time, and step duration, this generates a list of
 /// times starting at `start`, incrementing by `step`, up to and including `end`.
@@ -309,7 +401,11 @@ pub fn expand_interval_with_step(
 
     while current <= end {
         times.push(current);
-        current = current + step;
+        // checked: `current + step` panics when the sum leaves chrono's representable range
+        match current.checked_add_signed(step) {
+            Some(next) => current = next,
+            None => break,
+        }
     }
 
     times
@@ -484,6 +580,98 @@ mod tests {
         assert_eq!(
             times[3],
             Utc.with_ymd_and_hms(2026, 1, 13, 0, 30, 0).unwrap()
+        );
+    }
+
+    #[test]
+    fn test_interval_step_count_is_arithmetic() {
+        let start = Utc.with_ymd_and_hms(2026, 1, 13, 0, 0, 0).unwrap();
+        let end = Utc.with_ymd_and_hms(2026, 1, 13, 0, 30, 0).unwrap();
+        assert_eq!(
+            interval_step_count(start, end, Duration::minutes(10)),
+            Some(4)
+        );
+        assert_eq!(
+            interval_step_count(start, end, Duration::minutes(7)),
+            Some(5)
+        );
+        assert_eq!(interval_step_count(start, end, Duration::hours(1)), Some(1));
+        assert_eq!(
+            interval_step_count(start, start, Duration::hours(1)),
+            Some(1)
+        );
+        assert_eq!(interval_step_count(end, start, Duration::hours(1)), Some(0));
+        assert_eq!(interval_step_count(start, end, Duration::zero()), None);
+        assert_eq!(
+            interval_step_count(start, end, Duration::minutes(-10)),
+            None
+        );
+        // the whole representable range at one nanosecond: counted, not allocated
+        let huge = interval_step_count(
+            DateTime::<Utc>::MIN_UTC,
+            DateTime::<Utc>::MAX_UTC,
+            Duration::nanoseconds(1),
+        )
+        .unwrap();
+        assert!(huge > 1u64 << 62);
+        // agrees with the loop wherever the loop is affordable
+        for minutes in [1, 3, 7, 11, 30, 31] {
+            let step = Duration::minutes(minutes);
+            assert_eq!(
+                interval_step_count(start, end, step),
+                Some(expand_interval_with_step(start, end, step).len() as u64)
+            );
+        }
+    }
+
+    #[test]
+    fn test_expand_interval_bounded_refuses_before_allocating() {
+        let start = Utc.with_ymd_and_hms(1970, 1, 1, 0, 0, 0).unwrap();
+        let end = Utc.with_ymd_and_hms(9999, 12, 31, 0, 0, 0).unwrap();
+        let started = std::time::Instant::now();
+        let err = expand_interval_bounded(start, end, Duration::seconds(1), 1000).unwrap_err();
+        assert!(started.elapsed() < std::time::Duration::from_millis(100));
+        match err {
+            IntervalExpansionError::TooManySteps { requested, max } => {
+                assert_eq!(max, 1000);
+                assert_eq!(requested, 253_402_214_400 + 1);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(err.to_string().contains("Too many time steps"));
+
+        // exactly at the limit is fine, one more is not
+        let end = start + Duration::seconds(999);
+        let times = expand_interval_bounded(start, end, Duration::seconds(1), 1000).unwrap();
+        assert_eq!(times.len(), 1000);
+        assert_eq!(times.last(), Some(&end));
+        assert!(expand_interval_bounded(start, end, Duration::seconds(1), 999).is_err());
+
+        assert_eq!(
+            expand_interval_bounded(start, end, Duration::zero(), 1000),
+            Err(IntervalExpansionError::NonPositiveStep)
+        );
+        assert_eq!(
+            expand_interval_bounded(end, start, Duration::seconds(1), 1000),
+            Ok(vec![])
+        );
+    }
+
+    /// `current + step` used to panic once the sum left chrono's range (F-PANIC-03).
+    #[test]
+    fn test_expand_interval_with_a_step_that_overflows_the_calendar_does_not_panic() {
+        let start = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+        let end = Utc.with_ymd_and_hms(2027, 1, 1, 0, 0, 0).unwrap();
+        let step = Duration::seconds(9_000_000_000_000_000);
+        assert_eq!(expand_interval_with_step(start, end, step), vec![start]);
+        assert_eq!(
+            expand_interval_bounded(start, end, step, 10),
+            Ok(vec![start])
+        );
+        let end = DateTime::<Utc>::MAX_UTC;
+        assert_eq!(
+            expand_interval_bounded(start, end, step, 10),
+            Ok(vec![start])
         );
     }
 

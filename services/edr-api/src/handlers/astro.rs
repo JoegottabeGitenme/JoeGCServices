@@ -24,7 +24,10 @@ use crate::astro::{compute_lunar, compute_solar, compute_sunrise_sunset, MoonPha
 use crate::content_negotiation::{check_png_not_supported, negotiate_format};
 use crate::metrics::{extract_client_ip, extract_user_agent, EndpointType, FormatType, Timer};
 use crate::state::AppState;
-use crate::temporal_interpolation::{expand_interval_with_step, parse_iso8601_duration};
+use crate::temporal_interpolation::{expand_interval_bounded, parse_iso8601_duration};
+
+/// Most instants one astro request may ask for.
+pub const MAX_TIME_STEPS: usize = 1000;
 
 /// Query parameters for astro position endpoint.
 #[derive(Debug, Deserialize)]
@@ -130,13 +133,15 @@ pub async fn position_handler(
         }
     };
 
-    // Enforce reasonable limits
-    if times.len() > 1000 {
+    // Enforce reasonable limits (an interval is already refused, unexpanded, by
+    // `parse_datetime_param`; this covers any other source of instants)
+    if times.len() > MAX_TIME_STEPS {
         return error_response(
             StatusCode::BAD_REQUEST,
             ExceptionResponse::bad_request(format!(
-                "Too many time steps requested: {}. Maximum is 1000.",
-                times.len()
+                "Too many time steps requested: {}. Maximum is {}.",
+                times.len(),
+                MAX_TIME_STEPS
             )),
         );
     }
@@ -232,9 +237,10 @@ fn parse_datetime_param(
                     None => Duration::hours(1), // Default to hourly
                 };
 
-                // Generate times
-                let times = expand_interval_with_step(start, end, step_duration);
-                Ok(times)
+                // Generate times. The count is checked arithmetically BEFORE anything is
+                // allocated: start, end and step all come from the request.
+                expand_interval_bounded(start, end, step_duration, MAX_TIME_STEPS)
+                    .map_err(|e| e.to_string())
             } else {
                 // Single datetime
                 let dt: DateTime<Utc> = dt_str
@@ -567,4 +573,47 @@ fn add_phase_parameter(
 /// Helper to create error responses.
 fn error_response(status: StatusCode, exception: ExceptionResponse) -> Response {
     (status, Json(exception)).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn times(datetime: &str, step: Option<&str>) -> Result<Vec<DateTime<Utc>>, String> {
+        parse_datetime_param(&Some(datetime.to_string()), &step.map(str::to_string))
+    }
+
+    /// WX-091: `datetime=1970-01-01T00:00:00Z/9999-12-31T00:00:00Z&step=PT1S` is 2.5e11
+    /// instants. It must be refused from the count alone, not after building the vector.
+    #[test]
+    fn an_oversized_interval_is_refused_without_being_expanded() {
+        let started = std::time::Instant::now();
+        let err = times("1970-01-01T00:00:00Z/9999-12-31T00:00:00Z", Some("PT1S")).unwrap_err();
+        assert!(
+            err.contains("Too many time steps") && err.contains("Maximum is 1000"),
+            "{err}"
+        );
+        let err = times("2000-01-01T00:00:00Z/2100-01-01T00:00:00Z", Some("PT1S")).unwrap_err();
+        assert!(err.contains("Too many time steps"), "{err}");
+        // default step (hourly): 1001 instants is one too many, 1000 is fine
+        let err = times("2026-01-01T00:00:00Z/2026-02-11T16:00:00Z", None).unwrap_err();
+        assert!(err.contains("1001"), "{err}");
+        assert!(started.elapsed() < std::time::Duration::from_millis(200));
+        assert_eq!(
+            times("2026-01-01T00:00:00Z/2026-02-11T15:00:00Z", None)
+                .unwrap()
+                .len(),
+            1000
+        );
+    }
+
+    #[test]
+    fn an_interval_within_the_limit_expands_with_both_ends() {
+        let t = times("2026-06-21T00:00:00Z/2026-06-21T06:00:00Z", Some("PT3H")).unwrap();
+        assert_eq!(t.len(), 3);
+        assert_eq!(t[0].to_rfc3339(), "2026-06-21T00:00:00+00:00");
+        assert_eq!(t[2].to_rfc3339(), "2026-06-21T06:00:00+00:00");
+        assert!(times("2026-06-21T06:00:00Z/2026-06-21T00:00:00Z", None).is_err());
+        assert_eq!(times("2026-06-21T06:00:00Z", None).unwrap().len(), 1);
+    }
 }
