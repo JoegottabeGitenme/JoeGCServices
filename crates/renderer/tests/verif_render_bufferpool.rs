@@ -77,3 +77,35 @@ fn rendering_many_tiles_from_inside_rayon_does_not_panic_finding() {
         }
     }
 }
+
+/// WX-020: the `with_*` pool functions do not hold a `RefCell` borrow while the closure
+/// runs (a nested use on the same thread used to panic with "already borrowed"), hand
+/// out a zeroed buffer every time, and really reuse the allocation.
+#[test]
+fn pooled_buffers_are_reentrant_zeroed_and_reused() {
+    use renderer::buffer_pool::{with_index_buffer, with_pixel_buffer};
+    let n = with_pixel_buffer(64, 64, |outer| {
+        outer[0] = 7;
+        let inner = with_pixel_buffer(32, 32, |inner| {
+            assert!(inner.iter().all(|&b| b == 0));
+            inner[0] = 9;
+            with_index_buffer(8, 8, |idx| idx.len()) + inner.len()
+        });
+        assert_eq!(
+            outer[0], 7,
+            "the nested call must not touch the outer buffer"
+        );
+        outer.len() + inner
+    });
+    assert_eq!(n, 64 * 64 * 4 + 32 * 32 * 4 + 64);
+
+    let first = with_pixel_buffer(64, 64, |b| {
+        b[5] = 1;
+        b.as_ptr() as usize
+    });
+    let second = with_pixel_buffer(64, 64, |b| {
+        assert_eq!(b[5], 0, "buffer is cleared before reuse");
+        b.as_ptr() as usize
+    });
+    assert_eq!(first, second, "the same allocation is reused");
+}
