@@ -94,7 +94,7 @@ parameters:
         display: "0 m above MSL"
     units: "mm"
     display_units: "mm"
-    valid_range: [-10, 200]
+    valid_range: [0, 200] # -3 is the "no coverage" value of MRMS QPE (6 % of a real 01H grid), not -3 mm
 
   # 24-hour accumulation. GRIB2 codes from actual file inspection: disc=209, cat=6, num=41
   - name: QPE_24H
@@ -112,7 +112,7 @@ parameters:
         display: "0 m above MSL"
     units: "mm"
     display_units: "mm"
-    valid_range: [-10, 500]
+    valid_range: [0, 500] # -3 = no coverage
 
   # 72-hour accumulation. GRIB2 codes from actual file inspection: disc=209, cat=6, num=43
   - name: QPE_72H
@@ -130,4 +130,4 @@ parameters:
         display: "0 m above MSL"
     units: "mm"
     display_units: "mm"
-    valid_range: [-10, 1000]
+    valid_range: [0, 1000] # -3 = no coverage

@@ -452,7 +452,7 @@ parameters:
         value: 25000
         display: "250 mb"
     units: gpm
-    valid_range: [0, 20000] # 0-20000 geopotential meters
+    valid_range: [-500, 20000] # geopotential metres; the 1000 mb surface is below sea level under a deep low (GFS uses -500 too)
 
   # ==========================================================================
   # Precipitation Parameters

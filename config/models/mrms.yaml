@@ -103,7 +103,7 @@ parameters:
         display_template: "{value} m above MSL"
     units: "mm/hr"
     display_units: "mm/hr"
-    valid_range: [0, 100]
+    valid_range: [0, 500] # mm/hr; cores of intense cells exceed 100 and must not become no-data (missing/no-coverage are negative)
 
   # Surface precipitation type (categorical codes). 2-minute cadence like REFL.
   # GRIB2 codes confirmed on a live message: discipline 209, category 6, number 0, level type 102
