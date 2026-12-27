@@ -540,6 +540,10 @@ pub fn load_storm_events_config(
     if model_config.source.source_type != "storm_events_csv" {
         return Ok(None);
     }
+    // `model.enabled: false` switches the source off, as it does for gridded models.
+    if !model_config.model.enabled {
+        return Ok(None);
+    }
 
     let base_url = model_config
         .source

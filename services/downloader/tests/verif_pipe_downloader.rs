@@ -672,9 +672,8 @@ fn verif_retention_default_does_not_depend_on_how_it_is_omitted() {
     assert_eq!(a.retention.hours, b.retention.hours);
 }
 
-/// F-PIPE-09. `model.enabled: false` does not stop the dedicated runners.
+/// F-PIPE-09 (fixed, WX-135). `model.enabled: false` used not to stop the dedicated runners.
 #[test]
-#[ignore = "F-PIPE-09: fails today - disabled GLM / METAR / NDBC / alerts sources still load"]
 fn verif_a_disabled_source_is_not_given_a_runner() {
     let disable = |model: &str| {
         let text = std::fs::read_to_string(models_dir().join(format!("{model}.yaml"))).unwrap();

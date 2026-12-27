@@ -427,6 +427,10 @@ pub fn load_glm_config(
     if model_config.source.source_type != "aws_s3_glm" {
         return Ok(None);
     }
+    // `model.enabled: false` switches the source off, as it does for gridded models.
+    if !model_config.model.enabled {
+        return Ok(None);
+    }
     let s = &model_config.source;
     if s.bucket.is_empty() {
         anyhow::bail!("aws_s3_glm source {} has no bucket", model_config.model.id);
