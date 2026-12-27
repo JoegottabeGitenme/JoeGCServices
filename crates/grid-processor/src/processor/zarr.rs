@@ -756,6 +756,128 @@ impl<S: ReadableStorageTraits + Send + Sync + 'static> ZarrGridProcessor<S> {
         Ok(Some(value))
     }
 
+    /// The value at a point of a field of DIRECTIONS in degrees, interpolated on the circle
+    /// whatever the dataset's parameter is called: the four surrounding cells are combined as
+    /// unit vectors with the bilinear weights, and the answer is in `[0, 360)`.
+    ///
+    /// [`GridProcessor::read_point`] already does this for a dataset whose parameter is a
+    /// direction by name ([`crate::downsample::is_direction_parameter`]); this is for a caller
+    /// that knows better than the name (a layer flagged as a direction in its own config).
+    pub async fn read_point_circular(&self, lon: f64, lat: f64) -> Result<Option<f32>> {
+        self.read_point_interpolated(lon, lat, true).await
+    }
+
+    /// The value at a point, interpolated between the four surrounding cells: linearly, or on
+    /// the circle for a field of directions in degrees (`circular`). At a grid point (within 1%
+    /// of a cell) the cell's own value; where a corner is missing, the nearest cell's.
+    async fn read_point_interpolated(
+        &self,
+        lon: f64,
+        lat: f64,
+        circular: bool,
+    ) -> Result<Option<f32>> {
+        let Some((grid_x, grid_y)) = self.point_to_grid(lon, lat) else {
+            return Ok(None);
+        };
+        let grid_bbox = &self.metadata.bbox;
+        let (grid_w, grid_h) = self.metadata.shape;
+
+        // Check if we're very close to an exact grid point (within 1% of cell size)
+        // If so, return the exact grid cell value without interpolation
+        let dx_frac = grid_x - grid_x.floor();
+        let dy_frac = grid_y - grid_y.floor();
+        let snap_threshold = 0.01; // 1% of cell size
+
+        let near_grid_point = (dx_frac < snap_threshold || dx_frac > (1.0 - snap_threshold))
+            && (dy_frac < snap_threshold || dy_frac > (1.0 - snap_threshold));
+
+        if near_grid_point {
+            // Snap to nearest grid point and return exact value
+            let col = self.wrap_col(grid_x.round() as usize);
+            let row = grid_y.round() as usize;
+            if col >= grid_w || row >= grid_h {
+                return Ok(None);
+            }
+            let value = self.read_single_value(col, row).await?;
+            let fill = self.metadata.fill_value;
+            if value.is_nan() || value == fill {
+                return Ok(None);
+            }
+            return Ok(Some(value));
+        }
+
+        // Calculate the four corners for bilinear interpolation
+        let x1 = grid_x.floor() as usize;
+        let y1 = grid_y.floor() as usize;
+
+        // For global grids (like GFS 0-360), wrap x2 around
+        let is_global =
+            self.metadata.wraps_longitude() || grid_bbox.max_lon - grid_bbox.min_lon > 359.0;
+        let x2 = if is_global && x1 + 1 >= grid_w {
+            0 // Wrap to column 0
+        } else {
+            (x1 + 1).min(grid_w - 1)
+        };
+        let y2 = (y1 + 1).min(grid_h - 1);
+
+        if x1 >= grid_w || y1 >= grid_h {
+            return Ok(None);
+        }
+
+        // Calculate interpolation weights
+        let dx = (grid_x - x1 as f64) as f32;
+        let dy = (grid_y - y1 as f64) as f32;
+
+        // Read values at the four corners
+        // We may need to read up to 4 chunks if the point is near chunk boundaries
+        let v11 = self.read_single_value(x1, y1).await?;
+        let v21 = self.read_single_value(x2, y1).await?;
+        let v12 = self.read_single_value(x1, y2).await?;
+        let v22 = self.read_single_value(x2, y2).await?;
+
+        // Check for fill/NaN values
+        let fill = self.metadata.fill_value;
+        if v11.is_nan()
+            || v21.is_nan()
+            || v12.is_nan()
+            || v22.is_nan()
+            || v11 == fill
+            || v21 == fill
+            || v12 == fill
+            || v22 == fill
+        {
+            // If any corner is missing, fall back to nearest neighbor
+            let col = self.wrap_col(grid_x.round() as usize);
+            let row = grid_y.round() as usize;
+            if col >= grid_w || row >= grid_h {
+                return Ok(None);
+            }
+            let value = self.read_single_value(col, row).await?;
+            if value.is_nan() || value == fill {
+                return Ok(None);
+            }
+            return Ok(Some(value));
+        }
+
+        if circular {
+            // The same weights, applied to the cells' unit vectors
+            let (dx, dy) = (dx as f64, dy as f64);
+            return Ok(Some(crate::downsample::circular_weighted_mean([
+                (v11, (1.0 - dx) * (1.0 - dy)),
+                (v21, dx * (1.0 - dy)),
+                (v12, (1.0 - dx) * dy),
+                (v22, dx * dy),
+            ])));
+        }
+
+        // Bilinear interpolation
+        let v1 = v11 * (1.0 - dx) + v21 * dx;
+        let v2 = v12 * (1.0 - dx) + v22 * dx;
+        let value = v1 * (1.0 - dy) + v2 * dy;
+
+        Ok(Some(value))
+    }
+
     /// Column `grid_w` (rounded up from the seam) is column 0 again on a grid that wraps.
     fn wrap_col(&self, col: usize) -> usize {
         if col == self.metadata.shape.0 && self.metadata.wraps_longitude() {
@@ -977,95 +1099,12 @@ impl<S: ReadableStorageTraits + Send + Sync + 'static> GridProcessor for ZarrGri
     }
 
     async fn read_point(&self, lon: f64, lat: f64) -> Result<Option<f32>> {
-        let Some((grid_x, grid_y)) = self.point_to_grid(lon, lat) else {
-            return Ok(None);
-        };
-        let grid_bbox = &self.metadata.bbox;
-        let (grid_w, grid_h) = self.metadata.shape;
-
-        // Check if we're very close to an exact grid point (within 1% of cell size)
-        // If so, return the exact grid cell value without interpolation
-        let dx_frac = grid_x - grid_x.floor();
-        let dy_frac = grid_y - grid_y.floor();
-        let snap_threshold = 0.01; // 1% of cell size
-
-        let near_grid_point = (dx_frac < snap_threshold || dx_frac > (1.0 - snap_threshold))
-            && (dy_frac < snap_threshold || dy_frac > (1.0 - snap_threshold));
-
-        if near_grid_point {
-            // Snap to nearest grid point and return exact value
-            let col = self.wrap_col(grid_x.round() as usize);
-            let row = grid_y.round() as usize;
-            if col >= grid_w || row >= grid_h {
-                return Ok(None);
-            }
-            let value = self.read_single_value(col, row).await?;
-            let fill = self.metadata.fill_value;
-            if value.is_nan() || value == fill {
-                return Ok(None);
-            }
-            return Ok(Some(value));
-        }
-
-        // Calculate the four corners for bilinear interpolation
-        let x1 = grid_x.floor() as usize;
-        let y1 = grid_y.floor() as usize;
-
-        // For global grids (like GFS 0-360), wrap x2 around
-        let is_global =
-            self.metadata.wraps_longitude() || grid_bbox.max_lon - grid_bbox.min_lon > 359.0;
-        let x2 = if is_global && x1 + 1 >= grid_w {
-            0 // Wrap to column 0
-        } else {
-            (x1 + 1).min(grid_w - 1)
-        };
-        let y2 = (y1 + 1).min(grid_h - 1);
-
-        if x1 >= grid_w || y1 >= grid_h {
-            return Ok(None);
-        }
-
-        // Calculate interpolation weights
-        let dx = (grid_x - x1 as f64) as f32;
-        let dy = (grid_y - y1 as f64) as f32;
-
-        // Read values at the four corners
-        // We may need to read up to 4 chunks if the point is near chunk boundaries
-        let v11 = self.read_single_value(x1, y1).await?;
-        let v21 = self.read_single_value(x2, y1).await?;
-        let v12 = self.read_single_value(x1, y2).await?;
-        let v22 = self.read_single_value(x2, y2).await?;
-
-        // Check for fill/NaN values
-        let fill = self.metadata.fill_value;
-        if v11.is_nan()
-            || v21.is_nan()
-            || v12.is_nan()
-            || v22.is_nan()
-            || v11 == fill
-            || v21 == fill
-            || v12 == fill
-            || v22 == fill
-        {
-            // If any corner is missing, fall back to nearest neighbor
-            let col = self.wrap_col(grid_x.round() as usize);
-            let row = grid_y.round() as usize;
-            if col >= grid_w || row >= grid_h {
-                return Ok(None);
-            }
-            let value = self.read_single_value(col, row).await?;
-            if value.is_nan() || value == fill {
-                return Ok(None);
-            }
-            return Ok(Some(value));
-        }
-
-        // Bilinear interpolation
-        let v1 = v11 * (1.0 - dx) + v21 * dx;
-        let v2 = v12 * (1.0 - dx) + v22 * dx;
-        let value = v1 * (1.0 - dy) + v2 * dy;
-
-        Ok(Some(value))
+        // A direction in degrees (WDIR, WVDIR, ...) is interpolated on the circle: between a
+        // 350 degree cell and a 10 degree cell the wind is northerly, not the 180 the scalar
+        // blend gives. The dataset's parameter decides, so every caller of `read_point` (EDR
+        // position / trajectory / corridor, WMS GetFeatureInfo) gets it.
+        let circular = crate::downsample::is_direction_parameter(&self.metadata.parameter);
+        self.read_point_interpolated(lon, lat, circular).await
     }
 
     fn metadata(&self) -> &GridMetadata {

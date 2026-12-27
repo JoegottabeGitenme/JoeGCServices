@@ -37,6 +37,19 @@ fn write_zarr_with_data(
     chunk_size: usize,
     bbox: &BoundingBox,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    write_zarr_parameter(path, "TEST_VAR", data, width, height, chunk_size, bbox)
+}
+
+/// As [`write_zarr_with_data`], naming the parameter the array holds.
+fn write_zarr_parameter(
+    path: &std::path::Path,
+    parameter: &str,
+    data: &[f32],
+    width: usize,
+    height: usize,
+    chunk_size: usize,
+    bbox: &BoundingBox,
+) -> Result<(), Box<dyn std::error::Error>> {
     std::fs::create_dir_all(path)?;
     let store = Arc::new(FilesystemStore::new(path)?);
     let array = ArrayBuilder::new(
@@ -48,7 +61,7 @@ fn write_zarr_with_data(
     .attributes({
         let mut attrs = serde_json::Map::new();
         attrs.insert("model".to_string(), serde_json::json!("test"));
-        attrs.insert("parameter".to_string(), serde_json::json!("TEST_VAR"));
+        attrs.insert("parameter".to_string(), serde_json::json!(parameter));
         attrs.insert("level".to_string(), serde_json::json!("surface"));
         attrs.insert("units".to_string(), serde_json::json!("units"));
         attrs.insert(
@@ -163,7 +176,7 @@ async fn bug_region_cells_are_reported_half_a_cell_south_east_of_their_grid_poin
 async fn bug_a_wind_direction_read_between_350_and_010_degrees_is_180() {
     assert!(
         !grid_processor::downsample::is_categorical_parameter("WDIR"),
-        "WDIR takes the bilinear path"
+        "WDIR is not read from the nearest cell"
     );
     let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("verif_met_wdir");
     let _ = std::fs::remove_dir_all(&dir);
@@ -172,8 +185,12 @@ async fn bug_a_wind_direction_read_between_350_and_010_degrees_is_180() {
     let data: Vec<f32> = (0..h)
         .flat_map(|_| (0..w).map(|col| if col % 2 == 0 { 350.0 } else { 10.0 }))
         .collect();
-    write_zarr_with_data(
+    // The grid is a wind direction and says so: the reader picks the interpolation from the
+    // dataset's parameter (the audit's grid was named TEST_VAR, which no reader could know to
+    // be a direction).
+    write_zarr_parameter(
         &dir,
+        "WDIR",
         &data,
         w,
         h,
