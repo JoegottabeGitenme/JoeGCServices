@@ -274,6 +274,43 @@ pub struct Domain {
     pub referencing: Option<Vec<ReferenceSystemConnection>>,
 }
 
+/// CRS84: WGS 84 with axis order longitude, latitude - the order of the `x`, `y` axes.
+const CRS84: &str = "http://www.opengis.net/def/crs/OGC/1.3/CRS84";
+
+/// The reference systems of a domain whose `x` is longitude and `y` latitude.
+///
+/// 21-069r2 9.5.1: "the order of the identifiers MUST match the order of axes in the coordinate
+/// reference system". These domains were tagged `["x","y"]` -> EPSG:4326, whose axis order is
+/// latitude, longitude: a strict client swapped the two. CRS84 is the same datum in lon, lat
+/// order. 9.10: a `t` axis MUST be referenced by a temporal RS and a `z` axis by a spatial CRS;
+/// both were missing from most domains.
+fn lon_lat_referencing(axes: &HashMap<String, Axis>) -> Vec<ReferenceSystemConnection> {
+    let mut referencing = vec![ReferenceSystemConnection {
+        coordinates: vec!["x".to_string(), "y".to_string()],
+        system: ReferenceSystem::geographic(CRS84),
+    }];
+    referencing.extend(t_z_referencing(axes));
+    referencing
+}
+
+/// Reference systems for the `t` and `z` axes that are present.
+fn t_z_referencing(axes: &HashMap<String, Axis>) -> Vec<ReferenceSystemConnection> {
+    let mut referencing = Vec::new();
+    if axes.contains_key("t") {
+        referencing.push(ReferenceSystemConnection {
+            coordinates: vec!["t".to_string()],
+            system: ReferenceSystem::temporal_gregorian(),
+        });
+    }
+    if axes.contains_key("z") {
+        referencing.push(ReferenceSystemConnection {
+            coordinates: vec!["z".to_string()],
+            system: ReferenceSystem::vertical_unspecified(),
+        });
+    }
+    referencing
+}
+
 impl Domain {
     /// Create a point domain.
     pub fn point(x: f64, y: f64, t: Option<String>, z: Option<f64>) -> Self {
@@ -309,10 +346,7 @@ impl Domain {
             );
         }
 
-        let referencing = vec![ReferenceSystemConnection {
-            coordinates: vec!["x".to_string(), "y".to_string()],
-            system: ReferenceSystem::geographic("http://www.opengis.net/def/crs/EPSG/0/4326"),
-        }];
+        let referencing = lon_lat_referencing(&axes);
 
         Self {
             type_: "Domain".to_string(),
@@ -355,16 +389,7 @@ impl Domain {
             },
         );
 
-        let mut referencing = vec![ReferenceSystemConnection {
-            coordinates: vec!["x".to_string(), "y".to_string()],
-            system: ReferenceSystem::geographic("http://www.opengis.net/def/crs/EPSG/0/4326"),
-        }];
-
-        // Add vertical reference system
-        referencing.push(ReferenceSystemConnection {
-            coordinates: vec!["z".to_string()],
-            system: ReferenceSystem::vertical("http://www.opengis.net/def/crs/OGC/0/Unknown"),
-        });
+        let referencing = lon_lat_referencing(&axes);
 
         Self {
             type_: "Domain".to_string(),
@@ -407,16 +432,7 @@ impl Domain {
             );
         }
 
-        let mut referencing = vec![ReferenceSystemConnection {
-            coordinates: vec!["x".to_string(), "y".to_string()],
-            system: ReferenceSystem::geographic("http://www.opengis.net/def/crs/EPSG/0/4326"),
-        }];
-
-        // Add temporal reference system
-        referencing.push(ReferenceSystemConnection {
-            coordinates: vec!["t".to_string()],
-            system: ReferenceSystem::temporal_gregorian(),
-        });
+        let referencing = lon_lat_referencing(&axes);
 
         Self {
             type_: "Domain".to_string(),
@@ -465,10 +481,7 @@ impl Domain {
             );
         }
 
-        let referencing = vec![ReferenceSystemConnection {
-            coordinates: vec!["x".to_string(), "y".to_string()],
-            system: ReferenceSystem::geographic("http://www.opengis.net/def/crs/EPSG/0/4326"),
-        }];
+        let referencing = lon_lat_referencing(&axes);
 
         Self {
             type_: "Domain".to_string(),
@@ -536,10 +549,17 @@ impl Domain {
         }
 
         // Use appropriate reference system for the output CRS
-        let referencing = vec![ReferenceSystemConnection {
-            coordinates: vec!["x".to_string(), "y".to_string()],
+        // 9.5.1: the identifiers are in the CRS's own axis order. EPSG:4326 is latitude,
+        // longitude, and x holds the longitudes, so it is ["y", "x"] there.
+        let horizontal = match output_crs {
+            crate::crs::OutputCrs::Epsg4326 => vec!["y".to_string(), "x".to_string()],
+            _ => vec!["x".to_string(), "y".to_string()],
+        };
+        let mut referencing = vec![ReferenceSystemConnection {
+            coordinates: horizontal,
             system: ReferenceSystem::from_output_crs(output_crs),
         }];
+        referencing.extend(t_z_referencing(&axes));
 
         Self {
             type_: "Domain".to_string(),
@@ -627,7 +647,7 @@ impl Domain {
         // Build referencing - reference the coordinates within the composite
         let mut referencing = vec![ReferenceSystemConnection {
             coordinates: vec!["x".to_string(), "y".to_string()],
-            system: ReferenceSystem::geographic("http://www.opengis.net/def/crs/EPSG/0/4326"),
+            system: ReferenceSystem::geographic(CRS84),
         }];
 
         if has_t {
@@ -640,7 +660,7 @@ impl Domain {
         if has_z {
             referencing.push(ReferenceSystemConnection {
                 coordinates: vec!["z".to_string()],
-                system: ReferenceSystem::vertical("http://www.opengis.net/def/crs/OGC/0/Unknown"),
+                system: ReferenceSystem::vertical_unspecified(),
             });
         }
 
@@ -901,6 +921,13 @@ impl ReferenceSystem {
             id: Some(id.to_string()),
             cs: None,
         }
+    }
+
+    /// A vertical CRS that says only that the axis is vertical. The domain constructors do not
+    /// know whether a level is a pressure or a height; this replaces the made-up identifier
+    /// `.../def/crs/OGC/0/Unknown`, which resolves to nothing.
+    pub fn vertical_unspecified() -> Self {
+        ReferenceSystem::Vertical { id: None, cs: None }
     }
 
     /// Create a vertical CRS with coordinate system details.
