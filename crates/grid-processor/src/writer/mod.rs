@@ -5,4 +5,7 @@
 
 mod zarr_writer;
 
-pub use zarr_writer::{MultiscaleWriteResult, ZarrMetadata, ZarrWriteResult, ZarrWriter};
+pub use zarr_writer::{
+    new_write_id, MultiscaleWriteResult, ZarrMetadata, ZarrWriteResult, ZarrWriter,
+    WRITE_ID_ATTRIBUTE,
+};

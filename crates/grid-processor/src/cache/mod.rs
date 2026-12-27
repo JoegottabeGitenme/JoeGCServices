@@ -2,4 +2,4 @@
 
 mod chunk_cache;
 
-pub use chunk_cache::{hash_path, ChunkCache, ChunkKey};
+pub use chunk_cache::{dataset_cache_key, dataset_version, hash_path, ChunkCache, ChunkKey};

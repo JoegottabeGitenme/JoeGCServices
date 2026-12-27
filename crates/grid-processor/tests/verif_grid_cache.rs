@@ -131,6 +131,27 @@ async fn verif_FAILS_a_dataset_replaced_at_the_same_path_is_read_fresh_not_from_
     );
 }
 
+/// What the fix rests on: two writes of the very same grid to the same path are told apart by
+/// the array metadata (the writer's `write_id`), and one stored array always has one version.
+#[test]
+fn verif_each_write_of_a_grid_has_its_own_version() {
+    use grid_processor::cache::dataset_version;
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(FilesystemStore::new(dir.path()).unwrap());
+    let version = || {
+        dataset_version(
+            zarrs::array::Array::open(store.clone(), "/g.zarr")
+                .unwrap()
+                .metadata(),
+        )
+    };
+    write_grid(store.clone(), "/g.zarr", 20, 12, 8, 5.0);
+    let first = version();
+    assert_eq!(first, version(), "re-reading the same array");
+    write_grid(store.clone(), "/g.zarr", 20, 12, 8, 5.0);
+    assert_ne!(first, version(), "the same grid written again");
+}
+
 // ---------------------------------------------------------------------------------------------
 // F-GRID-02
 // ---------------------------------------------------------------------------------------------

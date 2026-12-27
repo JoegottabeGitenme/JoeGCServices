@@ -142,6 +142,39 @@ pub fn hash_path(path: &str) -> u64 {
     hasher.finish()
 }
 
+/// The version of a stored array: a hash of its metadata document (`zarr.json`).
+///
+/// The writers stamp every write with a unique `write_id` attribute and store the metadata
+/// after the data, so this changes exactly when the array at a path has been replaced. Arrays
+/// written before the attribute existed still get a stable version (it changes when a
+/// replacement is written by a current writer).
+pub fn dataset_version(metadata: &zarrs::metadata::ArrayMetadata) -> u64 {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+
+    let mut hasher = DefaultHasher::new();
+    // serde_json maps are ordered, so equal documents serialize to equal bytes
+    serde_json::to_vec(metadata)
+        .unwrap_or_default()
+        .hash(&mut hasher);
+    hasher.finish()
+}
+
+/// First component of a [`ChunkKey`]: the dataset's path AND the version of the array stored
+/// there. A path alone is not enough: re-ingesting a dataset overwrites the objects in place
+/// (same model, run, parameter, level => same path), and chunks cached from the replaced array
+/// would keep being served. Entries of a replaced version are never asked for again and leave
+/// through the LRU.
+pub fn dataset_cache_key(path: &str, version: u64) -> u64 {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+
+    let mut hasher = DefaultHasher::new();
+    path.hash(&mut hasher);
+    version.hash(&mut hasher);
+    hasher.finish()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

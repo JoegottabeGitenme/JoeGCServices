@@ -9,7 +9,7 @@ use zarrs::array::Array;
 use zarrs::array_subset::ArraySubset;
 use zarrs::storage::ReadableStorageTraits;
 
-use crate::cache::{hash_path, ChunkCache};
+use crate::cache::{dataset_cache_key, dataset_version, ChunkCache};
 use crate::config::GridProcessorConfig;
 use crate::error::{GridProcessorError, Result};
 use crate::projection::NativeGrid;
@@ -44,7 +44,8 @@ pub struct ZarrGridProcessor<S: ReadableStorageTraits> {
     array: Arc<Array<S>>,
     /// Storage path (for cache key generation).
     path: String,
-    /// Hash of the path for efficient cache keys.
+    /// Hash of the path and of the version of the array stored there, for cache keys: a
+    /// dataset replaced at the same path gets new keys (see `dataset_cache_key`).
     path_hash: u64,
     /// Grid metadata extracted from Zarr attributes.
     metadata: GridMetadata,
@@ -92,7 +93,7 @@ impl<S: ReadableStorageTraits + Send + Sync + 'static> ZarrGridProcessor<S> {
             config.chunk_cache_size_bytes(),
         )));
 
-        let path_hash = hash_path(path);
+        let path_hash = dataset_cache_key(path, dataset_version(array.metadata()));
 
         let native = NativeGrid::for_model(&metadata.model, metadata.projection);
         Ok(Self {
@@ -156,7 +157,7 @@ impl<S: ReadableStorageTraits + Send + Sync + 'static> ZarrGridProcessor<S> {
             }
         };
 
-        let path_hash = hash_path(path);
+        let path_hash = dataset_cache_key(path, dataset_version(array.metadata()));
 
         debug!(
             path = %path,
