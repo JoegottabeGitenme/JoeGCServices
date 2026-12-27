@@ -1,7 +1,6 @@
 //! LRU cache for decompressed grid chunks.
 
 use lru::LruCache;
-use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::types::CacheStats;
@@ -22,12 +21,11 @@ pub struct ChunkCache {
 impl ChunkCache {
     /// Create a new chunk cache with the given memory limit in bytes.
     pub fn new(memory_limit: usize) -> Self {
-        // Estimate max entries assuming ~1MB per chunk (512×512×4 bytes)
-        let chunk_size_estimate = 512 * 512 * 4;
-        let max_entries = (memory_limit / chunk_size_estimate).max(16);
-
         Self {
-            cache: LruCache::new(NonZeroUsize::new(max_entries).unwrap()),
+            // Bytes are the bound, not entries: chunks come in every size (edge chunks, small
+            // overview levels), and an entry cap made the LRU drop entries behind the memory
+            // accounting's back.
+            cache: LruCache::unbounded(),
             memory_limit,
             current_memory: 0,
             hits: AtomicU64::new(0),
@@ -57,24 +55,38 @@ impl ChunkCache {
     /// Insert a chunk into the cache.
     ///
     /// If the cache is at capacity, the least recently used entries
-    /// will be evicted to make room.
+    /// will be evicted to make room. Inserting a key that is already cached replaces its
+    /// value (and its share of the memory accounting).
     pub fn insert(&mut self, key: ChunkKey, data: Vec<f32>) {
-        let data_size = data.len() * std::mem::size_of::<f32>();
+        let data_size = Self::size_of(&data);
+
+        // The entry being replaced no longer counts (concurrent misses of one chunk each insert
+        // it; without this every duplicate left its bytes accounted for good).
+        if let Some(replaced) = self.cache.pop(&key) {
+            self.current_memory = self.current_memory.saturating_sub(Self::size_of(&replaced));
+        }
+
+        // Only insert if the data fits at all; do not empty the cache for a chunk that cannot
+        if data_size > self.memory_limit {
+            return;
+        }
 
         // Evict if necessary to make room
-        while self.current_memory + data_size > self.memory_limit && !self.cache.is_empty() {
-            if let Some((_, evicted)) = self.cache.pop_lru() {
-                let evicted_size = evicted.len() * std::mem::size_of::<f32>();
-                self.current_memory = self.current_memory.saturating_sub(evicted_size);
-                self.evictions.fetch_add(1, Ordering::Relaxed);
-            }
+        while self.current_memory + data_size > self.memory_limit {
+            let Some((_, evicted)) = self.cache.pop_lru() else {
+                break;
+            };
+            self.current_memory = self.current_memory.saturating_sub(Self::size_of(&evicted));
+            self.evictions.fetch_add(1, Ordering::Relaxed);
         }
 
-        // Only insert if the data fits (or cache was empty)
-        if data_size <= self.memory_limit {
-            self.cache.put(key, data);
-            self.current_memory += data_size;
-        }
+        self.cache.put(key, data);
+        self.current_memory += data_size;
+    }
+
+    /// Bytes a cached chunk is accounted as.
+    fn size_of(data: &[f32]) -> usize {
+        std::mem::size_of_val(data)
     }
 
     /// Get cache statistics.
@@ -265,6 +277,36 @@ mod tests {
         let evicted = cache.evict_to_target(before / 2);
         assert!(evicted > 0);
         assert!(cache.memory_usage() <= before / 2);
+    }
+
+    /// The accounting is exactly what is held, whatever the mix of sizes, duplicate keys and
+    /// evictions.
+    #[test]
+    fn memory_usage_is_the_sum_of_what_is_cached() {
+        let mut cache = ChunkCache::new(4096);
+        let mut held: std::collections::HashMap<ChunkKey, usize> = Default::default();
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = |n: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % n
+        };
+        for _ in 0..2000 {
+            let key = (next(3), next(12) as usize, 0);
+            let cells = 1 + next(300) as usize;
+            cache.insert(key, vec![0.0; cells]);
+            held.insert(key, cells * 4);
+            held.retain(|k, _| cache.contains(k));
+            assert_eq!(cache.memory_usage(), held.values().sum::<usize>());
+            assert_eq!(cache.len(), held.len());
+            assert!(cache.memory_usage() <= cache.memory_limit());
+        }
+        // a chunk larger than the whole budget is not cached and does not empty the cache
+        let before = cache.len();
+        cache.insert((9, 9, 9), vec![0.0; 2000]);
+        assert!(!cache.contains(&(9, 9, 9)));
+        assert_eq!(cache.len(), before);
     }
 
     #[test]
