@@ -373,3 +373,64 @@ fn all_levels_are_generated_and_tagged() {
     levels.dedup();
     assert_eq!(levels, vec![5.5, 10.5, 15.5]);
 }
+
+/// WX-015: a label is sized from the glyphs that are drawn (characters, not UTF-8
+/// bytes) and is never cut by the image edge. In a 256 px tile the full
+/// "26\u{b0}C (Tropical cyclone threshold)" (242 px) would span the whole tile, so its
+/// short form "26\u{b0}C" is drawn, completely inside the tile.
+#[test]
+fn long_special_label_falls_back_to_its_short_form_inside_the_tile() {
+    let (w, h) = (256usize, 256usize);
+    let cfg = ContourConfig {
+        levels: vec![100.5],
+        line_width: 1.0,
+        line_color: [0, 0, 0, 255],
+        smoothing_passes: 0,
+        labels_enabled: true,
+        label_font_size: 10.0,
+        label_spacing: 200.0,
+        label_unit_offset: 0.0,
+        special_levels: vec![SpecialLevelConfig {
+            level: 100.5,
+            line_color: None,
+            line_width: None,
+            label: Some("26\u{b0}C (Tropical cyclone threshold)".to_string()),
+        }],
+    };
+    let px = render_contours(&field(w, h, |_, y| y), w, h, &cfg);
+    if let Ok(dir) = std::env::var("WX_DUMP_DIR") {
+        let png = renderer::png::create_png(&px, w, h).unwrap();
+        std::fs::write(format!("{dir}/label_short.png"), png).unwrap();
+        let wide = render_contours(&field(512, h, |_, y| y), 512, h, &cfg);
+        let png = renderer::png::create_png(&wide, 512, h).unwrap();
+        std::fs::write(format!("{dir}/label_full.png"), png).unwrap();
+    }
+    // columns holding label-box (white) pixels, away from the black line itself
+    let mut cols = Vec::new();
+    for x in 0..w {
+        let boxed = (85..118).filter(|y| !(99..=102).contains(y)).any(|y| {
+            let p = &px[(y * w + x) * 4..(y * w + x) * 4 + 4];
+            p[3] > 150 && p[0] > 200 && p[1] > 200 && p[2] > 200
+        });
+        if boxed {
+            cols.push(x);
+        }
+    }
+    assert!(!cols.is_empty(), "a label is drawn");
+    let (lo, hi) = (cols[0], *cols.last().unwrap());
+    let box_w = hi - lo + 1;
+    // 4 glyphs x 7.2 px + padding = 33 px (it was 34 bytes x 7 px = 241 px)
+    assert!(
+        (28..=40).contains(&box_w),
+        "label box is {box_w} px wide (columns {lo}..={hi}); the short form is about 33 px"
+    );
+    assert!(
+        lo > 2 && hi < w - 3,
+        "label box {lo}..={hi} touches the tile edge"
+    );
+    let centre = (lo + hi) as f32 / 2.0;
+    assert!(
+        (centre - 128.0).abs() < 2.0,
+        "label centred on the line middle, got {centre}"
+    );
+}

@@ -531,6 +531,61 @@ struct LabelPosition {
     angle: f32, // Rotation angle in radians
     text: String,
     level: f32,
+    /// Half the width of the label box (pixels), for overlap tests
+    half_width: f32,
+}
+
+/// Label font: DejaVu Sans Mono, shipped with the crate.
+fn label_font() -> Option<&'static rusttype::Font<'static>> {
+    static FONT: std::sync::OnceLock<Option<rusttype::Font<'static>>> = std::sync::OnceLock::new();
+    FONT.get_or_init(|| {
+        rusttype::Font::try_from_bytes(include_bytes!("../assets/DejaVuSansMono.ttf") as &[u8])
+    })
+    .as_ref()
+}
+
+/// rusttype scale for a label "font size". The scale is the ascent-to-descent height
+/// (1.164 em for DejaVu); 1.4 x font size gives an em of 1.2 x font size, i.e.
+/// capitals and digits about 0.875 x font size tall and 0.72 x font size wide.
+fn label_scale(font_size: f32) -> rusttype::Scale {
+    rusttype::Scale::uniform(font_size * 1.4)
+}
+
+/// Distance from the vertical centre of the label box down to the text baseline
+/// (half the cap height of the label font at `label_scale`).
+fn label_baseline_offset(font_size: f32) -> f32 {
+    font_size * 0.44
+}
+
+/// Advance width of `text` in pixels: the sum of the glyph advances, counted per
+/// character (not per UTF-8 byte: "26°C" is four glyphs).
+fn label_text_width(text: &str, font_size: f32) -> f32 {
+    match label_font() {
+        Some(font) => {
+            let scale = label_scale(font_size);
+            text.chars()
+                .map(|ch| font.glyph(ch).scaled(scale).h_metrics().advance_width)
+                .sum()
+        }
+        None => text.chars().count() as f32 * font_size * 0.72,
+    }
+}
+
+/// Half extents (along the text, across the text) of the label box for `text`.
+fn label_half_extents(text: &str, font_size: f32) -> (f32, f32) {
+    let padding = font_size * 0.2;
+    (
+        label_text_width(text, font_size) / 2.0 + padding,
+        font_size / 2.0 + padding,
+    )
+}
+
+/// Short form of a special-level label: the part before an explanatory parenthesis
+/// ("26°C (Tropical cyclone threshold)" -> "26°C"). Used where the full text does
+/// not fit on the canvas (a 256 px tile cannot hold a 280 px label).
+fn short_label(text: &str) -> Option<&str> {
+    let short = text.split('(').next()?.trim_end();
+    (!short.is_empty() && short.len() < text.len()).then_some(short)
 }
 
 /// Calculate the total length of a contour
@@ -557,8 +612,13 @@ fn collect_label_positions(
         return; // Contour too short for labels
     }
 
-    let label_text = config.get_level_label(contour.level);
-    let margin = config.label_font_size * 2.0; // Keep labels away from edges
+    // Candidate texts, longest first: the full label, then its short form.
+    let full_text = config.get_level_label(contour.level);
+    let mut candidates: Vec<(&str, f32, f32)> = Vec::with_capacity(2);
+    for text in std::iter::once(full_text.as_str()).chain(short_label(&full_text)) {
+        let (half_w, half_h) = label_half_extents(text, config.label_font_size);
+        candidates.push((text, half_w, half_h));
+    }
 
     // Calculate how many labels to place
     let num_labels = ((total_length / config.label_spacing).floor() as usize).max(1);
@@ -588,27 +648,43 @@ fn collect_label_positions(
             let x = p1.x + t * dx + SAMPLE_TO_PIXEL_OFFSET;
             let y = p1.y + t * dy + SAMPLE_TO_PIXEL_OFFSET;
 
-            // Check if position is within bounds (with margin)
-            if x > margin
-                && x < (width as f32 - margin)
-                && y > margin
-                && y < (height as f32 - margin)
-            {
-                // Calculate angle from segment direction
-                let angle = dy.atan2(dx);
+            // Calculate angle from segment direction
+            let angle = dy.atan2(dx);
 
-                // Flip angle if text would be upside down
-                let angle = if angle.abs() > std::f32::consts::FRAC_PI_2 {
-                    angle + std::f32::consts::PI
-                } else {
-                    angle
-                };
+            // Flip angle if text would be upside down
+            let angle = if angle.abs() > std::f32::consts::FRAC_PI_2 {
+                angle + std::f32::consts::PI
+            } else {
+                angle
+            };
 
+            // The whole (rotated) label box must lie on the canvas, so that a label
+            // is never cut by the image edge. Take the longest text that fits.
+            // A text that has a shorter form is also limited to half the longer
+            // image side, so that an explanatory label does not span a whole tile.
+            let (cos_a, sin_a) = (angle.cos().abs(), angle.sin().abs());
+            let max_long_width = width.max(height) as f32 * 0.5;
+            let last = candidates.len() - 1;
+            let fitting = candidates
+                .iter()
+                .enumerate()
+                .find(|(i, (_, half_w, half_h))| {
+                    let ext_x = cos_a * half_w + sin_a * half_h + 1.0;
+                    let ext_y = sin_a * half_w + cos_a * half_h + 1.0;
+                    (*i == last || 2.0 * half_w <= max_long_width)
+                        && x - ext_x >= 0.0
+                        && x + ext_x <= width as f32
+                        && y - ext_y >= 0.0
+                        && y + ext_y <= height as f32
+                });
+
+            if let Some((_, &(text, half_w, _))) = fitting {
                 // Check for overlap with existing labels
                 let min_distance = config.label_font_size * 4.0;
                 let has_overlap = positions.iter().any(|pos| {
                     let dist_sq = (pos.x - x).powi(2) + (pos.y - y).powi(2);
-                    dist_sq < min_distance * min_distance
+                    let limit = min_distance.max(half_w + pos.half_width);
+                    dist_sq < limit * limit
                 });
 
                 if !has_overlap {
@@ -616,8 +692,9 @@ fn collect_label_positions(
                         x,
                         y,
                         angle,
-                        text: label_text.clone(),
+                        text: text.to_string(),
                         level: contour.level,
+                        half_width: half_w,
                     });
                 }
             }
@@ -636,9 +713,6 @@ fn draw_labels(
     positions: &[LabelPosition],
     config: &ContourConfig,
 ) {
-    // Use simple bitmap font rendering for labels
-    // Each character is rendered as a small filled rectangle pattern
-
     for pos in positions {
         let color = config.get_level_color(pos.level);
         draw_text_label(
@@ -653,7 +727,45 @@ fn draw_labels(
     }
 }
 
-/// Draw a text label at the given position with rotation
+/// Feeds a glyph outline (pixels, y down, relative to the glyph origin) into a
+/// tiny-skia path at a pen position.
+struct GlyphPath<'a> {
+    path: &'a mut tiny_skia::PathBuilder,
+    dx: f32,
+    dy: f32,
+}
+
+impl rusttype::OutlineBuilder for GlyphPath<'_> {
+    fn move_to(&mut self, x: f32, y: f32) {
+        self.path.move_to(x + self.dx, y + self.dy);
+    }
+    fn line_to(&mut self, x: f32, y: f32) {
+        self.path.line_to(x + self.dx, y + self.dy);
+    }
+    fn quad_to(&mut self, x1: f32, y1: f32, x: f32, y: f32) {
+        self.path
+            .quad_to(x1 + self.dx, y1 + self.dy, x + self.dx, y + self.dy);
+    }
+    fn curve_to(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, x: f32, y: f32) {
+        self.path.cubic_to(
+            x1 + self.dx,
+            y1 + self.dy,
+            x2 + self.dx,
+            y2 + self.dy,
+            x + self.dx,
+            y + self.dy,
+        );
+    }
+    fn close(&mut self) {
+        self.path.close();
+    }
+}
+
+/// Draw a text label centred on the given position, rotated by `angle`.
+///
+/// The text is set in the shipped TrueType font, so every character of a label is
+/// drawn (units, degree sign, words), and the background box is sized from the
+/// advance widths of the glyphs that are actually drawn.
 fn draw_text_label(
     pixmap: &mut tiny_skia::Pixmap,
     x: f32,
@@ -665,203 +777,61 @@ fn draw_text_label(
 ) {
     use tiny_skia::*;
 
-    // Character width and height based on font size
-    let char_width = font_size * 0.6;
-    let char_height = font_size;
-    let char_spacing = font_size * 0.1;
+    let text_width = label_text_width(text, font_size);
+    let (half_w, half_h) = label_half_extents(text, font_size);
 
-    // Calculate total text width
-    let text_width = text.len() as f32 * (char_width + char_spacing) - char_spacing;
+    // Label-local coordinates (origin at the label centre, x along the text) ->
+    // canvas. Positive angles turn clockwise on screen (y down), like atan2(dy, dx).
+    let to_canvas = Transform::from_rotate(angle.to_degrees()).post_translate(x, y);
 
-    // Draw background (white with some transparency) for readability
-    let bg_padding = font_size * 0.2;
-    let bg_width = text_width + bg_padding * 2.0;
-    let bg_height = char_height + bg_padding * 2.0;
-
-    // Create background rectangle
-    let cos_a = angle.cos();
-    let sin_a = angle.sin();
-
-    // Background paint
+    // Background (white with some transparency) for readability
     let mut bg_paint = Paint::default();
     bg_paint.set_color_rgba8(255, 255, 255, 220);
     bg_paint.anti_alias = true;
 
-    // Draw rotated background rectangle
-    let half_w = bg_width / 2.0;
-    let half_h = bg_height / 2.0;
-
-    // Rectangle corners relative to center
-    let corners = [
-        (-half_w, -half_h),
-        (half_w, -half_h),
-        (half_w, half_h),
-        (-half_w, half_h),
-    ];
-
-    // Rotate and translate corners
     let mut pb = PathBuilder::new();
-    for (i, (cx, cy)) in corners.iter().enumerate() {
-        let rx = cx * cos_a - cy * sin_a + x;
-        let ry = cx * sin_a + cy * cos_a + y;
-        if i == 0 {
-            pb.move_to(rx, ry);
-        } else {
-            pb.line_to(rx, ry);
-        }
-    }
+    pb.move_to(-half_w, -half_h);
+    pb.line_to(half_w, -half_h);
+    pb.line_to(half_w, half_h);
+    pb.line_to(-half_w, half_h);
     pb.close();
-
     if let Some(path) = pb.finish() {
-        pixmap.fill_path(
-            &path,
-            &bg_paint,
-            FillRule::Winding,
-            Transform::identity(),
-            None,
-        );
+        pixmap.fill_path(&path, &bg_paint, FillRule::Winding, to_canvas, None);
     }
 
-    // Text paint
+    let Some(font) = label_font() else {
+        return;
+    };
+
+    // Glyph outlines along the baseline
+    let scale = label_scale(font_size);
+    let baseline = label_baseline_offset(font_size);
+    let mut glyphs = PathBuilder::new();
+    let mut pen_x = -text_width / 2.0;
+    for ch in text.chars() {
+        let glyph = font.glyph(ch).scaled(scale);
+        let advance = glyph.h_metrics().advance_width;
+        glyph.build_outline(&mut GlyphPath {
+            path: &mut glyphs,
+            dx: pen_x,
+            dy: baseline,
+        });
+        pen_x += advance;
+    }
+
     let mut text_paint = Paint::default();
     text_paint.set_color_rgba8(color[0], color[1], color[2], color[3]);
     text_paint.anti_alias = true;
 
-    // Draw each character using simple shapes
-    let start_x = -text_width / 2.0;
-
-    for (i, ch) in text.chars().enumerate() {
-        let char_x = start_x + i as f32 * (char_width + char_spacing) + char_width / 2.0;
-        let char_y = 0.0;
-
-        // Rotate character position
-        let rx = char_x * cos_a - char_y * sin_a + x;
-        let ry = char_x * sin_a + char_y * cos_a + y;
-
-        draw_character(
-            pixmap,
-            rx,
-            ry,
-            angle,
-            ch,
-            char_width,
-            char_height,
-            &text_paint,
-        );
-    }
-}
-
-/// Draw a single character as simple geometric shapes
-fn draw_character(
-    pixmap: &mut tiny_skia::Pixmap,
-    x: f32,
-    y: f32,
-    angle: f32,
-    ch: char,
-    width: f32,
-    height: f32,
-    paint: &tiny_skia::Paint,
-) {
-    use tiny_skia::*;
-
-    let cos_a = angle.cos();
-    let sin_a = angle.sin();
-    let half_w = width / 2.0;
-    let half_h = height / 2.0;
-    let stroke_w = width * 0.15;
-
-    let mut stroke = Stroke::default();
-    stroke.width = stroke_w;
-    stroke.line_cap = LineCap::Round;
-    stroke.line_join = LineJoin::Round;
-
-    // Helper to rotate a point around (x, y)
-    let rotate = |px: f32, py: f32| -> (f32, f32) {
-        (px * cos_a - py * sin_a + x, px * sin_a + py * cos_a + y)
-    };
-
-    // Define character shapes (simplified 7-segment style)
-    let segments: Vec<((f32, f32), (f32, f32))> = match ch {
-        '0' => vec![
-            ((-half_w, -half_h), (half_w, -half_h)), // top
-            ((half_w, -half_h), (half_w, half_h)),   // right
-            ((half_w, half_h), (-half_w, half_h)),   // bottom
-            ((-half_w, half_h), (-half_w, -half_h)), // left
-        ],
-        '1' => vec![
-            ((0.0, -half_h), (0.0, half_h)), // center vertical
-        ],
-        '2' => vec![
-            ((-half_w, -half_h), (half_w, -half_h)), // top
-            ((half_w, -half_h), (half_w, 0.0)),      // top right
-            ((half_w, 0.0), (-half_w, 0.0)),         // middle
-            ((-half_w, 0.0), (-half_w, half_h)),     // bottom left
-            ((-half_w, half_h), (half_w, half_h)),   // bottom
-        ],
-        '3' => vec![
-            ((-half_w, -half_h), (half_w, -half_h)), // top
-            ((half_w, -half_h), (half_w, half_h)),   // right
-            ((half_w, half_h), (-half_w, half_h)),   // bottom
-            ((-half_w, 0.0), (half_w, 0.0)),         // middle
-        ],
-        '4' => vec![
-            ((-half_w, -half_h), (-half_w, 0.0)),  // top left
-            ((-half_w, 0.0), (half_w, 0.0)),       // middle
-            ((half_w, -half_h), (half_w, half_h)), // right
-        ],
-        '5' => vec![
-            ((half_w, -half_h), (-half_w, -half_h)), // top
-            ((-half_w, -half_h), (-half_w, 0.0)),    // top left
-            ((-half_w, 0.0), (half_w, 0.0)),         // middle
-            ((half_w, 0.0), (half_w, half_h)),       // bottom right
-            ((half_w, half_h), (-half_w, half_h)),   // bottom
-        ],
-        '6' => vec![
-            ((half_w, -half_h), (-half_w, -half_h)), // top
-            ((-half_w, -half_h), (-half_w, half_h)), // left
-            ((-half_w, half_h), (half_w, half_h)),   // bottom
-            ((half_w, half_h), (half_w, 0.0)),       // bottom right
-            ((half_w, 0.0), (-half_w, 0.0)),         // middle
-        ],
-        '7' => vec![
-            ((-half_w, -half_h), (half_w, -half_h)), // top
-            ((half_w, -half_h), (0.0, half_h)),      // diagonal
-        ],
-        '8' => vec![
-            ((-half_w, -half_h), (half_w, -half_h)), // top
-            ((half_w, -half_h), (half_w, half_h)),   // right
-            ((half_w, half_h), (-half_w, half_h)),   // bottom
-            ((-half_w, half_h), (-half_w, -half_h)), // left
-            ((-half_w, 0.0), (half_w, 0.0)),         // middle
-        ],
-        '9' => vec![
-            ((-half_w, 0.0), (half_w, 0.0)),         // middle
-            ((half_w, 0.0), (half_w, -half_h)),      // top right
-            ((half_w, -half_h), (-half_w, -half_h)), // top
-            ((-half_w, -half_h), (-half_w, 0.0)),    // top left
-            ((half_w, 0.0), (half_w, half_h)),       // bottom right
-        ],
-        '-' => vec![
-            ((-half_w, 0.0), (half_w, 0.0)), // middle
-        ],
-        '.' => vec![
-            ((0.0, half_h * 0.7), (0.0, half_h * 0.8)), // dot (small line)
-        ],
-        _ => vec![], // Unknown character - skip
-    };
-
-    // Draw each segment
-    for ((x1, y1), (x2, y2)) in segments {
-        let (rx1, ry1) = rotate(x1, y1);
-        let (rx2, ry2) = rotate(x2, y2);
-
-        let mut pb = PathBuilder::new();
-        pb.move_to(rx1, ry1);
-        pb.line_to(rx2, ry2);
-
-        if let Some(path) = pb.finish() {
-            pixmap.stroke_path(&path, paint, &stroke, Transform::identity(), None);
-        }
+    if let Some(path) = glyphs.finish() {
+        pixmap.fill_path(&path, &text_paint, FillRule::Winding, to_canvas, None);
+        // A hairline outline keeps the thin stems of small text legible on a map.
+        let stroke = Stroke {
+            width: font_size * 0.04,
+            line_join: LineJoin::Round,
+            ..Stroke::default()
+        };
+        pixmap.stroke_path(&path, &text_paint, &stroke, to_canvas, None);
     }
 }
 
