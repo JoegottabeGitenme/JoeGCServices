@@ -3,6 +3,7 @@
 use bytes::Bytes;
 use object_store::{aws::AmazonS3Builder, path::Path, ObjectStore};
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use tracing::{debug, instrument};
 
@@ -53,6 +54,8 @@ const DELETE_BATCH_KEYS: usize = 100;
 pub struct ObjectStorage {
     store: Arc<dyn ObjectStore>,
     bucket: String,
+    /// Writes that returned an error since this client was created (see `put_failure_count`).
+    put_failures: AtomicU64,
 }
 
 impl ObjectStorage {
@@ -76,6 +79,7 @@ impl ObjectStorage {
         Ok(Self {
             store: Arc::new(store),
             bucket: config.bucket.clone(),
+            put_failures: AtomicU64::new(0),
         })
     }
 
@@ -84,7 +88,17 @@ impl ObjectStorage {
         Self {
             store,
             bucket: bucket.into(),
+            put_failures: AtomicU64::new(0),
         }
+    }
+
+    /// Number of `put` calls that have failed on this client.
+    ///
+    /// Ingestion logs and skips a grid whose upload failed, so its own result cannot tell "the
+    /// file held nothing wanted" from "the object store was down". A caller compares this
+    /// counter before and after an ingest to see the difference.
+    pub fn put_failure_count(&self) -> u64 {
+        self.put_failures.load(Ordering::Relaxed)
     }
 
     /// Write bytes to a path in the bucket.
@@ -93,10 +107,10 @@ impl ObjectStorage {
         let location = Path::from(path);
         debug!(size = data.len(), "Writing object");
 
-        self.store
-            .put(&location, data.into())
-            .await
-            .map_err(|e| WmsError::StorageError(format!("Failed to write {}: {}", path, e)))?;
+        self.store.put(&location, data.into()).await.map_err(|e| {
+            self.put_failures.fetch_add(1, Ordering::Relaxed);
+            WmsError::StorageError(format!("Failed to write {}: {}", path, e))
+        })?;
 
         Ok(())
     }
@@ -463,6 +477,8 @@ mod tests {
     struct FlakyStore {
         inner: InMemory,
         poison: &'static str,
+        /// `put` fails for any key containing this (empty: never).
+        poison_put: &'static str,
         fail_list_after: Option<usize>,
         bulk_delete_sizes: std::sync::Mutex<Vec<usize>>,
     }
@@ -481,6 +497,12 @@ mod tests {
             payload: PutPayload,
             opts: PutOptions,
         ) -> object_store::Result<PutResult> {
+            if !self.poison_put.is_empty() && location.as_ref().contains(self.poison_put) {
+                return Err(object_store::Error::Generic {
+                    store: "FlakyStore",
+                    source: format!("injected put failure for {}", location).into(),
+                });
+            }
             self.inner.put_opts(location, payload, opts).await
         }
 
@@ -761,6 +783,28 @@ mod tests {
         // The prefix is NOT reported as deleted, so the caller keeps its row and retries.
         let remaining = store.inner.list(None).count().await;
         assert_eq!(remaining, 2);
+    }
+
+    #[tokio::test]
+    async fn put_failures_are_counted_and_successes_are_not() {
+        let store = Arc::new(FlakyStore {
+            poison_put: "down/",
+            ..Default::default()
+        });
+        let storage = ObjectStorage::from_store(store, "test-bucket");
+
+        storage.put("ok/a", Bytes::from_static(b"x")).await.unwrap();
+        assert_eq!(storage.put_failure_count(), 0);
+
+        assert!(storage
+            .put("down/a", Bytes::from_static(b"x"))
+            .await
+            .is_err());
+        assert!(storage
+            .put("down/b", Bytes::from_static(b"x"))
+            .await
+            .is_err());
+        assert_eq!(storage.put_failure_count(), 2);
     }
 
     #[test]

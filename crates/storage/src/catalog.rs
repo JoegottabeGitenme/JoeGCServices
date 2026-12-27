@@ -3,6 +3,8 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::{postgres::PgPoolOptions, FromRow, PgPool};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use uuid::Uuid;
 
 use wms_common::{BoundingBox, LayerId, WmsError, WmsResult};
@@ -16,6 +18,9 @@ use wms_common::{BoundingBox, LayerId, WmsError, WmsResult};
 #[derive(Clone)]
 pub struct Catalog {
     pool: PgPool,
+    /// `register_dataset` calls that returned an error, shared by all clones (see
+    /// `register_failure_count`).
+    register_failures: Arc<AtomicU64>,
 }
 
 impl Catalog {
@@ -35,7 +40,19 @@ impl Catalog {
             .await
             .map_err(|e| WmsError::DatabaseError(format!("Connection failed: {}", e)))?;
 
-        Ok(Self { pool })
+        Ok(Self {
+            pool,
+            register_failures: Arc::new(AtomicU64::new(0)),
+        })
+    }
+
+    /// Number of `register_dataset` calls that have failed on this catalog (all clones).
+    ///
+    /// Ingestion logs and skips a dataset it could not register, so a caller compares this
+    /// counter before and after an ingest to tell a catalog outage from a file that held
+    /// nothing wanted.
+    pub fn register_failure_count(&self) -> u64 {
+        self.register_failures.load(Ordering::Relaxed)
     }
 
     /// Run database migrations for gridded datasets.
@@ -351,7 +368,10 @@ impl Catalog {
         .bind(entry.forecast_minute as i16)
         .execute(&self.pool)
         .await
-        .map_err(|e| WmsError::DatabaseError(format!("Insert failed: {}", e)))?;
+        .map_err(|e| {
+            self.register_failures.fetch_add(1, Ordering::Relaxed);
+            WmsError::DatabaseError(format!("Insert failed: {}", e))
+        })?;
 
         Ok(id)
     }
