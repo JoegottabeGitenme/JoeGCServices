@@ -10,6 +10,7 @@ use serde::Deserialize;
 use crate::layer_config::LayerConfigRegistry;
 use crate::model_config::ModelDimensionRegistry;
 use std::collections::HashMap;
+use wms_protocol::xml_escape;
 
 // ============================================================================
 // GetCapabilities layer filter (shared by WMS and WMTS)
@@ -117,7 +118,12 @@ pub(crate) struct CapabilitiesDoc {
 // Exception Helpers
 // ============================================================================
 
-/// Generate a WMS-formatted exception response per OGC WMS 1.3.0 spec
+/// Generate a WMS-formatted exception response per OGC WMS 1.3.0 spec.
+///
+/// `code` and `msg` are escaped here, in the one place every WMS exception goes
+/// through: the messages routinely quote request values (LAYERS, CRS, FORMAT,
+/// REQUEST, ...), and the body is `text/xml`, so unescaped text would both break
+/// the document and let a request inject live markup (e.g. an XHTML `<script>`).
 pub fn wms_exception(code: &str, msg: &str, status: StatusCode) -> Response {
     // OGC WMS 1.3.0 exception format with proper namespace declarations
     let xml = format!(
@@ -125,12 +131,14 @@ pub fn wms_exception(code: &str, msg: &str, status: StatusCode) -> Response {
 <ServiceExceptionReport version="1.3.0" xmlns="http://www.opengis.net/ogc" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://www.opengis.net/ogc http://schemas.opengis.net/wms/1.3.0/exceptions_1_3_0.xsd">
 <ServiceException code="{}">{}</ServiceException>
 </ServiceExceptionReport>"#,
-        code, msg
+        xml_escape(code),
+        xml_escape(msg)
     );
     Response::builder()
         .status(status)
         // WMS 1.3.0 spec requires text/xml for exceptions
         .header(header::CONTENT_TYPE, "text/xml")
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
         .body(xml.into())
         .unwrap()
 }
@@ -150,7 +158,7 @@ pub fn wmts_exception_with_locator(
     status: StatusCode,
 ) -> Response {
     let locator_attr = locator
-        .map(|l| format!(r#" locator="{}""#, l))
+        .map(|l| format!(r#" locator="{}""#, xml_escape(l)))
         .unwrap_or_default();
     let xml = format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -159,11 +167,14 @@ pub fn wmts_exception_with_locator(
     <ows:ExceptionText>{}</ows:ExceptionText>
   </ows:Exception>
 </ows:ExceptionReport>"#,
-        code, locator_attr, msg
+        xml_escape(code),
+        locator_attr,
+        xml_escape(msg)
     );
     Response::builder()
         .status(status)
         .header(header::CONTENT_TYPE, "application/xml")
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
         .body(xml.into())
         .unwrap()
 }
@@ -356,7 +367,8 @@ pub fn get_styles_xml_from_file(style_file: &str) -> String {
                             .unwrap_or(default_name);
                         xml_parts.push(format!(
                             "<Style><Name>{}</Name><Title>{}</Title></Style>",
-                            default_name, title
+                            xml_escape(default_name),
+                            xml_escape(title)
                         ));
                     }
                 }
@@ -376,7 +388,8 @@ pub fn get_styles_xml_from_file(style_file: &str) -> String {
 
                     xml_parts.push(format!(
                         "<Style><Name>{}</Name><Title>{}</Title></Style>",
-                        name, title
+                        xml_escape(name),
+                        xml_escape(title)
                     ));
                 }
 
@@ -429,7 +442,9 @@ pub fn get_wmts_styles_xml_from_file(style_file: &str) -> String {
                     // ows:Title, ows:Abstract, ows:Keywords, ows:Identifier, LegendURL
                     xml_parts.push(format!(
                         r#"<Style{}><ows:Title>{}</ows:Title><ows:Identifier>{}</ows:Identifier></Style>"#,
-                        default_attr, title, identifier
+                        default_attr,
+                        xml_escape(title),
+                        xml_escape(identifier)
                     ));
                 }
 

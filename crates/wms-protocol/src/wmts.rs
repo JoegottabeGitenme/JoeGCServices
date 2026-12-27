@@ -4,6 +4,7 @@
 // TODO ask claude if this file is used
 use serde::Deserialize;
 
+use crate::xml::xml_escape;
 use wms_common::{BoundingBox, CrsCode, TileCoord, TileMatrixSet, WmsError, WmsResult};
 
 /// WMTS request types.
@@ -406,7 +407,8 @@ impl WmtsCapabilitiesBuilder {
     <ows:ServiceTypeVersion>1.0.0</ows:ServiceTypeVersion>
   </ows:ServiceIdentification>
 "#,
-            self.service_title, self.service_abstract
+            xml_escape(&self.service_title),
+            xml_escape(&self.service_abstract)
         ));
 
         // ServiceProvider (minimal)
@@ -449,7 +451,7 @@ impl WmtsCapabilitiesBuilder {
     </ows:Operation>
   </ows:OperationsMetadata>
 "#,
-            self.service_url
+            xml_escape(&self.service_url)
         ));
 
         // Contents
@@ -462,7 +464,8 @@ impl WmtsCapabilitiesBuilder {
       <ows:Title>{}</ows:Title>
       <ows:Identifier>{}</ows:Identifier>
 "#,
-                layer.title, layer.identifier
+                xml_escape(&layer.title),
+                xml_escape(&layer.identifier)
             ));
 
             // Bounding box
@@ -491,7 +494,10 @@ impl WmtsCapabilitiesBuilder {
         <ows:Identifier>{}</ows:Identifier>{}
       </Style>
 "#,
-                    style.is_default, style.title, style.identifier, default
+                    style.is_default,
+                    xml_escape(&style.title),
+                    xml_escape(&style.identifier),
+                    default
                 ));
             }
 
@@ -520,16 +526,16 @@ impl WmtsCapabilitiesBuilder {
         <Value>{}</Value>
       </Dimension>
 "#,
-                    dim.identifier,
-                    dim.default,
-                    dim.values.join(",")
+                    xml_escape(&dim.identifier),
+                    xml_escape(&dim.default),
+                    xml_escape(&dim.values.join(","))
                 ));
             }
 
             // ResourceURL (RESTful)
             xml.push_str(&format!(
                 r#"      <ResourceURL format="image/png" resourceType="tile" template="{}/wmts/rest/{{}}/{{style}}/{{TileMatrixSet}}/{{TileMatrix}}/{{TileRow}}/{{TileCol}}.png"/>
-"#, self.service_url));
+"#, xml_escape(&self.service_url)));
 
             xml.push_str("    </Layer>\n");
         }
@@ -605,7 +611,8 @@ pub fn wmts_exception(code: &str, message: &str) -> String {
     <ows:ExceptionText>{}</ows:ExceptionText>
   </ows:Exception>
 </ows:ExceptionReport>"#,
-        code, message
+        xml_escape(code),
+        xml_escape(message)
     )
 }
 

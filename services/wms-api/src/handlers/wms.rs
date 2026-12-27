@@ -25,6 +25,7 @@ use crate::model_config::ModelDimensionRegistry;
 use crate::state::AppState;
 use crate::wms_checks::MapSizeLimits;
 use storage::ParameterAvailability;
+use wms_protocol::xml_escape;
 
 // ============================================================================
 // WMS Error Types (OGC Exception Codes)
@@ -1779,10 +1780,10 @@ fn build_wms_capabilities_xml_v2(
             // minx=south, miny=west, maxx=north, maxy=east
             let layer_xml = format!(
                 r#"<Layer queryable="1"><Name>{}_{}</Name><Title>{} - {}</Title><CRS>EPSG:4326</CRS><CRS>EPSG:3857</CRS><EX_GeographicBoundingBox><westBoundLongitude>{}</westBoundLongitude><eastBoundLongitude>{}</eastBoundLongitude><southBoundLatitude>{}</southBoundLatitude><northBoundLatitude>{}</northBoundLatitude></EX_GeographicBoundingBox><BoundingBox CRS="EPSG:4326" minx="{}" miny="{}" maxx="{}" maxy="{}"/>{}{}</Layer>"#,
-                model_id,
-                layer.parameter,
-                model_config.display_name,
-                layer.title,
+                xml_escape(model_id),
+                xml_escape(&layer.parameter),
+                xml_escape(&model_config.display_name),
+                xml_escape(&layer.title),
                 west,
                 east,
                 south,
@@ -1860,8 +1861,8 @@ fn build_wms_capabilities_xml_v2(
                 // WMS 1.3.0 EPSG:4326 uses lat/lon axis order for BoundingBox
                 let wind_layer_xml = format!(
                     r#"<Layer queryable="1"><Name>{}_WIND_BARBS</Name><Title>{} - Wind Barbs</Title><CRS>EPSG:4326</CRS><CRS>EPSG:3857</CRS><EX_GeographicBoundingBox><westBoundLongitude>{}</westBoundLongitude><eastBoundLongitude>{}</eastBoundLongitude><southBoundLatitude>{}</southBoundLatitude><northBoundLatitude>{}</northBoundLatitude></EX_GeographicBoundingBox><BoundingBox CRS="EPSG:4326" minx="{}" miny="{}" maxx="{}" maxy="{}"/><Style><Name>default</Name><Title>Default Barbs</Title></Style>{}</Layer>"#,
-                    model_id,
-                    model_config.display_name,
+                    xml_escape(model_id),
+                    xml_escape(&model_config.display_name),
                     west,
                     east,
                     south,
@@ -1884,7 +1885,7 @@ fn build_wms_capabilities_xml_v2(
         if !layer_xml_parts.is_empty() {
             let model_xml = format!(
                 r#"<Layer><Title>{}</Title>{}</Layer>"#,
-                model_config.display_name,
+                xml_escape(&model_config.display_name),
                 layer_xml_parts.join("")
             );
             model_layers.push(model_xml);
@@ -1990,7 +1991,8 @@ fn build_layer_dimensions_xml(
             .unwrap_or("latest");
         dimensions.push_str(&format!(
             r#"<Dimension name="TIME" units="ISO8601" default="{}">{}</Dimension>"#,
-            time_default, time_values
+            xml_escape(time_default),
+            xml_escape(&time_values)
         ));
     } else {
         // Forecast models use RUN + FORECAST dimensions
@@ -2022,7 +2024,10 @@ fn build_layer_dimensions_xml(
         // dimension without a valid default (see dimensions.xml test).
         dimensions.push_str(&format!(
             r#"<Dimension name="RUN" units="ISO8601" default="{}">{}</Dimension><Dimension name="FORECAST" units="hours" default="{} hours">{}</Dimension>"#,
-            run_default, run_values, forecast_default, forecast_values
+            xml_escape(run_default),
+            xml_escape(&run_values),
+            forecast_default,
+            forecast_values
         ));
     }
 
@@ -2039,7 +2044,8 @@ fn build_layer_dimensions_xml(
         let default_level = sorted_levels.first().map(|s| s.as_str()).unwrap_or("");
         dimensions.push_str(&format!(
             r#"<Dimension name="ELEVATION" units="" default="{}">{}</Dimension>"#,
-            default_level, level_values
+            xml_escape(default_level),
+            xml_escape(&level_values)
         ));
     }
 
@@ -2432,6 +2438,22 @@ mod tests {
         // capabilities_1_3_0.xsd Service: ... OnlineResource, ..., MaxWidth, MaxHeight
         assert!(doc.xml.find("<OnlineResource").unwrap() < doc.xml.find("<MaxWidth>").unwrap());
         assert!(is_well_formed(&doc.xml));
+    }
+
+    #[test]
+    fn capabilities_text_from_config_and_catalog_is_escaped() {
+        // F-OGC-17: a level / time string with markup characters must not break the document
+        let a = avail(
+            &["2026-10-08T12:00:00Z"],
+            &[0],
+            &["<500 mb", "a&b \"quoted\" level"],
+        );
+        let dims = build_layer_dimensions_xml(&a, false);
+        let doc = format!("<Layer>{dims}</Layer>");
+        assert!(is_well_formed(&doc), "{doc}");
+        assert!(dims.contains("&lt;500 mb"), "{dims}");
+        assert!(dims.contains("a&amp;b &quot;quoted&quot; level"), "{dims}");
+        assert!(!dims.contains("<500"), "{dims}");
     }
 
     #[test]

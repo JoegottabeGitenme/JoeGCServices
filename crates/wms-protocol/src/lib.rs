@@ -8,6 +8,9 @@ pub mod exceptions;
 pub mod getfeatureinfo;
 pub mod getmap;
 pub mod wmts;
+pub mod xml;
+
+pub use xml::xml_escape;
 
 // Re-export GetFeatureInfo types
 pub use getfeatureinfo::{

@@ -5,6 +5,7 @@
 //!
 // TODO ask claude about if this is duplicate, consider this to be the place to handle custom getFeatureInfo rendering
 
+use crate::xml::xml_escape;
 use serde::{Deserialize, Serialize};
 
 /// GetFeatureInfo request parameters
@@ -137,20 +138,21 @@ impl FeatureInfoResponse {
         let mut html = String::from("<div class=\"feature-info\">\n");
 
         for feature in &self.features {
-            html.push_str(&format!("  <h4>{}</h4>\n", feature.layer_name));
+            html.push_str(&format!("  <h4>{}</h4>\n", xml_escape(&feature.layer_name)));
             html.push_str("  <table>\n");
             html.push_str(&format!(
                 "    <tr><td>Parameter:</td><td class=\"value\">{}</td></tr>\n",
-                feature.parameter
+                xml_escape(&feature.parameter)
             ));
             html.push_str(&format!(
                 "    <tr><td>Value:</td><td class=\"value\">{:.2} {}</td></tr>\n",
-                feature.value, feature.unit
+                feature.value,
+                xml_escape(&feature.unit)
             ));
             if let Some(ref level) = feature.level {
                 html.push_str(&format!(
                     "    <tr><td>Level:</td><td class=\"value\">{}</td></tr>\n",
-                    level
+                    xml_escape(level)
                 ));
             }
             html.push_str(&format!(
@@ -205,16 +207,16 @@ impl FeatureInfoResponse {
             xml.push_str("  <FeatureInfo>\n");
             xml.push_str(&format!(
                 "    <LayerName>{}</LayerName>\n",
-                feature.layer_name
+                xml_escape(&feature.layer_name)
             ));
             xml.push_str(&format!(
                 "    <Parameter>{}</Parameter>\n",
-                feature.parameter
+                xml_escape(&feature.parameter)
             ));
             xml.push_str(&format!("    <Value>{:.2}</Value>\n", feature.value));
-            xml.push_str(&format!("    <Unit>{}</Unit>\n", feature.unit));
+            xml.push_str(&format!("    <Unit>{}</Unit>\n", xml_escape(&feature.unit)));
             if let Some(ref level) = feature.level {
-                xml.push_str(&format!("    <Level>{}</Level>\n", level));
+                xml.push_str(&format!("    <Level>{}</Level>\n", xml_escape(level)));
             }
             xml.push_str(&format!(
                 "    <Location longitude=\"{:.3}\" latitude=\"{:.3}\"/>\n",

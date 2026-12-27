@@ -109,6 +109,7 @@ async fn ok_wms_130_exception_structure_and_mime() {
     );
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     assert_eq!(resp.headers()[header::CONTENT_TYPE], "text/xml");
+    assert_eq!(resp.headers()[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
     let xml = body_text(resp).await;
     assert_eq!(xml_error(&xml), None, "{xml}");
     assert!(xml
