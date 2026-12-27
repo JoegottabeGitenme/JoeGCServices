@@ -119,6 +119,12 @@ where
         .await
 }
 
+/// The instant a point value is valid at: an observation's own time, or a forecast's run time
+/// plus its forecast hour (`PointValue::time` is the run's reference time for forecasts).
+pub fn valid_time_of(point_value: &grid_processor::PointValue) -> DateTime<Utc> {
+    point_value.time + chrono::Duration::hours(i64::from(point_value.forecast_hour.unwrap_or(0)))
+}
+
 /// GET /edr/collections/:collection_id/trajectory
 pub async fn trajectory_handler(
     Extension(state): Extension<Arc<AppState>>,
@@ -539,6 +545,18 @@ async fn trajectory_query(
         );
     }
 
+    // One level for the whole line: a `z` list was written on the waypoints one by one
+    // (waypoint i labelled z[min(i, n-1)]) while every waypoint was read at the first level.
+    if !line_type.has_z() && z_values.as_ref().is_some_and(|z| z.len() > 1) {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            ExceptionResponse::bad_request(
+                "A trajectory query takes one vertical level in z (or a LINESTRINGZ with a level \
+                 per waypoint), but z selects several.",
+            ),
+        );
+    }
+
     // Build coordinate arrays for CoverageJSON Trajectory domain
     let x_values: Vec<f64> = waypoints.iter().map(|wp| wp.lon).collect();
     let y_values: Vec<f64> = waypoints.iter().map(|wp| wp.lat).collect();
@@ -571,18 +589,10 @@ async fn trajectory_query(
         z_values.as_ref().and_then(|v| v.first().copied())
     };
 
-    // Create CoverageJSON with Trajectory domain
-    let mut coverage = CoverageJson {
-        type_: edr_protocol::coverage_json::CoverageType::Coverage,
-        domain: edr_protocol::Domain::trajectory(
-            x_values.clone(),
-            y_values.clone(),
-            t_values.clone(),
-            z_axis.clone(),
-        ),
-        parameters: Some(std::collections::HashMap::new()),
-        ranges: Some(std::collections::HashMap::new()),
-    };
+    // The ranges are read first: with no time asked for, the `t` of the domain is the valid
+    // time of the data that was read (a Trajectory domain needs t: 21-069r2 9.10.7).
+    let mut read_valid_time: Option<DateTime<Utc>> = None;
+    let mut ranges: Vec<(String, CovJsonParameter, Vec<Option<f32>>)> = Vec::new();
 
     // Query data at each waypoint for each parameter
     for param_name in &params_to_query {
@@ -624,39 +634,50 @@ async fn trajectory_query(
                 (wp_query, waypoint.lon, waypoint.lat)
             })
             .collect();
-        let values: Vec<Option<f32>> = map_bounded(queries, TRAJECTORY_READ_CONCURRENCY, {
-            let state = Arc::clone(&state);
-            let param_name = param_name.clone();
-            move |(wp_query, lon, lat)| {
+        let reads: Vec<Option<(Option<f32>, DateTime<Utc>)>> =
+            map_bounded(queries, TRAJECTORY_READ_CONCURRENCY, {
                 let state = Arc::clone(&state);
                 let param_name = param_name.clone();
-                async move {
-                    let wp_query = wp_query?;
-                    match state
-                        .grid_data_service
-                        .read_point(&wp_query, lon, lat)
-                        .await
-                    {
-                        // PointValue has an Option<f32> value field
-                        Ok(point_value) => point_value.value.filter(|v| !v.is_nan()),
-                        Err(e) => {
-                            tracing::debug!(
-                                "Failed to sample {} at ({}, {}): {}",
-                                param_name,
-                                lon,
-                                lat,
-                                e
-                            );
-                            None
+                move |(wp_query, lon, lat)| {
+                    let state = Arc::clone(&state);
+                    let param_name = param_name.clone();
+                    async move {
+                        let wp_query = wp_query?;
+                        match state
+                            .grid_data_service
+                            .read_point(&wp_query, lon, lat)
+                            .await
+                        {
+                            // PointValue has an Option<f32> value field
+                            Ok(point_value) => Some((
+                                point_value.value.filter(|v| !v.is_nan()),
+                                valid_time_of(&point_value),
+                            )),
+                            Err(e) => {
+                                tracing::debug!(
+                                    "Failed to sample {} at ({}, {}): {}",
+                                    param_name,
+                                    lon,
+                                    lat,
+                                    e
+                                );
+                                None
+                            }
                         }
                     }
                 }
-            }
-        })
-        .await
-        .into_iter()
-        .map(Option::flatten)
-        .collect();
+            })
+            .await
+            .into_iter()
+            .map(Option::flatten)
+            .collect();
+        if read_valid_time.is_none() {
+            read_valid_time = reads.iter().flatten().map(|(_, valid)| *valid).next();
+        }
+        let values: Vec<Option<f32>> = reads
+            .into_iter()
+            .map(|read| read.and_then(|(value, _)| value))
+            .collect();
 
         // Get metadata for units
         let metadata = state.grid_data_service.get_metadata(&query).await.ok();
@@ -668,12 +689,48 @@ async fn trajectory_query(
         let unit = Unit::from_symbol(&units_str);
         let cov_param = CovJsonParameter::new(param_name).with_unit(unit);
 
+        ranges.push((param_name.clone(), cov_param, values));
+    }
+
+    // No time asked for: the newest data, whose valid time is the line's `t`. Nothing read at
+    // all (no dataset for any parameter): there is no data and no time to put on the domain.
+    let t_values = match (t_values, read_valid_time) {
+        (Some(t), _) => Some(t),
+        (None, Some(valid)) => Some(vec![super::rfc3339_z(valid)]),
+        (None, None) => {
+            return error_response(
+                StatusCode::NOT_FOUND,
+                ExceptionResponse::not_found(format!(
+                    "Collection {} holds no data for the requested parameters",
+                    collection_id
+                )),
+            );
+        }
+    };
+
+    // Create CoverageJSON with Trajectory domain
+    let mut coverage = CoverageJson {
+        type_: edr_protocol::coverage_json::CoverageType::Coverage,
+        domain: edr_protocol::Domain::trajectory(
+            x_values.clone(),
+            y_values.clone(),
+            t_values,
+            z_axis.clone(),
+        ),
+        parameters: Some(std::collections::HashMap::new()),
+        ranges: Some(std::collections::HashMap::new()),
+    };
+    for (param_name, cov_param, values) in ranges {
         // For trajectory, the shape is just [num_waypoints] since each waypoint has one value
         let shape = vec![waypoints.len()];
         let axis_names = vec!["composite".to_string()]; // Composite axis for trajectory
-
-        coverage = coverage
-            .with_parameter_array_nullable(param_name, cov_param, values, shape, axis_names);
+        coverage = coverage.with_parameter_array_nullable(
+            &param_name,
+            cov_param,
+            values,
+            shape,
+            axis_names,
+        );
     }
 
     // Serialize response based on requested format
@@ -750,6 +807,30 @@ fn error_response(status: StatusCode, exc: ExceptionResponse) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ---- WX-071 ----
+
+    #[test]
+    fn the_valid_time_of_a_forecast_value_is_its_run_time_plus_its_forecast_hour() {
+        use chrono::TimeZone;
+        let run = Utc.with_ymd_and_hms(2026, 12, 1, 12, 0, 0).unwrap();
+        let mut value = grid_processor::PointValue {
+            value: Some(1.0),
+            units: "K".into(),
+            model: "gfs".into(),
+            parameter: "TMP".into(),
+            level: "2 m above ground".into(),
+            time: run,
+            forecast_hour: Some(9),
+        };
+        assert_eq!(
+            valid_time_of(&value),
+            Utc.with_ymd_and_hms(2026, 12, 1, 21, 0, 0).unwrap()
+        );
+        // an observation: its own time
+        value.forecast_hour = None;
+        assert_eq!(valid_time_of(&value), run);
+    }
     use edr_protocol::LineStringType;
 
     #[test]

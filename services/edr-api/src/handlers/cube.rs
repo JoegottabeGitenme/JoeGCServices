@@ -602,9 +602,10 @@ async fn cube_query(
 
         // Build domain with Regular axes (start/stop/num format) from the cells themselves:
         // first cell centre, last cell centre, count. `t` is the valid time of the dataset that
-        // was read: the instant the values are for, not the requested one (nearest dataset) and
-        // not merely the first instant of a list or interval.
-        let t_value = query_time.map(|_| super::rfc3339_z(*valid_time));
+        // was read: the instant the values are for, not the requested one (nearest dataset).
+        // Always written, with or without `datetime`: every range names a `t` axis, which
+        // without `datetime` the domain did not have (21-069r2 9.11).
+        let t_value = Some(super::rfc3339_z(*valid_time));
         let ((x_start, x_stop), (y_start, y_stop)) =
             cube_axis_ends(grid, *geometry, out_width, out_height);
 

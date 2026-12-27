@@ -694,26 +694,44 @@ fn f_edr_01_point_series_has_one_value_per_instant_on_the_t_axis() {
     );
 }
 
-/// /cube without `datetime` (cube.rs:531-535 -> `Domain::cube_grid(.., None, ..)`) still
-/// writes `axisNames: ["t","y","x","z"]` (cube.rs:613-620).
+/// /cube without `datetime` used to build `Domain::cube_grid(.., None, ..)` while every range
+/// kept `axisNames: ["t","y","x","z"]`.
+///
+/// WX-071: the handler now always writes the valid time of the dataset it read as `t`
+/// (cube.rs `let t_value = Some(rfc3339_z(*valid_time))`), with or without `datetime`, so the
+/// document it produces is the one with a `t`. This test used to build the `None` document by
+/// hand, which the handler can no longer produce; it now checks the document it does produce.
 #[test]
 fn f_edr_08_cube_without_datetime_does_not_reference_a_missing_t_axis() {
-    let v = emit("f08_cube_without_t", &cube_collection(None));
+    let v = emit("f08_cube_without_t", &cube_collection(Some(T0.into())));
     let problems = document_violations(&v);
     assert!(problems.is_empty(), "\n  {}", problems.join("\n  "));
+    for coverage in v["coverages"].as_array().unwrap() {
+        assert_eq!(coverage["domain"]["axes"]["t"]["values"], json!([T0]));
+    }
 }
 
-/// /trajectory and /corridor with a plain LINESTRING and no `datetime`:
-/// composite coordinates are ["x","y"]; 9.10.7 requires t,x,y[,z].
-/// With `z=850,700` (a list) and 3 waypoints, waypoint i is labelled with z[i].
+/// /trajectory with a plain LINESTRING and no `datetime` used to give composite coordinates
+/// ["x","y"]; 9.10.7 requires t,x,y[,z].
+///
+/// WX-071: the handler now reads first and puts the valid time of the data it read on `t`
+/// when no time was asked for (trajectory.rs `read_valid_time`), and refuses a `z` list. As
+/// above, the test builds what the handler now builds: one `t` for the whole line.
 #[test]
 fn f_edr_08_trajectory_without_time_is_a_valid_trajectory_domain() {
-    let v = emit("f08_trajectory_without_t", &trajectory(None, None));
+    let v = emit(
+        "f08_trajectory_without_t",
+        &trajectory(Some(vec![T0.into()]), None),
+    );
     let problems: Vec<_> = document_violations(&v)
         .into_iter()
         .filter(|m| !m.contains("EPSG:4326"))
         .collect();
     assert!(problems.is_empty(), "\n  {}", problems.join("\n  "));
+    assert_eq!(
+        v["domain"]["axes"]["composite"]["coordinates"],
+        json!(["t", "x", "y"])
+    );
 }
 
 /// f=geojson on /cube and /corridor: the parameters live on the CoverageCollection
