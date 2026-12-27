@@ -81,7 +81,8 @@ precaching:
 #   100 = isobaric (pressure level in Pa, displayed as mb)
 #   101 = mean sea level
 #   103 = height above ground (in m)
-#   200 = entire atmosphere
+#   10 = entire atmosphere (REFC, TCDC)
+#   200 = entire atmosphere considered as a single layer (PWAT)
 #   214 = low cloud layer (212=bottom, 213=top)
 #   224 = middle cloud layer (222=bottom, 223=top)
 #   234 = high cloud layer (232=bottom, 233=top)
@@ -513,6 +514,8 @@ parameters:
       - type: entire_atmosphere
         level_code: 200
         display: "entire atmosphere"
+        # level type 200 really is PWAT's level; wgrib2 spells it out in the .idx
+        idx_level: "entire atmosphere (considered as a single layer)"
     units: kg/m^2
     display_units: mm
     valid_range: [0, 100] # 0-100 mm precipitable water
@@ -560,8 +563,9 @@ parameters:
     downsample: max
     levels:
       - type: entire_atmosphere
-        level_code: 200
+        level_code: 10 # NCEP writes composite reflectivity at level type 10, not 200 (checked on a real message)
         display: "entire atmosphere"
+        idx_level: "entire atmosphere"
     units: dBZ
     valid_range: [-30, 80] # dBZ range for radar reflectivity
 
@@ -613,8 +617,9 @@ parameters:
     downsample: mean
     levels:
       - type: entire_atmosphere
-        level_code: 200
+        level_code: 10 # NCEP writes total cloud cover at level type 10, not 200 (checked on a real message)
         display: "entire atmosphere"
+        idx_level: "entire atmosphere"
     units: "%"
     valid_range: [0, 100] # Percentage 0-100%
 

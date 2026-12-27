@@ -1261,6 +1261,11 @@ mod tests {
         assert_eq!(selected(GFS_F009, &config_filters("gfs", "UGRD")), [588]);
         assert_eq!(selected(HRRR_F06, &config_filters("hrrr", "REFC")), [1]);
         assert_eq!(selected(HRRR_F06, &config_filters("hrrr", "PWAT")), [110]);
+        // WX-112: GFS entire-atmosphere fields. PWAT's idx level is the long wording;
+        // TCDC has an instantaneous line and a 6-9 hour average, the instantaneous is kept.
+        assert_eq!(selected(GFS_F009, &config_filters("gfs", "REFC")), [9]);
+        assert_eq!(selected(GFS_F009, &config_filters("gfs", "PWAT")), [626]);
+        assert_eq!(selected(GFS_F009, &config_filters("gfs", "TCDC")), [636]);
     }
 
     #[test]

@@ -265,15 +265,25 @@ fn nbm_ice_accumulation_and_snow_level_match_the_real_messages() {
     );
 }
 
-/// GFS 10 m wind keeps its own level name (WX-107) on a real message.
+/// WX-112, WX-107 and WX-108 on five real GFS f006 messages: REFC and TCDC are level type 10
+/// in the file ("entire atmosphere"), PWAT is type 200 ("... considered as a single layer");
+/// TCDC comes twice (instantaneous and a 0-6 hour average) and the instantaneous one is kept;
+/// 10 m wind keeps its own level name.
 #[test]
-fn gfs_ten_metre_wind_is_stored_at_ten_metres() {
-    let got = stored("gfs", concat(&messages("gfs_20261226_00z_f006_sel.grib2")));
-    assert!(
-        got.contains(&(
-            "UGRD".to_string(),
-            "10 m above ground:6 hour fcst:".to_string()
-        )),
-        "{got:?}"
+fn gfs_entire_atmosphere_fields_and_ten_metre_wind_are_ingested() {
+    let msgs = messages("gfs_20261226_00z_f006_sel.grib2");
+    assert_eq!(msgs.len(), 5);
+    let want = pairs(&[
+        ("PWAT", "entire atmosphere:6 hour fcst:"),
+        ("REFC", "entire atmosphere:6 hour fcst:"),
+        ("TCDC", "entire atmosphere:6 hour fcst:"),
+        ("UGRD", "10 m above ground:6 hour fcst:"),
+    ]);
+    assert_eq!(stored("gfs", concat(&msgs)), want);
+    let reversed: Vec<Bytes> = msgs.iter().rev().cloned().collect();
+    assert_eq!(
+        stored("gfs", concat(&reversed)),
+        want,
+        "the 0-6 hour average of TCDC first in the file"
     );
 }
