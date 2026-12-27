@@ -232,8 +232,10 @@ pub async fn load_grid_data_from_zarr(
                 requires_full_grid,
                 out_size,
             );
-            let region = ms_factory
-                .read_region_at_level(level, &read_bbox)
+            // The level the request calls for, or the next finer one that has data
+            // when that level's shard is not in the store; `level` and the
+            // placement below are those of the level the region really came from.
+            let (region, level, placement) = read_pyramid_region(&ms_factory, level, &read_bbox)
                 .await
                 .map_err(|e| {
                     error!(
@@ -257,12 +259,7 @@ pub async fn load_grid_data_from_zarr(
                 level, out_size
             );
 
-            level_placement = ms_factory
-                .metadata()
-                .get_level(level)
-                .map_or(LevelPlacement::NATIVE, |info| {
-                    LevelPlacement::of(ms_factory.metadata(), info)
-                });
+            level_placement = placement;
             (region, Some(level))
         } else {
             // Only native level available, use standard loading
@@ -325,6 +322,41 @@ pub async fn load_grid_data_from_zarr(
         grid_uses_360,
         level: level_placement,
     })
+}
+
+/// Read `read_bbox` from pyramid level `level`, or from the next finer level that has
+/// data when that level's data object is not in the store (retention or a re-ingest
+/// caught half way), down to level 0.
+///
+/// Returns the region, the level it was READ from and that level's placement. The
+/// caller must place the region's cells with the returned placement: a finer level
+/// has more, smaller cells than the level that was asked for, and describing them
+/// with the asked level's scale draws the data in the wrong place. Each fall back is
+/// logged and counted by grid-processor (`pyramid_level_fallbacks_total`).
+pub(crate) async fn read_pyramid_region<S>(
+    ms_factory: &grid_processor::MultiscaleGridProcessorFactory<S>,
+    level: u32,
+    read_bbox: &grid_processor::BoundingBox,
+) -> grid_processor::Result<(
+    grid_processor::GridRegion,
+    u32,
+    grid_processor::LevelPlacement,
+)>
+where
+    S: grid_processor::ReadableStorageTraits + Clone + Send + Sync + 'static,
+{
+    use grid_processor::LevelPlacement;
+
+    let (region, level_read) = ms_factory
+        .read_region_at_or_below_level(level, read_bbox)
+        .await?;
+    let placement = ms_factory
+        .metadata()
+        .get_level(level_read)
+        .map_or(LevelPlacement::NATIVE, |info| {
+            LevelPlacement::of(ms_factory.metadata(), info)
+        });
+    Ok((region, level_read, placement))
 }
 
 /// Helper to load a region from the native (level 0) Zarr array.

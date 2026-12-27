@@ -77,6 +77,12 @@ pub async fn metrics_handler(
         chunk_stats.misses
     ));
 
+    // Reads answered from a finer pyramid level because the chosen level's data object
+    // was not in the store. Flat in normal operation; growth means levels are missing.
+    output.push_str(&pyramid_level_fallbacks_series(
+        grid_processor::pyramid_level_fallbacks(),
+    ));
+
     // L1 tile cache metrics
     output.push_str(&format!(
         "# HELP l1_cache_size_bytes Current L1 tile cache size in bytes\n# TYPE l1_cache_size_bytes gauge\nl1_cache_size_bytes {}\n",
@@ -141,6 +147,14 @@ pub async fn metrics_handler(
         .header(header::CONTENT_TYPE, "text/plain; version=0.0.4")
         .body(output.into())
         .unwrap()
+}
+
+/// The `/metrics` text of the pyramid-level fall-back counter.
+fn pyramid_level_fallbacks_series(fallbacks: u64) -> String {
+    format!(
+        "# HELP pyramid_level_fallbacks_total Reads answered from a finer pyramid level because the chosen level had no data\n# TYPE pyramid_level_fallbacks_total counter\npyramid_level_fallbacks_total {}\n",
+        fallbacks
+    )
 }
 
 // ----------------------------------------------------------------------------

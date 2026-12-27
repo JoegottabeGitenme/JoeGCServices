@@ -1028,3 +1028,59 @@ async fn a_loader_lambert_tile_from_a_level_matches_the_tile_from_level_0() {
         }
     }
 }
+
+/// WX-105: a level whose only data object is gone (retention or a re-ingest caught half way)
+/// is read from the next finer level, and the region is placed as the level it CAME from. The
+/// loader used to ask for exactly one level and describe the region with that level's scale.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_level_whose_shard_is_gone_is_read_and_placed_as_the_next_finer_level() {
+    use crate::rendering::loaders::read_pyramid_region;
+    use grid_processor::LevelPlacement;
+
+    let layout = Layout::mrms_like();
+    let data = layout.with_peaks(&[(803.5, 403.5)], 12.0);
+    let pyramid = Pyramid::write(layout, &data, DownsampleMethod::Mean);
+    let meta = pyramid.factory.metadata().clone();
+    let placement_of = |level: u32| LevelPlacement::of(&meta, meta.get_level(level).unwrap());
+
+    // Nothing missing: the level asked for, with its own placement.
+    let (whole, level, placement) = read_pyramid_region(&pyramid.factory, 3, &layout.bbox)
+        .await
+        .unwrap();
+    assert_eq!((level, placement), (3, placement_of(3)));
+
+    // Level 3 keeps its zarr.json and loses its data.
+    std::fs::remove_dir_all(pyramid._dir.path().join("grid.zarr").join("3").join("c")).unwrap();
+    let cold = MultiscaleGridProcessorFactory::new(
+        Arc::new(FilesystemStore::new(pyramid._dir.path()).unwrap()),
+        GROUP,
+        meta.clone(),
+        Arc::new(RwLock::new(ChunkCache::new(256 << 20))),
+        GridProcessorConfig::default(),
+    );
+    let strict = cold.read_region_at_level(3, &layout.bbox).await;
+    assert!(
+        matches!(&strict, Err(e) if e.is_data_unavailable()),
+        "exactly level 3 is an error, not an all-missing grid: {:?}",
+        strict.map(|r| r.data.len())
+    );
+
+    let before = grid_processor::pyramid_level_fallbacks();
+    let (region, level, placement) = read_pyramid_region(&cold, 3, &layout.bbox).await.unwrap();
+    let finer = cold.read_region_at_level(2, &layout.bbox).await.unwrap();
+    assert_eq!(level, 2, "the level the region was read from");
+    assert_eq!(
+        (region.width, region.height),
+        (finer.width, finer.height),
+        "the region is level 2's"
+    );
+    assert!(region.width > whole.width);
+    assert_eq!(placement, placement_of(2), "placed as level 2");
+    assert_ne!(
+        placement,
+        placement_of(3),
+        "not as the level that was asked for"
+    );
+    assert!(region.data.iter().any(|v| *v > 50.0), "real data, not fill");
+    assert!(grid_processor::pyramid_level_fallbacks() > before);
+}
