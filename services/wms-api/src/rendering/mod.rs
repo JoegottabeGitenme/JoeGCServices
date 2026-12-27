@@ -14,7 +14,9 @@ mod tests;
 use crate::metrics::{DataSourceType, MetricsCollector};
 use grid_processor::GridProcessorFactory;
 use loaders::load_grid_data;
-use resampling::resample_grid_for_bbox_at_level;
+use resampling::{
+    is_direction_parameter, resample_grid_for_bbox_at_level, resample_scalar_or_direction,
+};
 use std::time::Instant;
 use storage::Catalog;
 use tracing::info;
@@ -220,12 +222,22 @@ pub async fn render_weather_data(
         "Loading grid data from Zarr"
     );
 
+    // A direction field (WDIR, DIRPW, ...) lives on a circle. It is resampled as unit vectors
+    // below, and it is read at native resolution: the stored overview levels were built with
+    // an arithmetic mean, so a level cell covering 350 and 10 degree cells already holds 180.
+    let is_direction = is_direction_parameter(parameter);
+    let pyramid_output_size = if is_direction {
+        None
+    } else {
+        Some((width as usize, height as usize)) // Output tile size for pyramid selection
+    };
+
     let start = Instant::now();
     let grid_result = load_grid_data(
         grid_processor_factory,
         &entry,
         bbox,
-        Some((width as usize, height as usize)), // Output tile size for pyramid selection
+        pyramid_output_size,
         requires_full_grid,
     )
     .await?;
@@ -279,11 +291,11 @@ pub async fn render_weather_data(
     });
 
     let start = Instant::now();
-    let resampled_data = {
+    let resampled_data = resample_scalar_or_direction(&grid_data, is_direction, |field| {
         if let Some(output_bbox) = bbox {
             // Resample grid data to output bbox using projection-aware resampling
             resample_grid_for_bbox_at_level(
-                &grid_data,
+                field,
                 grid_width,
                 grid_height,
                 rendered_width,
@@ -300,17 +312,17 @@ pub async fn render_weather_data(
             // No bbox - resample entire data grid
             if grid_width != rendered_width || grid_height != rendered_height {
                 renderer::gradient::resample_grid(
-                    &grid_data,
+                    field,
                     grid_width,
                     grid_height,
                     rendered_width,
                     rendered_height,
                 )
             } else {
-                grid_data.clone()
+                field.to_vec()
             }
         }
-    };
+    });
     let resample_duration = start.elapsed();
     let resample_us = resample_duration.as_micros() as u64;
     metrics.record_resample(resample_us).await;

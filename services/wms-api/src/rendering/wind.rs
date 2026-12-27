@@ -18,7 +18,8 @@ use storage::{Catalog, CatalogEntry};
 use tracing::{debug, info, warn};
 
 use super::resampling::{
-    buffered_tile_render, resample_for_model_geographic, resample_for_rows, RowSpacing,
+    buffered_tile_render, resample_direction_with, resample_for_model_geographic,
+    resample_for_rows, RowSpacing,
 };
 use grid_processor::GridProcessorFactory;
 
@@ -1018,18 +1019,22 @@ pub async fn render_wind_barbs_speed_direction(
         model,
         grid_uses_360,
     );
-    let dir_resampled = resample_for_rows(
-        &dir_data,
-        grid_width,
-        grid_height,
-        render_width,
-        render_height,
-        render_bbox,
-        data_bounds,
-        rows,
-        model,
-        grid_uses_360,
-    );
+    // WDIR is a compass direction: interpolate it on the circle (unit vectors), never as a
+    // scalar. Between a 350 and a 10 degree cell the wind is northerly, not southerly.
+    let dir_resampled = resample_direction_with(&dir_data, |direction_component| {
+        resample_for_rows(
+            direction_component,
+            grid_width,
+            grid_height,
+            render_width,
+            render_height,
+            render_bbox,
+            data_bounds,
+            rows,
+            model,
+            grid_uses_360,
+        )
+    });
 
     // Load barb config from style file (or use defaults)
     let barb_config = load_barb_config_from_style(style_file, style_name);

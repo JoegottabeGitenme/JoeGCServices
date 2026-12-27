@@ -17,9 +17,10 @@ mod types;
 mod resampling;
 
 use resampling::{
-    buffered_tile_render, lat_to_mercator_y, mercator_y_to_lat, resample_for_mercator,
-    resample_for_model_geographic, resample_for_rows, resample_from_geographic,
-    resample_grid_for_bbox, RowSpacing,
+    buffered_tile_render, is_direction_parameter, lat_to_mercator_y, mercator_y_to_lat,
+    resample_direction_with, resample_for_mercator, resample_for_model_geographic,
+    resample_for_rows, resample_from_geographic, resample_grid_for_bbox,
+    resample_scalar_or_direction, RowSpacing,
 };
 use wms_common::tile::{tile_bbox, wgs84_tile_to_latlon_bounds, TileBufferConfig, TileCoord};
 
@@ -632,22 +633,40 @@ fn speed_direction_barb_tiles_crop_the_tile_itself_finding() {
     assert!(report.is_empty(), "\n{}", report.join("\n"));
 }
 
-/// Wind DIRECTION grids (NBM/NDFD `WDIR`, wave `DIRPW`...) go through the same bilinear
-/// resampler (wind.rs:1011, 1037; the gradient path for the *_WDIR layers). Halfway
-/// between a 350 degree and a 10 degree cell the wind is northerly (0/360), not 180.
+/// WX-049. Wind DIRECTION grids (NBM/NDFD `WDIR`, wave `DIRPW`...) went through the same
+/// scalar bilinear resampler as everything else (the barb path and the gradient path of the
+/// *_WDIR layers). Halfway between a 350 degree and a 10 degree cell the wind is northerly
+/// (0/360), not 180. Both paths now resample direction parameters through
+/// `resample_direction_with` (unit vectors), which is what this drives; the scalar resampler
+/// itself cannot know its input is a direction, and the second half pins that it still gives
+/// 180 so nobody mistakes it for safe.
 #[test]
 fn direction_fields_are_interpolated_on_the_circle_finding() {
+    for name in ["WDIR", "wdir", "WVDIR", "DIRPW", "SWDIR", "DIRSW"] {
+        assert!(
+            is_direction_parameter(name),
+            "{name} must be treated as a direction"
+        );
+    }
+    for name in ["WIND", "WSPD", "TMP", "UGRD", "VGRD", "HTSGW", "WIND_BARBS"] {
+        assert!(!is_direction_parameter(name), "{name} is not a direction");
+    }
+
     let (w, h) = (40usize, 40usize);
     // light northerly flow backing from 350 to 10 degrees across the grid
     let d: Vec<f32> = (0..w * h)
         .map(|i| if (i % w) < 20 { 350.0 } else { 10.0 })
         .collect();
     let bounds = [0.0f32, 0.0, 40.0, 40.0];
-    let out = resample_from_geographic(&d, w, h, 400, 4, [15.0, 10.0, 25.0, 11.0], bounds, false);
+    let scalar = |field: &[f32]| {
+        resample_from_geographic(field, w, h, 400, 4, [15.0, 10.0, 25.0, 11.0], bounds, false)
+    };
+    let out = resample_scalar_or_direction(&d, is_direction_parameter("WDIR"), scalar);
+    assert!(out.iter().all(|v| !v.is_nan()));
     let bad: Vec<f32> = out
         .iter()
         .copied()
-        .filter(|v| !v.is_nan() && *v > 20.0 && *v < 340.0)
+        .filter(|v| *v > 10.001 && *v < 349.999)
         .collect();
     assert!(
         bad.is_empty(),
@@ -656,4 +675,27 @@ fn direction_fields_are_interpolated_on_the_circle_finding() {
         out.len(),
         &bad[bad.len() / 2..(bad.len() / 2 + 3).min(bad.len())]
     );
+    // it passes through north on the way, monotonically clockwise
+    assert!(out.iter().any(|v| *v < 1.0 || *v > 359.0));
+    assert!(out.iter().all(|v| (0.0..360.0).contains(v)));
+
+    // other wraps the audit listed, at the exact midpoint of two cells
+    for (a, b) in [
+        (355.0f32, 5.0f32),
+        (359.0, 1.0),
+        (350.0, 10.0),
+        (170.0, 190.0),
+    ] {
+        let pair = [a, b];
+        let mid = resample_direction_with(&pair, |f| vec![(f[0] + f[1]) / 2.0])[0];
+        let want = if a > 300.0 { 0.0 } else { 180.0 };
+        let diff = (mid - want).abs().min(360.0 - (mid - want).abs());
+        assert!(diff < 1e-3, "midpoint of {a} and {b} is {mid}, want {want}");
+    }
+    // missing data stays missing
+    assert!(resample_direction_with(&[f32::NAN, 10.0], |f| f.to_vec())[0].is_nan());
+
+    // the scalar resampler on a direction field is what the bug was
+    let scalar_out = scalar(&d);
+    assert!(scalar_out.iter().any(|v| (*v - 180.0).abs() < 10.0));
 }

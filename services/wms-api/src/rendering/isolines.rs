@@ -16,7 +16,9 @@ use storage::Catalog;
 use tracing::info;
 
 use super::loaders::load_grid_data;
-use super::resampling::resample_grid_for_bbox;
+use super::resampling::{
+    is_direction_parameter, resample_grid_for_bbox, resample_scalar_or_direction,
+};
 use grid_processor::GridProcessorFactory;
 
 /// Render isolines (contour lines) for a single tile with optional level.
@@ -166,19 +168,23 @@ pub async fn render_isolines_tile_with_level(
     );
 
     // Resample data to the render bbox
-    // Use Mercator projection when rendering for Web Mercator display
-    let resampled_data_raw = resample_grid_for_bbox(
-        &grid_data,
-        grid_width,
-        grid_height,
-        render_width,
-        render_height,
-        render_bbox,
-        data_bounds,
-        use_mercator,
-        model,
-        grid_uses_360,
-    );
+    // Use Mercator projection when rendering for Web Mercator display.
+    // A direction field is resampled on the circle (350 and 10 average to 0, not 180).
+    let resampled_data_raw =
+        resample_scalar_or_direction(&grid_data, is_direction_parameter(parameter), |field| {
+            resample_grid_for_bbox(
+                field,
+                grid_width,
+                grid_height,
+                render_width,
+                render_height,
+                render_bbox,
+                data_bounds,
+                use_mercator,
+                model,
+                grid_uses_360,
+            )
+        });
 
     // Apply transform to convert data to display units (e.g., Pa -> hPa, K -> C)
     // This ensures contour levels (defined in display units) match the data

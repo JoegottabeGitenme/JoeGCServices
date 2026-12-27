@@ -503,6 +503,72 @@ pub fn resample_for_mercator(
 }
 
 // ============================================================================
+// Direction fields
+// ============================================================================
+
+/// Whether `parameter` is a compass direction in degrees (wind, wave, swell or current
+/// direction; GRIB2 abbreviations), whose values live on a circle: 350 and 10 are 20 degrees
+/// apart and their mean is 0, not 180.
+///
+/// Such a field must never be blended as a scalar. Resample it with
+/// [`resample_direction_with`], and do not read it from a pyramid level built with an
+/// arithmetic mean (see `render_weather_data`).
+pub fn is_direction_parameter(parameter: &str) -> bool {
+    ["WDIR", "WVDIR", "SWDIR", "DIRPW", "DIRSW", "DIRC"]
+        .iter()
+        .any(|direction| parameter.eq_ignore_ascii_case(direction))
+}
+
+/// Resample a direction field (degrees) with any of this module's resamplers, on the circle.
+///
+/// `resample` is the scalar resampling to apply (a closure over one of the `resample_*`
+/// functions with everything but the data filled in). It is run on the east and north
+/// components of the unit vector of each direction, and the two results are recombined, so
+/// neighbours of 350 and 10 give 0 where scalar bilinear interpolation gives 180. Missing data
+/// stays missing; results are in `[0, 360)`.
+pub fn resample_direction_with(
+    direction_deg: &[f32],
+    resample: impl Fn(&[f32]) -> Vec<f32>,
+) -> Vec<f32> {
+    let (east, north): (Vec<f32>, Vec<f32>) = direction_deg
+        .iter()
+        .map(|d| {
+            let (sin, cos) = (*d as f64).to_radians().sin_cos();
+            (sin as f32, cos as f32)
+        })
+        .unzip();
+    let (east, north) = (resample(&east), resample(&north));
+    east.iter()
+        .zip(&north)
+        .map(|(&e, &n)| {
+            if e.is_nan() || n.is_nan() {
+                return f32::NAN;
+            }
+            let degrees = (e as f64).atan2(n as f64).to_degrees().rem_euclid(360.0) as f32;
+            // 359.99999 rounds to 360.0 in f32
+            if degrees >= 360.0 {
+                0.0
+            } else {
+                degrees
+            }
+        })
+        .collect()
+}
+
+/// [`resample_direction_with`] when `is_direction`, plain `resample(data)` otherwise.
+pub fn resample_scalar_or_direction(
+    data: &[f32],
+    is_direction: bool,
+    resample: impl Fn(&[f32]) -> Vec<f32>,
+) -> Vec<f32> {
+    if is_direction {
+        resample_direction_with(data, resample)
+    } else {
+        resample(data)
+    }
+}
+
+// ============================================================================
 // Model-aware resampling dispatchers
 // ============================================================================
 
