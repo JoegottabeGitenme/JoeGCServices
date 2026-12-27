@@ -162,8 +162,12 @@ async fn async_main(args: Args) -> Result<()> {
         }
     }
 
-    // Run cache warming if enabled (Phase 7.D)
-    {
+    // Cache warming (Phase 7.D) is only CONFIGURED here. It is started after
+    // the listener is bound (end of this function): warming renders hundreds
+    // of tiles (341 per layer and hour at max_zoom 4), and while it ran before
+    // `bind` the service answered nothing, /health included, so a slow warm-up
+    // looked like a dead container to the orchestrator's health check.
+    let startup_warmer = {
         let warming_config = warming::WarmingConfig {
             enabled: state.optimization_config.cache_warming_enabled,
             max_zoom: env::var("CACHE_WARMING_MAX_ZOOM")
@@ -210,13 +214,13 @@ async fn async_main(args: Args) -> Result<()> {
         };
 
         if warming_config.enabled {
-            info!("Cache warming enabled - starting background warming task");
-            let warmer = warming::CacheWarmer::new(state.clone(), warming_config);
-            warmer.warm_startup().await;
+            info!("Cache warming enabled - will start in the background once the listener is up");
+            Some(warming::CacheWarmer::new(state.clone(), warming_config))
         } else {
             info!("Cache warming disabled (set ENABLE_CACHE_WARMING=true to enable)");
+            None
         }
-    }
+    };
 
     // Run startup validation to verify data ingestion and warm caches
     {
@@ -444,7 +448,42 @@ async fn async_main(args: Args) -> Result<()> {
 
     // Start server
     let listener = tokio::net::TcpListener::bind(addr).await?;
+
+    // The port is bound: connections (health checks first of all) are accepted
+    // from here on. Warm the tile caches in the background now, not before.
+    if let Some(warmer) = startup_warmer {
+        tokio::spawn(async move {
+            warmer.warm_startup().await;
+        });
+    }
+
     axum::serve(listener, app).await?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    /// WX-054: startup cache warming must not hold up the listener. It is
+    /// spawned after `TcpListener::bind`, never awaited on the way there.
+    #[test]
+    fn cache_warming_starts_after_the_listener_is_bound() {
+        let source = include_str!("main.rs");
+        let code = &source[..source.find("#[cfg(test)]").unwrap()];
+        let bind = code.find("TcpListener::bind(addr)").expect("bind");
+        let serve = code.find("axum::serve(listener").expect("serve");
+        let warm_calls: Vec<usize> = code
+            .match_indices(".warm_startup()")
+            .map(|(at, _)| at)
+            .collect();
+        assert_eq!(warm_calls.len(), 1, "one place starts warming");
+        let warm = warm_calls[0];
+        assert!(
+            bind < warm && warm < serve,
+            "warming starts between bind and serve"
+        );
+        // ... inside a spawned task, so `serve` is reached immediately
+        let spawn = code[bind..warm].rfind("tokio::spawn(").expect("spawned");
+        assert!(!code[bind + spawn..warm].contains("});"));
+    }
 }

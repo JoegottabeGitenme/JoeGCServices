@@ -12,8 +12,9 @@
 use chrono::{TimeZone, Utc};
 use wms_api::layer_config::LayerConfigRegistry;
 use wms_api::tile_version::{
-    l1_cache_key, LatestVersion, ResolvedTileDims, TileRequestDims, TILE_GEOMETRY,
+    l1_cache_key, tile_cache_keys, LatestVersion, ResolvedTileDims, TileRequestDims, TILE_GEOMETRY,
 };
+use wms_api::warming::{warming_dims, WARMING_TILE_MATRIX_SET};
 
 fn registry() -> LayerConfigRegistry {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config");
@@ -150,10 +151,11 @@ fn prefetched_tiles_are_stored_under_the_key_gettile_reads() {
     );
 }
 
-/// F-STOR-04 (key suffix). warming.rs:211-217 builds dims with `elevation: None`
-/// (it passes the default level to the version lookup and to the renderer, but
-/// not into the key). A GetTile for the same tile with FORECAST=0 carries the
-/// default level in its key.
+/// F-STOR-04 / WX-054 (key suffix). `warm_single_tile` built its dims with
+/// `elevation: None` (it passed the default level to the version lookup and to the
+/// renderer, but not into the key), while a GetTile for the same tile with FORECAST=0
+/// carries the default level in its key. Warming now takes its dims from
+/// `warming::warming_dims`, which this test calls.
 #[test]
 fn warmed_tiles_use_the_dimension_suffix_gettile_reads() {
     let reg = registry();
@@ -164,38 +166,73 @@ fn warmed_tiles_use_the_dimension_suffix_gettile_reads() {
     let default_level = layer.default_level();
     assert!(default_level.is_some(), "gfs_TMP has a default level");
 
-    let warming_suffix = TileRequestDims {
-        is_observation: false,
-        observation_time: None,
-        run: None,
-        forecast_hour: Some(0),
-        elevation: None,
-    }
-    .cache_plan(Some(&latest()))
-    .dimension_suffix
-    .unwrap();
+    let warming_suffix = warming_dims(false, 0, default_level)
+        .dims()
+        .cache_plan(Some(&latest()))
+        .dimension_suffix
+        .unwrap();
 
     assert_eq!(
         warming_suffix,
         gettile_default_suffix(default_level, Some(0)),
         "warming and GetTile(FORECAST=0) must agree on the key suffix"
     );
+
+    // ... for every configured layer and a few hours, not only the default one
+    for (model, parameter, level) in layers(&reg) {
+        for hour in [0u32, 3, 6] {
+            assert_eq!(
+                warming_dims(false, hour, level.as_deref())
+                    .dims()
+                    .cache_plan(Some(&latest()))
+                    .dimension_suffix
+                    .unwrap(),
+                gettile_default_suffix(level.as_deref(), Some(hour)),
+                "{model}_{parameter} f{hour}"
+            );
+        }
+    }
 }
 
-/// F-STOR-04 (L1 key shape). warming.rs:249-257 formats its own L1 key as
+/// F-STOR-04 / WX-054 (L1 key shape). `warm_single_tile` formatted its own L1 key as
 /// `{layer}:{style}:EPSG:3857:{z}_{x}_{y}:{suffix}` instead of calling
-/// `tile_version::l1_cache_key`, which GetTile uses (handlers/wmts.rs:1015) and
-/// which yields `WebMercatorQuad:{layer}:{style}:{z}_{x}_{y}:{suffix}`.
+/// `tile_version::l1_cache_key`, which GetTile uses and which yields
+/// `WebMercatorQuad:{layer}:{style}:{z}_{x}_{y}:{suffix}`. Warming now builds both keys
+/// with `tile_version::tile_cache_keys`, the function GetTile builds its keys with.
 #[test]
 fn warming_l1_key_has_the_shape_gettile_looks_up() {
     let (layer, style, z, x, y) = ("gfs_TMP", "temperature", 3u32, 1u32, 2u32);
-    let suffix = format!("t0@r1700000000f0m0.{TILE_GEOMETRY}");
+    let suffix = format!("t0_2_m_above_ground@r1700000000f0m0.{TILE_GEOMETRY}");
 
-    // Copied verbatim from warming.rs:249-257.
-    let warming_key = format!("{}:{}:EPSG:3857:{}_{}_{}:{}", layer, style, z, x, y, suffix);
+    // What warm_single_tile builds (warming.rs) ...
+    let warming_keys = tile_cache_keys(
+        WARMING_TILE_MATRIX_SET,
+        layer,
+        style,
+        z,
+        x,
+        y,
+        Some(&suffix),
+    );
+    // ... and the L1 key a GetTile on TileMatrixSet=WebMercatorQuad (or the XYZ route) reads.
     let gettile_key = l1_cache_key("WebMercatorQuad", layer, style, z, x, y, Some(&suffix));
 
-    assert_eq!(warming_key, gettile_key);
+    assert_eq!(warming_keys.l1, gettile_key);
+    assert_eq!(
+        gettile_key,
+        "WebMercatorQuad:gfs_TMP:temperature:3_1_2:t0_2_m_above_ground@r1700000000f0m0.g4"
+            .replace("g4", TILE_GEOMETRY)
+    );
+    // The L2 key is the one GetTile builds too (same function, same arguments).
+    assert_eq!(
+        warming_keys.l2.to_string(),
+        tile_cache_keys("WebMercatorQuad", layer, style, z, x, y, Some(&suffix))
+            .l2
+            .to_string()
+    );
+    // The hand-rolled shape the audit found is not what anything reads.
+    let old_shape = format!("{}:{}:EPSG:3857:{}_{}_{}:{}", layer, style, z, x, y, suffix);
+    assert_ne!(old_shape, gettile_key);
 }
 
 // ---------------------------------------------------------------------------
