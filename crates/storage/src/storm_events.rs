@@ -183,21 +183,7 @@ impl StormEventCatalog {
 
     /// Run the storm-events schema migration (idempotent).
     pub async fn migrate(&self) -> WmsResult<()> {
-        use crate::catalog::STORM_EVENTS_SCHEMA_SQL;
-
-        for statement in STORM_EVENTS_SCHEMA_SQL.split(';') {
-            let trimmed = statement.trim();
-            if !trimmed.is_empty() {
-                sqlx::query(trimmed)
-                    .execute(&self.pool)
-                    .await
-                    .map_err(|e| {
-                        WmsError::DatabaseError(format!("Storm events migration failed: {}", e))
-                    })?;
-            }
-        }
-
-        Ok(())
+        crate::catalog::migrate_storm_events_schema(&self.pool).await
     }
 
     /// Upsert a single storm event.

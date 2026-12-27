@@ -56,19 +56,22 @@ impl Catalog {
     }
 
     /// Run database migrations for gridded datasets.
+    ///
+    /// Runs at every wms-api and ingester start, so on a schema that is already current it must
+    /// not ask for a lock on `datasets` at all: an `ALTER TABLE ... IF [NOT] EXISTS` waits for
+    /// `ACCESS EXCLUSIVE` before it looks whether there is anything to do, and every reader and
+    /// writer of the table then queues behind that waiting request (the 2026-10-26 incident).
+    /// Columns, indexes and the old constraint are therefore looked up in the system catalogs
+    /// first, and DDL that is really needed runs under a short `lock_timeout` and is tried again,
+    /// so a blocked migration fails the start instead of stalling the table.
     pub async fn migrate(&self) -> WmsResult<()> {
-        // Split SQL statements and execute them individually
-        for statement in SCHEMA_SQL.split(';') {
-            let trimmed = statement.trim();
-            if !trimmed.is_empty() {
-                sqlx::query(trimmed)
-                    .execute(&self.pool)
-                    .await
-                    .map_err(|e| WmsError::DatabaseError(format!("Migration failed: {}", e)))?;
-            }
-        }
-
-        Ok(())
+        const WHAT: &str = "Datasets";
+        apply_schema(&self.pool, SCHEMA_SQL, WHAT).await?;
+        // Order matters on a database from before sub-hourly products: the column, then the
+        // unique key that includes it, and only then the old key goes.
+        add_missing_columns(&self.pool, "datasets", &DATASETS_ADDED_COLUMNS, WHAT).await?;
+        apply_schema(&self.pool, DATASETS_INDEXES_SQL, WHAT).await?;
+        drop_constraint_if_present(&self.pool, "datasets", DATASETS_OLD_UNIQUE_KEY, WHAT).await
     }
 
     /// Run database migrations for point observations (requires PostGIS).
@@ -97,19 +100,7 @@ impl Catalog {
     /// `mv_county_event_counts` materialized view. Call this after
     /// `migrate_observations()` (which enables PostGIS).
     pub async fn migrate_storm_events(&self) -> WmsResult<()> {
-        for statement in STORM_EVENTS_SCHEMA_SQL.split(';') {
-            let trimmed = statement.trim();
-            if !trimmed.is_empty() {
-                sqlx::query(trimmed)
-                    .execute(&self.pool)
-                    .await
-                    .map_err(|e| {
-                        WmsError::DatabaseError(format!("Storm events migration failed: {}", e))
-                    })?;
-            }
-        }
-
-        Ok(())
+        migrate_storm_events_schema(&self.pool).await
     }
 
     /// Run database migrations for linear features (trails/tracks; requires PostGIS).
@@ -162,22 +153,15 @@ impl Catalog {
     /// Written to by `services/trail-physics` (Python), not by any Rust
     /// service. Call this after `migrate_linear_features()`.
     pub async fn migrate_segment_conditions(&self) -> WmsResult<()> {
-        for statement in SEGMENT_CONDITIONS_SCHEMA_SQL.split(';') {
-            let trimmed = statement.trim();
-            if !trimmed.is_empty() {
-                sqlx::query(trimmed)
-                    .execute(&self.pool)
-                    .await
-                    .map_err(|e| {
-                        WmsError::DatabaseError(format!(
-                            "Segment conditions migration failed: {}",
-                            e
-                        ))
-                    })?;
-            }
-        }
-
-        Ok(())
+        const WHAT: &str = "Segment conditions";
+        apply_schema(&self.pool, SEGMENT_CONDITIONS_SCHEMA_SQL, WHAT).await?;
+        add_missing_columns(
+            &self.pool,
+            "segment_conditions",
+            &SEGMENT_CONDITIONS_ADDED_COLUMNS,
+            WHAT,
+        )
+        .await
     }
 
     /// Run database migrations for `trail_physics_progress` -- the durable
@@ -255,58 +239,13 @@ impl Catalog {
     /// and the `ALTER` runs only for one that is missing, under a `lock_timeout` short enough that
     /// the queue behind it never builds up, and is tried again.
     async fn add_nws_alerts_columns(&self) -> WmsResult<()> {
-        let failed =
-            |e: sqlx::Error| WmsError::DatabaseError(format!("NWS alerts migration failed: {}", e));
-        let names: Vec<&str> = NWS_ALERTS_ADDED_COLUMNS.iter().map(|(n, _)| *n).collect();
-        let present: Vec<String> = sqlx::query_scalar(
-            "SELECT attname::text FROM pg_attribute \
-             WHERE attrelid = to_regclass('nws_alerts') AND attname = ANY($1) AND NOT attisdropped",
+        add_missing_columns(
+            &self.pool,
+            "nws_alerts",
+            &NWS_ALERTS_ADDED_COLUMNS,
+            "NWS alerts",
         )
-        .bind(&names)
-        .fetch_all(&self.pool)
         .await
-        .map_err(failed)?;
-        for (name, sql_type) in NWS_ALERTS_ADDED_COLUMNS {
-            if present.iter().any(|p| p == name) {
-                continue;
-            }
-            for attempt in 1.. {
-                let mut tx = self.pool.begin().await.map_err(failed)?;
-                let added = async {
-                    sqlx::query(&format!(
-                        "SET LOCAL lock_timeout = {NWS_ALERTS_ALTER_LOCK_TIMEOUT_MS}"
-                    ))
-                    .execute(&mut *tx)
-                    .await?;
-                    sqlx::query(&format!(
-                        "ALTER TABLE nws_alerts ADD COLUMN IF NOT EXISTS {name} {sql_type}"
-                    ))
-                    .execute(&mut *tx)
-                    .await
-                };
-                match added.await {
-                    Ok(_) => {
-                        tx.commit().await.map_err(failed)?;
-                        break;
-                    }
-                    // 55P03: the lock was not granted in time; whoever holds it will let go
-                    Err(sqlx::Error::Database(d))
-                        if d.code().as_deref() == Some("55P03")
-                            && attempt < NWS_ALERTS_ALTER_ATTEMPTS =>
-                    {
-                        tracing::warn!(
-                            column = name,
-                            attempt,
-                            "NWS alerts migration: nws_alerts is locked; trying again"
-                        );
-                        drop(tx);
-                        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-                    }
-                    Err(e) => return Err(failed(e)),
-                }
-            }
-        }
-        Ok(())
     }
 
     /// Get a reference to the underlying connection pool.
@@ -2301,17 +2240,9 @@ CREATE TABLE IF NOT EXISTS datasets (
 );
 
 -- Sub-hourly products (HRRR wrfsubhf) put four datasets in one forecast hour, so the lead time
--- is hour + minute. Existing databases get the column (instantly, with every row at 0), then the
--- unique key that includes it, and only then lose the old key -- never a moment without one.
--- A fresh database skips the table's old key entirely: the CREATE TABLE above has none.
-ALTER TABLE datasets ADD COLUMN IF NOT EXISTS forecast_minute SMALLINT NOT NULL DEFAULT 0;
-CREATE UNIQUE INDEX IF NOT EXISTS datasets_model_parameter_level_ref_fh_fm_key
-    ON datasets(model, parameter, level, reference_time, forecast_hour, forecast_minute);
-ALTER TABLE datasets DROP CONSTRAINT IF EXISTS datasets_model_parameter_level_reference_time_forecast_hour_key;
-
-CREATE INDEX IF NOT EXISTS idx_datasets_model_param ON datasets(model, parameter);
-CREATE INDEX IF NOT EXISTS idx_datasets_valid_time ON datasets(valid_time DESC);
-CREATE INDEX IF NOT EXISTS idx_datasets_status ON datasets(status);
+-- is hour + minute. A database from before that gets the forecast_minute column, the unique key
+-- that includes it and loses its old key in Catalog::migrate, which looks first and only then
+-- alters. A fresh database has none of that to do: the CREATE TABLE above is already current.
 
 CREATE TABLE IF NOT EXISTS layer_styles (
     id UUID PRIMARY KEY,
@@ -2323,6 +2254,206 @@ CREATE TABLE IF NOT EXISTS layer_styles (
     UNIQUE(layer_id, style_name)
 )
 "#;
+
+/// Columns of `datasets` that a table made by an older release lacks, with their definitions.
+/// Adding `forecast_minute` is instant (a constant default), with every existing row at 0.
+const DATASETS_ADDED_COLUMNS: [(&str, &str); 1] =
+    [("forecast_minute", "SMALLINT NOT NULL DEFAULT 0")];
+
+/// Indexes of `datasets`, created after [`DATASETS_ADDED_COLUMNS`] exist. Each is looked up
+/// before it is created (see `apply_schema`).
+const DATASETS_INDEXES_SQL: &str = r#"
+CREATE UNIQUE INDEX IF NOT EXISTS datasets_model_parameter_level_ref_fh_fm_key
+    ON datasets(model, parameter, level, reference_time, forecast_hour, forecast_minute);
+CREATE INDEX IF NOT EXISTS idx_datasets_model_param ON datasets(model, parameter);
+CREATE INDEX IF NOT EXISTS idx_datasets_valid_time ON datasets(valid_time DESC);
+CREATE INDEX IF NOT EXISTS idx_datasets_status ON datasets(status)
+"#;
+
+/// The unique key of `datasets` from before `forecast_minute`, dropped once the new one exists
+/// (never a moment without one).
+const DATASETS_OLD_UNIQUE_KEY: &str =
+    "datasets_model_parameter_level_reference_time_forecast_hour_key";
+
+/// How long a startup DDL statement waits for its lock (ms), and how many times it is tried.
+/// Short, so that the readers and writers queueing behind the waiting request are released
+/// after two seconds at most. A start that cannot get its lock in five tries fails.
+const MIGRATION_LOCK_TIMEOUT_MS: u32 = 2000;
+const MIGRATION_LOCK_ATTEMPTS: u32 = 5;
+
+/// The index that a `CREATE [UNIQUE] INDEX IF NOT EXISTS <name> ...` statement creates.
+/// `None` for any other statement.
+fn index_created_by(statement: &str) -> Option<&str> {
+    let words: Vec<&str> = statement
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("--"))
+        .flat_map(str::split_whitespace)
+        .take(7)
+        .collect();
+    let upper: Vec<String> = words.iter().map(|w| w.to_ascii_uppercase()).collect();
+    let upper: Vec<&str> = upper.iter().map(String::as_str).collect();
+    let name = match upper.as_slice() {
+        ["CREATE", "INDEX", "IF", "NOT", "EXISTS", _, ..] => words[5],
+        ["CREATE", "UNIQUE", "INDEX", "IF", "NOT", "EXISTS", _] => words[6],
+        _ => return None,
+    };
+    let plain = !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+    plain.then_some(name)
+}
+
+/// Run one DDL statement under [`MIGRATION_LOCK_TIMEOUT_MS`], trying again when the lock was
+/// not granted in time. `what` names the schema in the error.
+async fn execute_ddl_bounded(pool: &PgPool, sql: &str, what: &str) -> WmsResult<()> {
+    let failed = |e: sqlx::Error| WmsError::DatabaseError(format!("{what} migration failed: {e}"));
+    for attempt in 1.. {
+        let mut tx = pool.begin().await.map_err(failed)?;
+        let ran = async {
+            sqlx::query(&format!(
+                "SET LOCAL lock_timeout = {MIGRATION_LOCK_TIMEOUT_MS}"
+            ))
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query(sql).execute(&mut *tx).await
+        };
+        match ran.await {
+            Ok(_) => {
+                tx.commit().await.map_err(failed)?;
+                break;
+            }
+            // 55P03: the lock was not granted in time; whoever holds it will let go
+            Err(sqlx::Error::Database(d))
+                if d.code().as_deref() == Some("55P03") && attempt < MIGRATION_LOCK_ATTEMPTS =>
+            {
+                tracing::warn!(
+                    schema = what,
+                    attempt,
+                    statement = sql
+                        .lines()
+                        .find(|l| !l.trim_start().starts_with("--"))
+                        .unwrap_or(""),
+                    "Migration: the table is locked; trying again"
+                );
+                drop(tx);
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+            Err(e) => return Err(failed(e)),
+        }
+    }
+    Ok(())
+}
+
+/// Run a schema that is applied at every service start: its `;`-separated statements, one at a
+/// time (so no statement body may contain a `;`, comments included).
+///
+/// On a schema that is already current this asks for no table lock: `CREATE TABLE IF NOT
+/// EXISTS` returns before locking anything, and an index that exists is skipped here, because
+/// `CREATE INDEX IF NOT EXISTS` locks the table against writes before it looks. What does have
+/// to run, runs under a short lock timeout (see [`execute_ddl_bounded`]).
+async fn apply_schema(pool: &PgPool, schema: &str, what: &str) -> WmsResult<()> {
+    for statement in schema.split(';') {
+        let trimmed = statement.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(index) = index_created_by(trimmed) {
+            let exists: bool = sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL")
+                .bind(index)
+                .fetch_one(pool)
+                .await
+                .map_err(|e| WmsError::DatabaseError(format!("{what} migration failed: {e}")))?;
+            if exists {
+                continue;
+            }
+        }
+        execute_ddl_bounded(pool, trimmed, what).await?;
+    }
+    Ok(())
+}
+
+/// Add those of `columns` (name, definition) that `table` lacks.
+///
+/// `ALTER TABLE ... ADD COLUMN IF NOT EXISTS` takes an `ACCESS EXCLUSIVE` lock before it looks
+/// whether the column is there, so the columns are looked up first and the `ALTER` runs only
+/// for one that is missing.
+async fn add_missing_columns(
+    pool: &PgPool,
+    table: &str,
+    columns: &[(&str, &str)],
+    what: &str,
+) -> WmsResult<()> {
+    let names: Vec<&str> = columns.iter().map(|(n, _)| *n).collect();
+    let present: Vec<String> = sqlx::query_scalar(
+        "SELECT attname::text FROM pg_attribute \
+         WHERE attrelid = to_regclass($1) AND attname::text = ANY($2) AND NOT attisdropped",
+    )
+    .bind(table)
+    .bind(&names)
+    .fetch_all(pool)
+    .await
+    .map_err(|e| WmsError::DatabaseError(format!("{what} migration failed: {e}")))?;
+    for (name, definition) in columns {
+        if present.iter().any(|p| p == name) {
+            continue;
+        }
+        let sql = format!("ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {name} {definition}");
+        execute_ddl_bounded(pool, &sql, what).await?;
+    }
+    Ok(())
+}
+
+/// Drop `constraint` from `table` if the table still has it (looked up first, for the same
+/// reason as in [`add_missing_columns`]).
+async fn drop_constraint_if_present(
+    pool: &PgPool,
+    table: &str,
+    constraint: &str,
+    what: &str,
+) -> WmsResult<()> {
+    let present: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM pg_constraint \
+         WHERE conrelid = to_regclass($1) AND conname::text = $2)",
+    )
+    .bind(table)
+    .bind(constraint)
+    .fetch_one(pool)
+    .await
+    .map_err(|e| WmsError::DatabaseError(format!("{what} migration failed: {e}")))?;
+    if !present {
+        return Ok(());
+    }
+    let sql = format!("ALTER TABLE {table} DROP CONSTRAINT IF EXISTS {constraint}");
+    execute_ddl_bounded(pool, &sql, what).await
+}
+
+/// Columns of `storm_events` that a table made by an older release lacks (narrative and report
+/// fields from the NOAA Storm Events CSV).
+const STORM_EVENTS_ADDED_COLUMNS: [(&str, &str); 10] = [
+    ("event_narrative", "TEXT"),
+    ("episode_narrative", "TEXT"),
+    ("report_source", "TEXT"),
+    ("damage_property", "TEXT"),
+    ("damage_crops", "TEXT"),
+    ("injuries_direct", "INT"),
+    ("deaths_direct", "INT"),
+    ("begin_location", "TEXT"),
+    ("tor_length_mi", "DOUBLE PRECISION"),
+    ("tor_width_yd", "DOUBLE PRECISION"),
+];
+
+/// Columns of `segment_conditions` that a table made by an older release lacks.
+const SEGMENT_CONDITIONS_ADDED_COLUMNS: [(&str, &str); 1] = [("saturation", "REAL")];
+
+/// The storm-events startup migration: the schema, then the columns an older table lacks (no
+/// index and not the county aggregate depends on those). Shared by `Catalog` and
+/// `StormEventCatalog`.
+pub(crate) async fn migrate_storm_events_schema(pool: &PgPool) -> WmsResult<()> {
+    const WHAT: &str = "Storm events";
+    apply_schema(pool, STORM_EVENTS_SCHEMA_SQL, WHAT).await?;
+    add_missing_columns(pool, "storm_events", &STORM_EVENTS_ADDED_COLUMNS, WHAT).await
+}
 
 /// Database schema SQL for point observations (requires PostGIS).
 /// This is run separately after the main schema to handle PostGIS extension.
@@ -2543,18 +2674,8 @@ CREATE TABLE IF NOT EXISTS storm_events (
     ingested_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
--- Additive migration: add narrative/report columns to existing tables.
--- These are safe no-ops on a fresh install and idempotent on upgrade.
-ALTER TABLE storm_events ADD COLUMN IF NOT EXISTS event_narrative TEXT;
-ALTER TABLE storm_events ADD COLUMN IF NOT EXISTS episode_narrative TEXT;
-ALTER TABLE storm_events ADD COLUMN IF NOT EXISTS report_source TEXT;
-ALTER TABLE storm_events ADD COLUMN IF NOT EXISTS damage_property TEXT;
-ALTER TABLE storm_events ADD COLUMN IF NOT EXISTS damage_crops TEXT;
-ALTER TABLE storm_events ADD COLUMN IF NOT EXISTS injuries_direct INT;
-ALTER TABLE storm_events ADD COLUMN IF NOT EXISTS deaths_direct INT;
-ALTER TABLE storm_events ADD COLUMN IF NOT EXISTS begin_location TEXT;
-ALTER TABLE storm_events ADD COLUMN IF NOT EXISTS tor_length_mi DOUBLE PRECISION;
-ALTER TABLE storm_events ADD COLUMN IF NOT EXISTS tor_width_yd DOUBLE PRECISION;
+-- The narrative/report columns are added to a table made by an older release by
+-- migrate_storm_events_schema (STORM_EVENTS_ADDED_COLUMNS), which looks before it alters.
 
 CREATE INDEX IF NOT EXISTS idx_storm_events_geom_point ON storm_events USING GIST(geom_point);
 CREATE INDEX IF NOT EXISTS idx_storm_events_geom_track ON storm_events USING GIST(geom_track);
@@ -2722,8 +2843,7 @@ CREATE INDEX IF NOT EXISTS idx_segment_conditions_feature_valid
 CREATE INDEX IF NOT EXISTS idx_segment_conditions_valid_time
     ON segment_conditions(valid_time);
 CREATE INDEX IF NOT EXISTS idx_segment_conditions_run_time
-    ON segment_conditions(run_time);
-ALTER TABLE segment_conditions ADD COLUMN IF NOT EXISTS saturation REAL
+    ON segment_conditions(run_time)
 "#;
 
 /// Schema for `trail_physics_progress` -- the durable work ledger the
@@ -2902,6 +3022,122 @@ fn is_open(
 mod tests {
     use super::*;
     use chrono::TimeZone;
+
+    // =========================================================================
+    // startup migrations
+    // =========================================================================
+
+    #[test]
+    fn index_created_by_reads_the_name_of_an_if_not_exists_index_only() {
+        assert_eq!(
+            index_created_by("CREATE INDEX IF NOT EXISTS idx_datasets_status ON datasets(status)"),
+            Some("idx_datasets_status")
+        );
+        assert_eq!(
+            index_created_by(
+                "-- a comment first\n\ncreate unique index if not exists\n    some_key\n    ON t(a, b)"
+            ),
+            Some("some_key")
+        );
+        // Not skippable: the statement has to run (and fail, if it must) as written.
+        assert_eq!(index_created_by("CREATE INDEX idx ON t(a)"), None);
+        assert_eq!(
+            index_created_by("CREATE TABLE IF NOT EXISTS t (a INT)"),
+            None
+        );
+        assert_eq!(
+            index_created_by("CREATE INDEX IF NOT EXISTS \"Odd Name\" ON t(a)"),
+            None
+        );
+        assert_eq!(
+            index_created_by("DROP INDEX CONCURRENTLY IF EXISTS idx_x"),
+            None
+        );
+        assert_eq!(index_created_by(""), None);
+    }
+
+    /// Every statement of the schemas that go through `apply_schema`.
+    fn startup_statements() -> Vec<&'static str> {
+        [
+            SCHEMA_SQL,
+            DATASETS_INDEXES_SQL,
+            STORM_EVENTS_SCHEMA_SQL,
+            SEGMENT_CONDITIONS_SCHEMA_SQL,
+        ]
+        .into_iter()
+        .flat_map(|schema| schema.split(';'))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect()
+    }
+
+    /// On a current schema nothing may ask for a table lock: every statement is either one that
+    /// returns before locking when its object exists, or an index that is looked up first.
+    #[test]
+    fn startup_schemas_hold_only_statements_that_are_free_when_current() {
+        for statement in startup_statements() {
+            let code: String = statement
+                .lines()
+                .filter(|l| !l.trim_start().starts_with("--"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let code = code.trim();
+            let free = code.starts_with("CREATE TABLE IF NOT EXISTS ")
+                || code.starts_with("CREATE EXTENSION IF NOT EXISTS ")
+                || code.starts_with("CREATE MATERIALIZED VIEW IF NOT EXISTS ")
+                || index_created_by(statement).is_some();
+            assert!(free, "takes a lock at every start: {code}");
+        }
+    }
+
+    /// The indexes of `datasets` are all recognised (so all skipped when present), including the
+    /// unique key that `register_dataset`'s ON CONFLICT relies on.
+    #[test]
+    fn datasets_indexes_are_all_looked_up_before_they_are_created() {
+        let names: Vec<&str> = DATASETS_INDEXES_SQL
+            .split(';')
+            .filter_map(index_created_by)
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "datasets_model_parameter_level_ref_fh_fm_key",
+                "idx_datasets_model_param",
+                "idx_datasets_valid_time",
+                "idx_datasets_status",
+            ]
+        );
+    }
+
+    /// A column that is only added by `add_missing_columns` on an old table must also be in the
+    /// `CREATE TABLE`, or a fresh database would get it through an `ALTER` at its first start
+    /// and, worse, the two could drift apart.
+    #[test]
+    fn added_columns_are_part_of_the_create_table_too() {
+        for (schema, columns) in [
+            (SCHEMA_SQL, &DATASETS_ADDED_COLUMNS[..]),
+            (STORM_EVENTS_SCHEMA_SQL, &STORM_EVENTS_ADDED_COLUMNS[..]),
+            (
+                SEGMENT_CONDITIONS_SCHEMA_SQL,
+                &SEGMENT_CONDITIONS_ADDED_COLUMNS[..],
+            ),
+        ] {
+            for (name, definition) in columns {
+                let wanted = format!("{name} {definition}");
+                let found = schema.lines().any(|line| {
+                    let line = line.split_whitespace().collect::<Vec<_>>().join(" ");
+                    line.starts_with(&wanted)
+                });
+                assert!(found, "no `{wanted}` in the CREATE TABLE");
+            }
+        }
+    }
+
+    /// Postgres cuts identifiers at 63 bytes; a longer name here would never match `conname`.
+    #[test]
+    fn the_old_datasets_key_name_fits_a_postgres_identifier() {
+        assert!(DATASETS_OLD_UNIQUE_KEY.len() <= 63);
+    }
 
     // =========================================================================
     // stitch_valid_times
@@ -3315,9 +3551,6 @@ mod tests {
 /// `CREATE TABLE IF NOT EXISTS` leaves such a table as it is; see `Catalog::migrate_nws_alerts`.
 const NWS_ALERTS_ADDED_COLUMNS: [(&str, &str); 2] =
     [("content_hash", "TEXT"), ("hashed_seen_at", "TIMESTAMPTZ")];
-/// How long the `ALTER TABLE` that adds one waits for its lock (ms), and how many times it is tried.
-const NWS_ALERTS_ALTER_LOCK_TIMEOUT_MS: u32 = 2000;
-const NWS_ALERTS_ALTER_ATTEMPTS: u32 = 5;
 
 /// NWS alerts (api.weather.gov). See `storage::nws_alerts`.
 ///
