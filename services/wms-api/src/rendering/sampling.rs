@@ -216,9 +216,13 @@ pub async fn query_point_value(
         }
     };
 
-    // Check for missing/no-data values (MRMS uses -99 and -999)
-    const MISSING_VALUE_THRESHOLD: f32 = -90.0;
-    if value <= MISSING_VALUE_THRESHOLD || value.is_nan() {
+    // Missing / no-data check. Only NaN means "no data": sentinel values (MRMS -99
+    // / -999 and the like) are converted to NaN at ingestion via each parameter's
+    // valid_range, and `query_point_from_zarr` already maps the Zarr fill value to
+    // `None`. A blanket `value <= -90` test here reported every legitimate large
+    // negative value (CIN of -150 J/kg, net long-wave or ground heat flux below
+    // -90 W/m2) as missing.
+    if is_missing_point_value(value) {
         // Return a "no data" response with NaN value
         // The JSON serialization will handle NaN appropriately
         return Ok(vec![FeatureInfo {
@@ -271,6 +275,14 @@ pub async fn query_point_value(
         reference_time: Some(entry.reference_time.to_rfc3339()),
         level: Some(entry.level.clone()),
     }])
+}
+
+/// True when a sampled grid value means "no data at this point".
+///
+/// Missing data reaches the sampler as NaN (see the call site); any finite
+/// value, however negative, is data.
+pub fn is_missing_point_value(value: f32) -> bool {
+    value.is_nan()
 }
 
 /// Catalog entry for one wind component (`UGRD` / `VGRD`).
@@ -868,6 +880,22 @@ fn get_parameter_display_name(parameter: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// WX-037 / F-REND-08: only NaN is "no data"; large negative values are data.
+    #[test]
+    fn large_negative_values_are_data_not_missing() {
+        // CIN (J/kg), net long-wave / sensible / ground heat flux (W/m2), and the old
+        // MRMS sentinels, which never reach the sampler (NaN after ingestion).
+        for v in [
+            -90.0f32, -90.5, -150.0, -200.0, -500.0, -99.0, -999.0, 0.0, 42.0,
+        ] {
+            assert!(
+                !is_missing_point_value(v),
+                "{v} must be reported as a value"
+            );
+        }
+        assert!(is_missing_point_value(f32::NAN));
+    }
     use crate::layer_config::{UnitConfig, UnitConversion};
 
     // ==================== MRMS-family grid sampling ====================
