@@ -318,19 +318,23 @@ fn data_png_saturates_out_of_range_values_as_valid() {
         panic!()
     };
     let px: Vec<[u16; 2]> = buf.pixels().map(|p| p.0).collect();
-    assert_eq!(
-        px,
-        vec![[0, 65535], [65535, 65535], [65535, 65535], [0, 65535]]
-    );
+    // WX-017: finite out-of-range values still saturate (documented), but an infinity
+    // is not data and is written as a no-data pixel (it used to be a valid range end).
+    assert_eq!(px, vec![[0, 65535], [65535, 65535], [0, 0], [0, 0]]);
     // all-equal data gets a +/-0.5 range from compute_data_range, so it survives
     let same = vec![Some(7.0f32); 4];
     let (lo, hi) = compute_data_range(&same);
     assert_eq!((lo, hi), (6.5, 7.5));
-    // an infinity in the data collapses the automatic range to (0, 1)
+    // WX-017: an infinity no longer collapses the automatic range to (0, 1)
     assert_eq!(
         compute_data_range(&[Some(250.0), Some(f32::INFINITY)]),
-        (0.0, 1.0)
+        (249.5, 250.5)
     );
+    assert_eq!(
+        compute_data_range(&[Some(250.0), Some(f32::NEG_INFINITY), Some(260.0), None]),
+        (250.0, 260.0)
+    );
+    assert_eq!(compute_data_range(&[Some(f32::INFINITY), None]), (0.0, 1.0));
 }
 
 /// The quantiser truncates instead of rounding: the decoded value is biased low and the
@@ -372,4 +376,75 @@ fn data_png_text_chunks_are_latin1_finding() {
         &[0xB0, b'C'],
         "units bytes {units:02X?} (Latin-1 for the degree sign is B0)"
     );
+}
+
+/// WX-017: 16-bit quantisation rounds too (error <= half a level, no bias), and the
+/// web client's decode `gray / 255 * (max - min) + min` (webgl-spa edr-client.ts) of an
+/// 8-bit temperature tile over 150..350 K is within half a step (0.39 K) of the input.
+#[test]
+fn data_png_rounds_to_the_nearest_level_at_both_depths() {
+    let (min, max) = (0.0f32, 65535.0f32);
+    let data: Vec<Option<f32>> = (0..4000).map(|i| Some(i as f32 * 16.37 + 0.3)).collect();
+    let enc = DataPngEncoder::new(min, max)
+        .encode(&data, 4000, 1)
+        .unwrap();
+    let DynamicImage::ImageLumaA16(buf) = image::load_from_memory(&enc.png_bytes).unwrap() else {
+        panic!()
+    };
+    let (mut worst, mut bias) = (0.0f32, 0.0f64);
+    for (i, p) in buf.pixels().enumerate() {
+        let d = p.0[0] as f32 - data[i].unwrap(); // LSB == 1.0
+        worst = worst.max(d.abs());
+        bias += d as f64;
+    }
+    bias /= 4000.0;
+    assert!(worst <= 0.5 + 1e-2, "16-bit worst error {worst} LSB");
+    assert!(bias.abs() < 0.05, "16-bit mean bias {bias} LSB");
+
+    let (min, max) = (150.0f32, 350.0f32);
+    let data: Vec<Option<f32>> = (0..2000).map(|i| Some(150.0 + i as f32 * 0.1)).collect();
+    let enc = DataPng8BitEncoder::new(min, max)
+        .encode_with_metadata(&data, 2000, 1, "TMP", "K", [0.0, 0.0, 1.0, 1.0])
+        .unwrap();
+    let DynamicImage::ImageLumaA8(buf) = image::load_from_memory(&enc.png_bytes).unwrap() else {
+        panic!()
+    };
+    let step = (max - min) / 255.0;
+    for (i, p) in buf.pixels().enumerate() {
+        let decoded = p.0[0] as f32 / 255.0 * (max - min) + min;
+        let err = (decoded - data[i].unwrap()).abs();
+        assert!(
+            err <= step / 2.0 + 1e-3,
+            "value {:?} decodes {decoded}",
+            data[i]
+        );
+    }
+}
+
+/// WX-017: text that does not fit Latin-1 goes into an iTXt chunk as UTF-8; Latin-1
+/// text stays a tEXt chunk with one byte per character.
+#[test]
+fn data_png_non_latin1_text_uses_itxt() {
+    let enc = DataPngEncoder::new(0.0, 1.0)
+        .encode_with_metadata(
+            &[Some(0.5)],
+            1,
+            1,
+            "PWAT",
+            "kg m\u{207b}\u{b2}",
+            [0.0, 0.0, 1.0, 1.0],
+        )
+        .unwrap();
+    assert!(!text_chunks(&enc.png_bytes).contains_key("EDR:units"));
+    let itxt: Vec<Vec<u8>> = chunks(&enc.png_bytes)
+        .into_iter()
+        .filter(|c| c.0 == "iTXt")
+        .map(|c| c.1)
+        .collect();
+    assert_eq!(itxt.len(), 1);
+    let mut want = b"EDR:units\0\0\0\0\0".to_vec();
+    want.extend_from_slice("kg m\u{207b}\u{b2}".as_bytes());
+    assert_eq!(itxt[0], want);
+    // the image still decodes
+    assert!(image::load_from_memory(&enc.png_bytes).is_ok());
 }

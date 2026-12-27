@@ -125,6 +125,14 @@ pub struct EncodedDataPng {
 }
 
 /// Encoder for converting grid data to 16-bit PNG
+///
+/// Quantisation contract (shared with [`DataPng8BitEncoder`] and the web client's
+/// `pixel / levels * (max - min) + min` decode):
+/// * a finite value is stored as the NEAREST of the `levels + 1` codes spanning
+///   `[min_value, max_value]`, so the decoded value is within half a step;
+/// * a finite value outside the range SATURATES at the nearer end and is stored as
+///   valid data - callers that pass their own range must make it cover the data;
+/// * `None`, NaN and +/-infinity are no-data: gray 0 with alpha 0.
 pub struct DataPngEncoder {
     /// Minimum value for normalization
     pub min_value: f32,
@@ -253,16 +261,21 @@ impl DataPngEncoder {
 
         for value in data {
             match value {
-                Some(v) if !v.is_nan() => {
-                    // Normalize to 0.0-1.0
+                // Only finite values are data: NaN and +/-infinity are written as
+                // no-data (transparent), never as a valid pixel at a range end.
+                Some(v) if v.is_finite() => {
+                    // Normalize to 0.0-1.0. A finite value outside [min, max]
+                    // saturates at the nearer end (see the encoder documentation).
                     let normalized = if range > 0.0 {
                         ((v - self.min_value) / range).clamp(0.0, 1.0)
                     } else {
                         0.5 // If min == max, use middle value
                     };
 
-                    // Convert to 16-bit
-                    let uint16_value = (normalized * 65535.0) as u16;
+                    // Convert to 16-bit, rounding to the NEAREST level: the decoded
+                    // value is then within half a level of the input and unbiased
+                    // (truncating biased it low by half a level, up to a whole one).
+                    let uint16_value = (normalized * 65535.0).round() as u16;
 
                     // Gray channel (16-bit big-endian)
                     pixels.push((uint16_value >> 8) as u8);
@@ -350,22 +363,26 @@ impl DataPngEncoder {
     }
 }
 
-/// Compute min and max from data, ignoring None values.
+/// Compute min and max from data, ignoring None and non-finite values.
 ///
-/// Returns (min, max) tuple. If all values are None/NaN, returns (0.0, 1.0).
+/// Returns (min, max) tuple. If there is no finite value, returns (0.0, 1.0).
 /// If all values are the same, returns a range of +/- 0.5 around that value.
+///
+/// NaN and +/-infinity are not data (the encoders write them as no-data pixels),
+/// so they do not take part in the range: one infinite value used to collapse
+/// the range to (0, 1) and saturate every real value.
 pub fn compute_data_range(data: &[Option<f32>]) -> (f32, f32) {
     let mut min_val = f32::INFINITY;
     let mut max_val = f32::NEG_INFINITY;
 
     for value in data.iter().flatten() {
-        if !value.is_nan() {
+        if value.is_finite() {
             min_val = min_val.min(*value);
             max_val = max_val.max(*value);
         }
     }
 
-    // Handle case where all values are None or NaN
+    // Handle case where no value is finite
     if min_val.is_infinite() || max_val.is_infinite() {
         (0.0, 1.0)
     } else if (max_val - min_val).abs() < f32::EPSILON {
@@ -393,18 +410,40 @@ fn write_chunk(png: &mut Vec<u8>, chunk_type: &[u8; 4], data: &[u8]) {
     png.extend_from_slice(&crc.to_be_bytes());
 }
 
-/// Write a tEXt metadata chunk
+/// Write a textual metadata chunk (keyword / value pair).
 ///
-/// PNG tEXt chunks contain keyword-value pairs.
-/// Format: keyword (1-79 bytes) + null separator + text value
+/// PNG `tEXt` is Latin-1 (ISO 8859-1) by specification. A value whose characters
+/// all fit Latin-1 (e.g. "°C") is written as `tEXt` in Latin-1 - one byte per
+/// character, not its UTF-8 bytes, which conforming readers show as mojibake.
+/// Anything else (e.g. "µg/m³" fits, "kg m⁻²" does not) is written as an
+/// uncompressed `iTXt` chunk, whose text is UTF-8.
+///
+/// tEXt: keyword (1-79 bytes) + null separator + Latin-1 text.
+/// iTXt: keyword + null + compression flag (0) + compression method (0) +
+///       language tag + null + translated keyword + null + UTF-8 text.
 pub fn write_text_chunk(png: &mut Vec<u8>, keyword: &str, text: &str) {
-    // tEXt chunk format: keyword + null byte + text
-    let mut data = Vec::with_capacity(keyword.len() + 1 + text.len());
-    data.extend_from_slice(keyword.as_bytes());
-    data.push(0); // Null separator
-    data.extend_from_slice(text.as_bytes());
+    let latin1: Option<Vec<u8>> = text.chars().map(|c| u8::try_from(c as u32).ok()).collect();
 
-    write_chunk(png, b"tEXt", &data);
+    match latin1 {
+        Some(bytes) => {
+            let mut data = Vec::with_capacity(keyword.len() + 1 + bytes.len());
+            data.extend_from_slice(keyword.as_bytes());
+            data.push(0); // Null separator
+            data.extend_from_slice(&bytes);
+            write_chunk(png, b"tEXt", &data);
+        }
+        None => {
+            let mut data = Vec::with_capacity(keyword.len() + 5 + text.len());
+            data.extend_from_slice(keyword.as_bytes());
+            data.push(0); // Null separator
+            data.push(0); // compression flag: uncompressed
+            data.push(0); // compression method
+            data.push(0); // empty language tag + null
+            data.push(0); // empty translated keyword + null
+            data.extend_from_slice(text.as_bytes());
+            write_chunk(png, b"iTXt", &data);
+        }
+    }
 }
 
 /// Deflate Grayscale+Alpha image data for IDAT chunk (8-bit mode)
@@ -547,16 +586,18 @@ impl DataPng8BitEncoder {
 
         for value in data {
             match value {
-                Some(v) if !v.is_nan() => {
-                    // Normalize to 0.0-1.0
+                // Only finite values are data (NaN / infinity -> no-data pixel)
+                Some(v) if v.is_finite() => {
+                    // Normalize to 0.0-1.0; finite out-of-range values saturate
                     let normalized = if range > 0.0 {
                         ((v - self.min_value) / range).clamp(0.0, 1.0)
                     } else {
                         0.5 // If min == max, use middle value
                     };
 
-                    // Convert to 8-bit
-                    let gray = (normalized * 255.0) as u8;
+                    // Convert to 8-bit, rounding to the nearest level (decoders
+                    // compute `gray / 255 * (max - min) + min`)
+                    let gray = (normalized * 255.0).round() as u8;
                     let alpha = 255u8; // Valid data
 
                     pixels.push(gray);
@@ -702,12 +743,25 @@ mod tests {
         assert_eq!(pixels[2], 0xFF); // Alpha high byte = 0xFF (valid)
         assert_eq!(pixels[3], 0xFF); // Alpha low byte = 0xFF (valid)
 
-        // Test middle value (50.0) -> should encode to ~0x7FFF (32767)
+        // Test middle value (50.0): 50/100 * 65535 = 32767.5, rounded to the
+        // nearest level (half away from zero) = 32768 = 0x8000
         let data = vec![Some(50.0)];
         let pixels = encoder.encode_to_gray_alpha_16bit(&data);
-        // 50/100 * 65535 = 32767.5 -> 32767 = 0x7FFF
-        assert_eq!(pixels[0], 127); // Gray high byte = 0x7F
-        assert_eq!(pixels[1], 255); // Gray low byte = 0xFF
+        assert_eq!(pixels[0], 128); // Gray high byte = 0x80
+        assert_eq!(pixels[1], 0); // Gray low byte = 0x00
+
+        // 30.0 -> 19660.5 -> 19661 would be a tie as well; 30.001 is not: 19661.155
+        let pixels = encoder.encode_to_gray_alpha_16bit(&[Some(30.001)]);
+        assert_eq!(u16::from_be_bytes([pixels[0], pixels[1]]), 19661);
+        // rounds up from above the half: 0.0008 * 655.35 = 0.52 -> 1
+        let pixels = encoder.encode_to_gray_alpha_16bit(&[Some(0.0008)]);
+        assert_eq!(u16::from_be_bytes([pixels[0], pixels[1]]), 1);
+
+        // Infinity is not data
+        let pixels = encoder.encode_to_gray_alpha_16bit(&[Some(f32::INFINITY)]);
+        assert_eq!(pixels, vec![0, 0, 0, 0]);
+        let data = vec![Some(50.0)];
+        let pixels = encoder.encode_to_gray_alpha_16bit(&data);
         assert_eq!(pixels[2], 0xFF); // Alpha high byte
         assert_eq!(pixels[3], 0xFF); // Alpha low byte
     }
@@ -904,11 +958,20 @@ mod tests {
         assert_eq!(pixels[0], 255); // Gray = 255
         assert_eq!(pixels[1], 255); // Alpha = valid
 
-        // Test middle value (50.0) -> should encode to ~127
+        // Test middle value (50.0): 50/100 * 255 = 127.5 -> nearest level 128
         let data = vec![Some(50.0)];
         let pixels = encoder.encode_to_gray_alpha(&data);
-        assert_eq!(pixels[0], 127); // Gray = 127 (50/100 * 255 = 127.5)
+        assert_eq!(pixels[0], 128);
         assert_eq!(pixels[1], 255); // Alpha = valid
+
+        // 49.9 -> 127.245 -> 127; 0.3 -> 0.765 -> 1 (truncation gave 0)
+        assert_eq!(encoder.encode_to_gray_alpha(&[Some(49.9)])[0], 127);
+        assert_eq!(encoder.encode_to_gray_alpha(&[Some(0.3)])[0], 1);
+        // Infinity is not data
+        assert_eq!(
+            encoder.encode_to_gray_alpha(&[Some(f32::NEG_INFINITY)]),
+            vec![0, 0]
+        );
     }
 
     #[test]
