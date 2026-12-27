@@ -25,7 +25,7 @@ use crate::content_negotiation::{check_png_not_supported, negotiate_format, Outp
 use crate::handlers::forecast_params::{
     validate_not_observation_data, ForecastParams, ForecastQueryStrategy,
 };
-use crate::handlers::run_selection::{self, SeriesSpan};
+use crate::handlers::run_selection::{self, Answered, SeriesMode, SeriesSpan};
 use crate::limits::ResponseSizeEstimate;
 use crate::metrics::{
     extract_client_ip, extract_user_agent, format_from_output, EndpointType, FormatType, Timer,
@@ -91,10 +91,12 @@ pub struct PositionQueryParams {
     #[serde(rename = "forecast-hour")]
     pub forecast_hour: Option<String>,
 
-    /// `true`: answer a forecast time series from the newest run PER VALID TIME (several runs
-    /// stitched together) instead of from one run. See `handlers::run_selection`.
-    #[serde(rename = "stitch-runs")]
-    pub stitch_runs: Option<String>,
+    /// `true`: answer a forecast time series from ONE run (the newest that covers the
+    /// request) instead of the default, the newest run PER VALID TIME (several runs stitched
+    /// together). See `handlers::run_selection`. (`stitch-runs`, the parameter this replaces,
+    /// is not read any more: an unknown parameter, so `stitch-runs=true` still works.)
+    #[serde(rename = "single-run")]
+    pub single_run: Option<String>,
 }
 
 impl_time_selectors!(PositionQueryParams);
@@ -752,19 +754,20 @@ async fn position_query(
             );
         }
     }
-    // ... and a forecast time series that names none is answered from ONE run, the newest that
-    // covers the request, unless the request asks for runs stitched per valid time.
-    let stitch_runs = params
-        .stitch_runs
-        .as_deref()
-        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1"));
-    let series_run = if is_observation_model || named_run.is_some() || stitch_runs {
-        None
-    } else {
-        datetime_query
+    // ... and a forecast time series that names none is STITCHED, the newest run per valid
+    // time, unless the request asks for a single run: then the newest run that covers it.
+    let single_run = match run_selection::wants_single_run(params.single_run.as_deref()) {
+        Ok(single_run) => single_run,
+        Err(why) => {
+            return error_response(StatusCode::BAD_REQUEST, ExceptionResponse::bad_request(why));
+        }
+    };
+    let series_run = match run_selection::series_mode(named_run, single_run) {
+        SeriesMode::SingleRun if !is_observation_model && named_run.is_none() => datetime_query
             .as_ref()
             .filter(|dq| dq.is_multi_time())
-            .and_then(|dq| run_selection::series_run(&run_times, &SeriesSpan::of(dq)))
+            .and_then(|dq| run_selection::series_run(&run_times, &SeriesSpan::of(dq))),
+        _ => None,
     };
     let answering_run = named_run.or(series_run);
 
@@ -1587,40 +1590,39 @@ async fn position_query(
         }
     }
 
+    // Which run(s) the values are from: always reported for forecast data, in the header and
+    // in the body (WX-084).
+    let answered = if is_observation_model {
+        None
+    } else {
+        Answered::of(reference_time, is_multi_time, &run_times, &series_instants)
+    };
+    let annotate = |body: serde_json::Value| match &answered {
+        Some(answered) => answered.annotate(body),
+        None => body,
+    };
+
     // Serialize response based on requested format
-    let (json, content_type) = match output_format {
-        OutputFormat::GeoJson => {
-            let geojson = EdrFeatureCollection::from(&coverage);
-            match serde_json::to_string_pretty(&geojson) {
-                Ok(j) => (j, output_format.content_type()),
-                Err(e) => {
-                    tracing::error!("Failed to serialize GeoJSON: {}", e);
-                    return error_response(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        ExceptionResponse::internal_error("Failed to serialize response"),
-                    );
-                }
-            }
-        }
-        OutputFormat::CoverageJson => match serde_json::to_value(&coverage)
-            .map(|body| match reference_time {
-                Some(run) if !is_observation_model => run_selection::with_reference_time(body, run),
-                _ => body,
-            })
-            .and_then(|body| serde_json::to_string_pretty(&body))
-        {
-            Ok(j) => (j, output_format.content_type()),
-            Err(e) => {
-                tracing::error!("Failed to serialize CoverageJSON: {}", e);
-                return error_response(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    ExceptionResponse::internal_error("Failed to serialize response"),
-                );
-            }
-        },
+    let serialized = match output_format {
+        OutputFormat::GeoJson => serde_json::to_value(EdrFeatureCollection::from(&coverage)),
+        OutputFormat::CoverageJson => serde_json::to_value(&coverage),
         OutputFormat::Png => {
             // PNG is rejected earlier in check_png_not_supported, this should never be reached
             unreachable!("PNG format should have been rejected earlier")
+        }
+    };
+    let content_type = output_format.content_type();
+    let json = match serialized
+        .map(annotate)
+        .and_then(|body| serde_json::to_string_pretty(&body))
+    {
+        Ok(json) => json,
+        Err(e) => {
+            tracing::error!("Failed to serialize the position response: {}", e);
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                ExceptionResponse::internal_error("Failed to serialize response"),
+            );
         }
     };
 
@@ -1649,13 +1651,9 @@ async fn position_query(
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, content_type)
         .header(header::CACHE_CONTROL, cache_control);
-    // Which run the values are from: one run, or (only when asked for) several stitched.
-    if !is_observation_model {
-        if let Some(run) = reference_time {
-            response = response.header(REFERENCE_TIME_HEADER, run_selection::rfc3339(run));
-        } else if is_multi_time && stitch_runs {
-            response = response.header(REFERENCE_TIME_HEADER, "stitched");
-        }
+    // Which run the values are from: one run's reference time, or `stitched`.
+    if let Some(answered) = &answered {
+        response = response.header(REFERENCE_TIME_HEADER, answered.header_value());
     }
     response.body(json.into()).unwrap()
 }

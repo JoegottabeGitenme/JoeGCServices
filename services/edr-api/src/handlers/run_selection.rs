@@ -9,15 +9,20 @@
 //!      there is more than one (`datetime` is ignored);
 //!    - `run` alone: every forecast hour the run holds;
 //!    - `run` + `datetime` (no `forecast-hour`): `datetime` selects among the run's own times.
-//! 2. **A forecast time series that names no run is answered from ONE run** (it used to take,
-//!    per valid time, the newest run that had it, with nothing in the response marking the
-//!    seams; for run-total accumulations a seam is a jump). The run is *the newest run that
-//!    covers the request*, see [`series_run`]. The response says which:
-//!    `X-EDR-Reference-Time` header and a `referenceTime` member of the body.
-//!    `stitch-runs=true` asks for the old behaviour (newest run per valid time; no single
-//!    reference time, the header says `stitched`).
+//! 2. **A forecast time series that names no run is STITCHED**: per valid time, the newest
+//!    run that holds it (owner decision 2026-12-27, replacing the single-run default of the
+//!    day before). So a series reaches back over hours older than the newest run and forward
+//!    beyond the short cycles, at the price of seams between runs: for run-total
+//!    accumulations a seam is a jump.
+//!    - `single-run=true` asks for ONE run instead: *the newest run that covers the
+//!      request*, see [`series_run`]. (The removed `stitch-runs` parameter is ignored:
+//!      stitching is the default.)
 //! 3. A single instant with no run named is the newest run that holds that valid time, as
 //!    before (one run by construction).
+//!
+//! **The response always says which** (see [`Answered`]): the `X-EDR-Reference-Time` header
+//! is the run's reference time, or the word `stitched`; the body's top-level `referenceTime`
+//! member is the same, and `referenceTimes` lists every run the answer draws on.
 //!
 //! Observation collections have no runs; none of this applies to them.
 
@@ -149,8 +154,8 @@ impl SeriesSpan {
     }
 }
 
-/// The run a forecast time series is answered from when the request names none: **the newest
-/// run that covers the request**.
+/// The run a forecast time series is answered from when the request asks for a single run
+/// (`single-run=true`) and names none: **the newest run that covers the request**.
 ///
 /// A run holds nothing before its own reference time, so what a run can cover of a request is
 /// its forecast horizon: a run covers the request when its last valid time reaches the end of
@@ -166,7 +171,8 @@ impl SeriesSpan {
 ///
 /// The response holds only what the chosen run has: the part of an interval before the run's
 /// reference time or after its last hour is absent, and the instants of a list that it lacks
-/// are null. (History across runs is what `stitch-runs=true` or the per-run instances give.)
+/// are null. (History across runs is what the default, stitched series or the per-run
+/// instances give.)
 ///
 /// `None` when no run has any time in the request.
 pub fn series_run(runs: &RunTimes, span: &SeriesSpan) -> Option<DateTime<Utc>> {
@@ -200,16 +206,130 @@ pub fn rfc3339(time: DateTime<Utc>) -> String {
     time.format("%Y-%m-%dT%H:%M:%SZ").to_string()
 }
 
-/// Add the run a response was answered from to a serialised CoverageJSON / GeoJSON body, as a
-/// top-level `referenceTime` member (both formats allow members of their own).
-pub fn with_reference_time(mut body: serde_json::Value, run: DateTime<Utc>) -> serde_json::Value {
-    if let Some(object) = body.as_object_mut() {
-        object.insert(
-            "referenceTime".to_string(),
-            serde_json::Value::String(rfc3339(run)),
-        );
+/// The `single-run` parameter: `true` / `1` asks for a series from one run, `false` / `0` /
+/// empty / absent for the default (stitched). Anything else is an error rather than a guess:
+/// a mistyped `single-run=yes` silently answered stitched would be the unmarked-seam problem
+/// again.
+pub fn wants_single_run(single_run: Option<&str>) -> Result<bool, String> {
+    match single_run.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        None | Some("") | Some("false") | Some("0") => Ok(false),
+        Some("true") | Some("1") => Ok(true),
+        Some(other) => Err(format!(
+            "Invalid single-run '{other}'. Expected true or false."
+        )),
     }
-    body
+}
+
+/// How a forecast time series that may span runs is answered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SeriesMode {
+    /// Per valid time, the newest run holding it (the default)
+    Stitched,
+    /// One run for the whole series
+    SingleRun,
+}
+
+/// The mode of a request: a named run or `single-run=true` is one run, anything else is
+/// stitched.
+pub fn series_mode(named_run: Option<DateTime<Utc>>, single_run: bool) -> SeriesMode {
+    if named_run.is_some() || single_run {
+        SeriesMode::SingleRun
+    } else {
+        SeriesMode::Stitched
+    }
+}
+
+/// The runs a stitched answer draws on: for each of `instants`, the newest run that holds it
+/// (the rule the stitched read applies); distinct, oldest first. An instant no run holds
+/// contributes nothing.
+///
+/// `runs` are the runs of the requested parameters together, so a parameter a run is still
+/// missing at an instant may in fact have been read from the run before it.
+pub fn stitched_runs(runs: &RunTimes, instants: &[DateTime<Utc>]) -> Vec<DateTime<Utc>> {
+    let mut used: Vec<DateTime<Utc>> = instants
+        .iter()
+        .filter_map(|instant| {
+            runs.iter()
+                .rev()
+                .find(|(_, times)| times.binary_search(instant).is_ok())
+                .map(|(run, _)| *run)
+        })
+        .collect();
+    used.sort_unstable();
+    used.dedup();
+    used
+}
+
+/// Which run(s) a forecast answer was read from: what the response reports.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Answered {
+    /// One run: a named run, `single-run=true`, or a single instant
+    Run(DateTime<Utc>),
+    /// Several runs stitched per valid time: the runs drawn on, oldest first (possibly one,
+    /// or none known when no requested instant is held)
+    Stitched(Vec<DateTime<Utc>>),
+}
+
+/// The word that stands for the reference time of a stitched answer.
+pub const STITCHED: &str = "stitched";
+
+impl Answered {
+    /// What a forecast answer reports. `pinned`: the one run every read was pinned to (named
+    /// run or the single run chosen), if any; otherwise the runs follow from the instants
+    /// read. A series is `Stitched` even when one run happens to hold all of it (the mode is
+    /// what the client asked for); a single instant is the one run that holds it. `None`
+    /// when a single instant is held by no run (nothing to report).
+    pub fn of(
+        pinned: Option<DateTime<Utc>>,
+        is_series: bool,
+        runs: &RunTimes,
+        instants_read: &[DateTime<Utc>],
+    ) -> Option<Self> {
+        if let Some(run) = pinned {
+            return Some(Answered::Run(run));
+        }
+        let used = stitched_runs(runs, instants_read);
+        match (is_series, used.as_slice()) {
+            (true, _) => Some(Answered::Stitched(used)),
+            (false, []) => None,
+            (false, [run]) => Some(Answered::Run(*run)),
+            // one instant interpolated between two runs' times
+            (false, _) => Some(Answered::Stitched(used)),
+        }
+    }
+
+    /// The `X-EDR-Reference-Time` value: the run, or `stitched`.
+    pub fn header_value(&self) -> String {
+        match self {
+            Answered::Run(run) => rfc3339(*run),
+            Answered::Stitched(_) => STITCHED.to_string(),
+        }
+    }
+
+    /// Every run drawn on, oldest first.
+    pub fn reference_times(&self) -> Vec<String> {
+        match self {
+            Answered::Run(run) => vec![rfc3339(*run)],
+            Answered::Stitched(runs) => runs.iter().map(|run| rfc3339(*run)).collect(),
+        }
+    }
+
+    /// Add the report to a serialised CoverageJSON / GeoJSON body (both formats allow
+    /// members of their own): `referenceTime` (the run, or `stitched`) and `referenceTimes`
+    /// (every run drawn on).
+    pub fn annotate(&self, mut body: serde_json::Value) -> serde_json::Value {
+        if let Some(object) = body.as_object_mut() {
+            object.insert(
+                "referenceTime".to_string(),
+                serde_json::Value::String(self.header_value()),
+            );
+            object.insert(
+                "referenceTimes".to_string(),
+                serde_json::Value::from(self.reference_times()),
+            );
+        }
+        body
+    }
 }
 
 #[cfg(test)]
@@ -299,6 +419,89 @@ mod tests {
     }
 
     // ---- WX-084 ----
+
+    /// Owner decision 2026-12-27: stitched unless a run is named or `single-run=true`.
+    #[test]
+    fn a_series_is_stitched_by_default_and_single_run_on_request() {
+        assert_eq!(wants_single_run(None), Ok(false));
+        assert_eq!(wants_single_run(Some("")), Ok(false));
+        assert_eq!(wants_single_run(Some("false")), Ok(false));
+        assert_eq!(wants_single_run(Some("0")), Ok(false));
+        assert_eq!(wants_single_run(Some("true")), Ok(true));
+        assert_eq!(wants_single_run(Some(" TRUE ")), Ok(true));
+        assert_eq!(wants_single_run(Some("1")), Ok(true));
+        assert!(wants_single_run(Some("yes")).is_err());
+
+        assert_eq!(series_mode(None, false), SeriesMode::Stitched);
+        assert_eq!(series_mode(None, true), SeriesMode::SingleRun);
+        assert_eq!(series_mode(Some(t(26, 12)), false), SeriesMode::SingleRun);
+    }
+
+    #[test]
+    fn a_stitched_series_takes_the_newest_run_per_valid_time_and_names_the_runs() {
+        let runs = hrrr();
+        // 13Z from the 13Z run, 14Z from 14Z, 15-17Z from 15Z (being ingested), 18Z from 14Z
+        // again
+        let instants: Vec<_> = (13..=18).map(|h| t(26, h)).collect();
+        assert_eq!(
+            stitched_runs(&runs, &instants),
+            vec![t(26, 13), t(26, 14), t(26, 15)]
+        );
+        // beyond the 18 h cycles: the last 48 h cycle
+        assert_eq!(stitched_runs(&runs, &[t(28, 6)]), vec![t(26, 12)]);
+        // an instant nobody holds contributes nothing
+        let none: Vec<DateTime<Utc>> = Vec::new();
+        assert_eq!(stitched_runs(&runs, &[t(20, 0)]), none);
+        assert_eq!(stitched_runs(&runs, &[]), none);
+    }
+
+    #[test]
+    fn the_response_always_reports_the_mode_and_the_reference_times() {
+        let runs = hrrr();
+        let instants: Vec<_> = (14..=18).map(|h| t(26, h)).collect();
+
+        // default: stitched
+        let stitched = Answered::of(None, true, &runs, &instants).unwrap();
+        assert_eq!(stitched, Answered::Stitched(vec![t(26, 14), t(26, 15)]));
+        assert_eq!(stitched.header_value(), "stitched");
+        let body = stitched.annotate(serde_json::json!({"type": "Coverage"}));
+        assert_eq!(body["referenceTime"], "stitched");
+        assert_eq!(
+            body["referenceTimes"],
+            serde_json::json!(["2026-12-26T14:00:00Z", "2026-12-26T15:00:00Z"])
+        );
+        assert_eq!(body["type"], "Coverage");
+
+        // a series one run happens to hold entirely is still reported as stitched
+        let one = Answered::of(None, true, &runs, &[t(26, 15), t(26, 16)]).unwrap();
+        assert_eq!(one.header_value(), "stitched");
+        assert_eq!(one.reference_times(), vec!["2026-12-26T15:00:00Z"]);
+
+        // a run named, or the single run chosen: that run
+        let pinned = Answered::of(Some(t(26, 12)), true, &runs, &instants).unwrap();
+        assert_eq!(pinned.header_value(), "2026-12-26T12:00:00Z");
+        let body = pinned.annotate(serde_json::json!({}));
+        assert_eq!(body["referenceTime"], "2026-12-26T12:00:00Z");
+        assert_eq!(
+            body["referenceTimes"],
+            serde_json::json!(["2026-12-26T12:00:00Z"])
+        );
+
+        // a single instant: the newest run holding it; nothing to say when none does
+        assert_eq!(
+            Answered::of(None, false, &runs, &[t(26, 20)]),
+            Some(Answered::Run(t(26, 14)))
+        );
+        assert_eq!(Answered::of(None, false, &runs, &[t(20, 0)]), None);
+        assert_eq!(Answered::of(None, false, &runs, &[]), None);
+        // a series nobody holds is still a stitched answer (of nulls), with no runs
+        assert_eq!(
+            Answered::of(None, true, &runs, &[]),
+            Some(Answered::Stitched(Vec::new()))
+        );
+    }
+
+    // single-run=true: which run (`series_run`)
 
     #[test]
     fn a_short_request_is_answered_by_the_newest_run_that_reaches_its_end() {
@@ -390,13 +593,5 @@ mod tests {
             SeriesSpan::of(&q),
             SeriesSpan::Instants(vec![t(26, 15), t(26, 18)])
         );
-    }
-
-    #[test]
-    fn the_reference_time_is_a_member_of_the_body() {
-        let body = serde_json::json!({"type": "Coverage", "domain": {}});
-        let body = with_reference_time(body, t(26, 12));
-        assert_eq!(body["referenceTime"], "2026-12-26T12:00:00Z");
-        assert_eq!(body["type"], "Coverage");
     }
 }

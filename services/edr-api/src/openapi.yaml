@@ -142,18 +142,26 @@ paths:
           hours of the run, as a time series when there are several (`datetime` is ignored);
           `run` alone returns every hour the run holds; `run` with `datetime` selects among the
           run's own times.
-        - A time series (`datetime` interval or list) that names no run is answered from ONE
-          run: the newest run that covers the request, i.e. the newest run whose last valid
+        - A time series (`datetime` interval or list) that names no run is STITCHED by default:
+          each valid time is read from the newest run that holds it. The series so reaches back
+          over hours older than the newest run and forward beyond the short cycles; where it
+          passes from one run to another there is a seam (for run-total accumulations, a jump).
+        - `single-run=true` asks for the series from ONE run instead: the newest run that
+          covers the request, i.e. the newest run whose last valid
           time reaches the end of the request (the end clipped to the latest time the
           collection holds) and which has a time inside it. If none reaches the end, the run
           reaching furthest. A run holds nothing before its own reference time: instants of an
           interval outside the chosen run are absent (null when `step` generates them), those
-          of a list are null. `stitch-runs=true` asks for the newest run per valid time
-          instead (several runs in one series, with unmarked seams).
+          of a list are null.
         - A single instant with no run named is read from the newest run holding it.
 
-        The run is reported in the `X-EDR-Reference-Time` response header and, in CoverageJSON,
-        as a top-level `referenceTime` member (`stitched` in the header for `stitch-runs=true`).
+        **The response always says which run(s) answered** (forecast collections): the
+        `X-EDR-Reference-Time` response header is the run's reference time, or the word
+        `stitched` for a stitched series; the body (CoverageJSON and GeoJSON) has the same
+        value as a top-level `referenceTime` member, and `referenceTimes` lists every run the
+        answer draws on, oldest first (one entry for a single run).
+        (`stitch-runs`, which used to select stitching, is no longer a parameter: stitching is
+        the default and `stitch-runs=true` is ignored.)
         On the single-instant queries (`/area`, `/cube`, `/radius`, `/trajectory`, `/corridor`,
         `/locations/{id}`) `run` names the run like the instance path and a single
         `forecast-hour` is the instant `run + hour`; several forecast hours are a 400 there.
@@ -206,7 +214,7 @@ paths:
       parameters:
         - $ref: '#/components/parameters/run'
         - $ref: '#/components/parameters/forecast-hour'
-        - $ref: '#/components/parameters/stitch-runs'
+        - $ref: '#/components/parameters/single-run'
         - $ref: '#/components/parameters/collectionId'
         - $ref: '#/components/parameters/coords'
         - $ref: '#/components/parameters/z'
@@ -467,10 +475,27 @@ paths:
     get:
       operationId: getCorridor
       summary: Corridor query
-      description: Sample data within a buffered path
+      description: |
+        Sample data along a path and along the two edges of a corridor of `corridor-width`
+        around it: the response is a CoverageCollection of three trajectories (left edge,
+        centre line, right edge).
+
+        **The corridor is not sampled vertically.** `corridor-height` (any non-negative
+        number) and `height-units` are accepted and do not change the answer: every value is
+        read at ONE level per waypoint: the waypoint's own Z for a LINESTRINGZ / ZM, otherwise
+        the `z` parameter, otherwise the level the collection holds the parameter at. The
+        response names the level(s) it holds: the `X-EDR-Corridor-Level` header (the distinct
+        level names, comma separated) and a top-level `corridorVertical` member of the body:
+        `{"sampled": false, "requestedHeight": 500, "heightUnits": "m",
+        "levels": {"TMP": ["850 mb"]}, "note": "..."}` (`levels`: per parameter, the distinct
+        levels in waypoint order; `default` when the request named none). The collection
+        metadata says the same: `data_queries.corridor.link.variables.vertical_sampling` is
+        `false`.
       parameters:
         - $ref: '#/components/parameters/collectionId'
         - $ref: '#/components/parameters/coords'
+        - $ref: '#/components/parameters/corridor-height'
+        - $ref: '#/components/parameters/height-units'
         - name: corridor-width
           in: query
           required: true
@@ -1150,12 +1175,16 @@ paths:
       description: |
         The `corridor` query of the collection, answered from the single instance (model run)
         `instanceId` instead of the newest data: same parameters and response as
-        `/collections/{collectionId}/corridor`. A `datetime` the instance does not hold is not
+        `/collections/{collectionId}/corridor` (including that the corridor is not sampled
+        vertically and the `X-EDR-Corridor-Level` header / `corridorVertical` member that name
+        the level returned). A `datetime` the instance does not hold is not
         answered from another run.
       parameters:
         - $ref: '#/components/parameters/collectionId'
         - $ref: '#/components/parameters/instanceId'
         - $ref: '#/components/parameters/coords'
+        - $ref: '#/components/parameters/corridor-height'
+        - $ref: '#/components/parameters/height-units'
         - name: corridor-width
           in: query
           required: true
@@ -1435,13 +1464,17 @@ components:
       schema:
         type: string
 
-    stitch-runs:
-      name: stitch-runs
+    single-run:
+      name: single-run
       in: query
       required: false
       description: |
-        `true`: answer a forecast time series from the newest run per valid time (several runs)
-        instead of from one run. Ignored when a run is named.
+        `true`: answer a forecast time series from ONE run (the newest run that covers the
+        request) instead of the default, the newest run per valid time (several runs
+        stitched). Has no effect when a run is named (that run answers) or on a single
+        instant. A value other than `true` / `false` / `1` / `0` is a 400. The response says
+        which run(s) answered either way: `X-EDR-Reference-Time`, `referenceTime`,
+        `referenceTimes`.
       schema:
         type: boolean
         default: false
@@ -1459,6 +1492,34 @@ components:
         - Open-ended: ../2024-01-01T00:00:00Z or 2024-01-01T00:00:00Z/..
       schema:
         type: string
+
+    corridor-height:
+      name: corridor-height
+      in: query
+      required: false
+      style: form
+      explode: false
+      description: |
+        Height of the corridor, in `height-units`; any non-negative number, default 0.
+        Accepted for compatibility with the standard and NOT applied: the corridor is not
+        sampled vertically, the answer holds one level per waypoint and names it
+        (`X-EDR-Corridor-Level`, `corridorVertical`).
+      schema:
+        type: number
+        minimum: 0
+        default: 0
+
+    height-units:
+      name: height-units
+      in: query
+      required: false
+      style: form
+      explode: false
+      description: Units of `corridor-height` (echoed in `corridorVertical.heightUnits`).
+      schema:
+        type: string
+        enum: [m, km, hPa, mb, Pa]
+        default: m
 
     parameter-name:
       name: parameter-name
