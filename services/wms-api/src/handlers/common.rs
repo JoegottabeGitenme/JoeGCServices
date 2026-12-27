@@ -116,6 +116,76 @@ pub(crate) struct CapabilitiesDoc {
 }
 
 // ============================================================================
+// Capabilities: layer availability
+// ============================================================================
+
+/// The catalog lookups a full capabilities document needs: per model, the
+/// parameter of every configured layer that is not a composite.
+pub fn capabilities_lookups(configs: &LayerConfigRegistry) -> Vec<(String, Vec<String>)> {
+    let mut lookups: Vec<(String, Vec<String>)> = configs
+        .models()
+        .into_iter()
+        .filter_map(|model_id| {
+            let model = configs.get_model(model_id)?;
+            let parameters = model
+                .layers
+                .iter()
+                .filter(|layer| !layer.composite)
+                .map(|layer| layer.parameter.clone())
+                .collect();
+            Some((model_id.to_string(), parameters))
+        })
+        .collect();
+    lookups.sort();
+    lookups
+}
+
+/// Availability of every configured layer that has data, keyed
+/// `<model>_<parameter>`, for the WMS and WMTS capabilities builders (plus
+/// `<model>_WDIR` where a wind-speed layer has data: wind barbs need it).
+///
+/// The layer-config lock is held only while the list of lookups is taken, not
+/// across the (one per layer) catalog queries: a configuration reload waiting
+/// for the write lock would otherwise block every tile request behind it for
+/// as long as a capabilities rebuild takes.
+pub async fn collect_capabilities_availability(
+    state: &crate::state::AppState,
+) -> HashMap<String, storage::ParameterAvailability> {
+    let lookups = {
+        let configs = state.layer_configs.read().await;
+        capabilities_lookups(&configs)
+    };
+    let mut availability = HashMap::new();
+    for (model_id, parameters) in lookups {
+        let mut has_wind_speed = false;
+        for parameter in parameters {
+            if let Ok(Some(found)) = state
+                .catalog
+                .get_parameter_availability(&model_id, &parameter)
+                .await
+            {
+                if parameter == "WSPD" || parameter == "WIND" {
+                    has_wind_speed = true;
+                }
+                availability.insert(format!("{}_{}", model_id, parameter), found);
+            }
+        }
+        // WDIR may not have a layer of its own but is needed for wind barbs
+        let wdir_key = format!("{}_WDIR", model_id);
+        if has_wind_speed && !availability.contains_key(&wdir_key) {
+            if let Ok(Some(found)) = state
+                .catalog
+                .get_parameter_availability(&model_id, "WDIR")
+                .await
+            {
+                availability.insert(wdir_key, found);
+            }
+        }
+    }
+    availability
+}
+
+// ============================================================================
 // Exception Helpers
 // ============================================================================
 

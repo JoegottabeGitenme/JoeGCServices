@@ -1075,73 +1075,30 @@ async fn wmts_get_capabilities(
         return wmts_get_filtered_capabilities(state, requested, base_url).await;
     }
 
-    // Check cache first
-    if let Some(cached_xml) = state.capabilities_cache.get_wmts().await {
-        return wmts_capabilities_response(fill_base_url(&cached_xml, base_url));
-    }
+    // Cached document, or one single-flight build (WX-061): requests arriving
+    // while it is rebuilt get the previous document, or wait for that build.
+    // The document is cached with the placeholder, never with a request's URL.
+    let document = state
+        .capabilities_cache
+        .get_or_build(
+            crate::capabilities_cache::CapabilitiesKind::Wmts,
+            || async {
+                // Only layers that have data in the catalog are advertised
+                let param_availability =
+                    super::common::collect_capabilities_availability(&state).await;
+                let layer_configs = state.layer_configs.read().await;
+                build_wmts_capabilities_xml_v2(
+                    &layer_configs,
+                    &param_availability,
+                    &state.model_dimensions,
+                    None,
+                )
+                .xml
+            },
+        )
+        .await;
 
-    // Build capabilities from layer configs (config-driven approach)
-    // Only include layers that have data in the catalog
-    let layer_configs = state.layer_configs.read().await;
-
-    // Collect availability data for each configured layer
-    let mut param_availability: HashMap<String, ParameterAvailability> = HashMap::new();
-
-    for model_id in layer_configs.models() {
-        if let Some(model_config) = layer_configs.get_model(model_id) {
-            let mut has_wspd = false;
-
-            for layer in &model_config.layers {
-                // Skip composite layers - they're handled separately
-                if layer.composite {
-                    continue;
-                }
-
-                // Check if data exists for this layer
-                if let Ok(Some(availability)) = state
-                    .catalog
-                    .get_parameter_availability(model_id, &layer.parameter)
-                    .await
-                {
-                    let key = format!("{}_{}", model_id, layer.parameter);
-                    param_availability.insert(key, availability);
-
-                    // Track if we have WSPD/WIND for this model
-                    if layer.parameter == "WSPD" || layer.parameter == "WIND" {
-                        has_wspd = true;
-                    }
-                }
-            }
-
-            // For models with WSPD, also check for WDIR availability
-            // (WDIR may not have its own WMS layer but is needed for wind barbs)
-            if has_wspd {
-                let wdir_key = format!("{}_WDIR", model_id);
-                if !param_availability.contains_key(&wdir_key) {
-                    if let Ok(Some(wdir_avail)) = state
-                        .catalog
-                        .get_parameter_availability(model_id, "WDIR")
-                        .await
-                    {
-                        param_availability.insert(wdir_key, wdir_avail);
-                    }
-                }
-            }
-        }
-    }
-
-    let xml = build_wmts_capabilities_xml_v2(
-        &layer_configs,
-        &param_availability,
-        &state.model_dimensions,
-        None,
-    )
-    .xml;
-
-    // Cache the document with the placeholder, never with a request's URL
-    state.capabilities_cache.set_wmts(xml.clone()).await;
-
-    wmts_capabilities_response(fill_base_url(&xml, base_url))
+    wmts_capabilities_response(fill_base_url(&document.xml, base_url))
 }
 
 fn wmts_capabilities_response(xml: String) -> Response {

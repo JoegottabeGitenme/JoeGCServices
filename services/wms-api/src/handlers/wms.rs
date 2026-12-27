@@ -17,10 +17,12 @@ use std::sync::Arc;
 use tracing::{error, info, instrument, warn};
 
 use super::common::{
-    convert_png_to_jpeg, convert_png_to_webp, get_styles_xml_from_file, layers_message,
-    match_advertised_time, mercator_to_wgs84, parse_layer_names, resolve_capabilities_filter,
-    wms_exception, CapabilitiesDoc, DimensionParams, OBSERVATION_TIME_TOLERANCE_SECS,
+    collect_capabilities_availability, convert_png_to_jpeg, convert_png_to_webp,
+    get_styles_xml_from_file, layers_message, match_advertised_time, mercator_to_wgs84,
+    parse_layer_names, resolve_capabilities_filter, wms_exception, CapabilitiesDoc,
+    DimensionParams, OBSERVATION_TIME_TOLERANCE_SECS,
 };
+use crate::capabilities_cache::CapabilitiesKind;
 use crate::cite;
 use crate::layer_config::LayerConfigRegistry;
 use crate::model_config::ModelDimensionRegistry;
@@ -542,73 +544,33 @@ async fn wms_get_capabilities(state: Arc<AppState>, params: WmsParams, base_url:
     // Check cache first. The cached document carries a placeholder instead of the
     // service URL (which may come from this request's headers), so nothing one
     // client sends is ever served to another; the URL is filled in per request.
-    if let Some(cached_xml) = state.capabilities_cache.get_wms().await {
-        return versioned_capabilities_response(&state, version, &cached_xml, base_url, true).await;
-    }
+    //
+    // Single flight (WX-061): one request builds the document; requests that
+    // arrive meanwhile get the previous document, or wait for that one build.
+    let document = state
+        .capabilities_cache
+        .get_or_build(CapabilitiesKind::Wms, || async {
+            // Only layers that have data in the catalog are advertised
+            let param_availability = collect_capabilities_availability(&state).await;
+            let layer_configs = state.layer_configs.read().await;
+            build_wms_capabilities_xml_v2(
+                &layer_configs,
+                &param_availability,
+                &state.model_dimensions,
+                None,
+            )
+            .xml
+        })
+        .await;
 
-    // Build capabilities from layer configs (config-driven approach)
-    // Only include layers that have data in the catalog
-    let layer_configs = state.layer_configs.read().await;
-
-    // Collect availability data for each configured layer
-    let mut param_availability: HashMap<String, storage::ParameterAvailability> = HashMap::new();
-
-    for model_id in layer_configs.models() {
-        if let Some(model_config) = layer_configs.get_model(model_id) {
-            let mut has_wspd = false;
-
-            for layer in &model_config.layers {
-                // Skip composite layers - they're handled separately
-                if layer.composite {
-                    continue;
-                }
-
-                // Check if data exists for this layer
-                if let Ok(Some(availability)) = state
-                    .catalog
-                    .get_parameter_availability(model_id, &layer.parameter)
-                    .await
-                {
-                    let key = format!("{}_{}", model_id, layer.parameter);
-                    param_availability.insert(key, availability);
-
-                    // Track if we have WSPD/WIND for this model
-                    if layer.parameter == "WSPD" || layer.parameter == "WIND" {
-                        has_wspd = true;
-                    }
-                }
-            }
-
-            // For models with WSPD, also check for WDIR availability
-            // (WDIR may not have its own WMS layer but is needed for wind barbs)
-            if has_wspd {
-                let wdir_key = format!("{}_WDIR", model_id);
-                if !param_availability.contains_key(&wdir_key) {
-                    if let Ok(Some(wdir_avail)) = state
-                        .catalog
-                        .get_parameter_availability(model_id, "WDIR")
-                        .await
-                    {
-                        param_availability.insert(wdir_key, wdir_avail);
-                    }
-                }
-            }
-        }
-    }
-
-    let xml = build_wms_capabilities_xml_v2(
-        &layer_configs,
-        &param_availability,
-        &state.model_dimensions,
-        None,
+    versioned_capabilities_response(
+        &state,
+        version,
+        &document.xml,
+        base_url,
+        Some(document.generation),
     )
-    .xml;
-    drop(layer_configs);
-
-    // Cache the result (still carrying the base-URL placeholder)
-    state.capabilities_cache.set_wms(xml.clone()).await;
-
-    versioned_capabilities_response(&state, version, &xml, base_url, true).await
+    .await
 }
 
 /// Stand-in for [`BASE_URL_PLACEHOLDER`] while a document goes through the XML
@@ -623,27 +585,31 @@ fn capabilities_111_from_130(xml_130: &str) -> Result<String, String> {
 }
 
 /// The capabilities response in the negotiated version, from the 1.3.0
-/// document `xml_130` (base-URL placeholder not yet filled). `full_document`:
-/// this is the unfiltered document, whose 1.1.1 form is cached.
+/// document `xml_130` (base-URL placeholder not yet filled). `cached_generation`
+/// is set for the unfiltered document from the cache: its 1.1.1 form is cached
+/// too, for exactly that generation of the document.
 async fn versioned_capabilities_response(
     state: &Arc<AppState>,
     version: WmsVersion,
     xml_130: &str,
     base_url: &str,
-    full_document: bool,
+    cached_generation: Option<u64>,
 ) -> Response {
     if version == WmsVersion::V1_3_0 {
         return capabilities_response(fill_base_url(xml_130, base_url), version);
     }
-    if full_document {
-        if let Some(cached) = state.capabilities_cache.get_wms_111().await {
+    if let Some(generation) = cached_generation {
+        if let Some(cached) = state.capabilities_cache.get_wms_111(generation).await {
             return capabilities_response(fill_base_url(&cached, base_url), version);
         }
     }
     match capabilities_111_from_130(xml_130) {
         Ok(xml_111) => {
-            if full_document {
-                state.capabilities_cache.set_wms_111(xml_111.clone()).await;
+            if let Some(generation) = cached_generation {
+                state
+                    .capabilities_cache
+                    .set_wms_111(generation, xml_111.clone())
+                    .await;
             }
             capabilities_response(fill_base_url(&xml_111, base_url), version)
         }
@@ -740,7 +706,7 @@ async fn wms_get_filtered_capabilities(
         return layer_not_defined(layers_message(&without_data, "has no data available"));
     }
 
-    versioned_capabilities_response(&state, version, &doc.xml, base_url, false).await
+    versioned_capabilities_response(&state, version, &doc.xml, base_url, None).await
 }
 
 // ============================================================================
@@ -3126,6 +3092,26 @@ mod tests {
                 .image
                 .is_none()
         );
+    }
+
+    /// WX-061: the availability lookups of a capabilities build are taken from
+    /// the config in one go (no lock held across the queries): every plain
+    /// layer's parameter, never a composite.
+    #[test]
+    fn capabilities_lookups_cover_plain_layers_only() {
+        let (layers, _) = real_config();
+        let lookups = crate::handlers::common::capabilities_lookups(&layers);
+        assert!(lookups.len() > 3);
+        let hrrr = lookups.iter().find(|(m, _)| m == "hrrr").expect("hrrr");
+        assert!(hrrr.1.iter().any(|p| p == "TMP"));
+        for (model, parameters) in &lookups {
+            assert!(!parameters.iter().any(|p| p == "WIND_BARBS"), "{model}");
+            let configured = layers.get_model(model).unwrap();
+            assert_eq!(
+                parameters.len(),
+                configured.layers.iter().filter(|l| !l.composite).count()
+            );
+        }
     }
 
     /// 1.1.1 request parameters: SRS, x,y BBOX order for EPSG:4326, X / Y.

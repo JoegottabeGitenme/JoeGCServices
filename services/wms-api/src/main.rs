@@ -285,6 +285,22 @@ async fn async_main(args: Args) -> Result<()> {
         info!("Chunk warming background task started");
     }
 
+    // Capabilities follow the catalog (WX-061): ingestion and retention run in
+    // the ingester, so nothing tells this process that data arrived or was
+    // purged. Poll a cheap summary and mark the cached documents stale when it
+    // changes.
+    match wms_api::capabilities_cache::watch_interval(
+        env::var("CAPABILITIES_WATCH_INTERVAL_SECS").ok().as_deref(),
+    ) {
+        Some(every) => {
+            tokio::spawn(wms_api::capabilities_cache::watch_catalog(
+                state.clone(),
+                every,
+            ));
+        }
+        None => info!("Capabilities catalog watch disabled (CAPABILITIES_WATCH_INTERVAL_SECS=0)"),
+    }
+
     // Start memory pressure monitor background task
     if state.optimization_config.memory_pressure_enabled {
         let monitor = memory_pressure::MemoryPressureMonitor::new(state.clone());
