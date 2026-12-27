@@ -146,8 +146,12 @@ const DEFAULT_RESOLUTION_X: usize = 3;
 /// Earth radius in kilometers for distance calculations.
 const EARTH_RADIUS_KM: f64 = 6371.0;
 
-/// Calculate the bearing (direction) from one point to another in radians.
-/// Returns the bearing in radians (0 = North, π/2 = East).
+/// Initial great-circle bearing (forward azimuth) from point 1 to point 2, in radians,
+/// clockwise from true north: 0 = north, π/2 = east, ±π = south, -π/2 = west.
+///
+/// Standard formula on the sphere,
+/// `atan2(sin Δλ · cos φ2, cos φ1 · sin φ2 − sin φ1 · cos φ2 · cos Δλ)`;
+/// within ~0.1° of the WGS84 geodesic azimuth (pyproj) for the legs a route is made of.
 fn calculate_bearing(lon1: f64, lat1: f64, lon2: f64, lat2: f64) -> f64 {
     let lon1_rad = lon1.to_radians();
     let lat1_rad = lat1.to_radians();
@@ -156,10 +160,19 @@ fn calculate_bearing(lon1: f64, lat1: f64, lon2: f64, lat2: f64) -> f64 {
 
     let d_lon = lon2_rad - lon1_rad;
 
-    let x = d_lon.cos() * lat2_rad.cos();
-    let y = lat1_rad.cos() * lat2_rad.sin() - lat1_rad.sin() * lat2_rad.cos() * d_lon.cos();
+    // east component, north component
+    let y = d_lon.sin() * lat2_rad.cos();
+    let x = lat1_rad.cos() * lat2_rad.sin() - lat1_rad.sin() * lat2_rad.cos() * d_lon.cos();
 
     y.atan2(x)
+}
+
+/// Bearing of travel on ARRIVAL at point 2 coming from point 1 along the great circle, in
+/// radians clockwise from north. On a long or high-latitude leg this differs from the initial
+/// bearing at point 1 (a great circle is not a line of constant bearing); it is the reverse of
+/// the bearing from point 2 back to point 1.
+fn arrival_bearing(lon1: f64, lat1: f64, lon2: f64, lat2: f64) -> f64 {
+    calculate_bearing(lon2, lat2, lon1, lat1) + std::f64::consts::PI
 }
 
 /// Calculate a point at a given distance and bearing from a starting point.
@@ -182,7 +195,9 @@ fn destination_point(lon: f64, lat: f64, bearing_rad: f64, distance_km: f64) -> 
 }
 
 /// Calculate perpendicular offset points for a waypoint on a trajectory.
-/// Returns (left_offset_point, right_offset_point) at the specified distance.
+/// Returns (left_offset_point, right_offset_point): the points `offset_km` to the left and to
+/// the right of the direction of travel, measured along the great circle perpendicular to the
+/// route's bearing at the waypoint (the mean of the incoming and outgoing bearings at a turn).
 fn calculate_perpendicular_offsets(
     prev_lon: Option<f64>,
     prev_lat: Option<f64>,
@@ -196,7 +211,7 @@ fn calculate_perpendicular_offsets(
     let bearing = if let (Some(next_lon), Some(next_lat)) = (next_lon, next_lat) {
         if let (Some(prev_lon), Some(prev_lat)) = (prev_lon, prev_lat) {
             // Average of incoming and outgoing bearings
-            let b1 = calculate_bearing(prev_lon, prev_lat, lon, lat);
+            let b1 = arrival_bearing(prev_lon, prev_lat, lon, lat);
             let b2 = calculate_bearing(lon, lat, next_lon, next_lat);
             // Average the bearings (handling wrap-around)
             let sin_avg = (b1.sin() + b2.sin()) / 2.0;
@@ -208,15 +223,16 @@ fn calculate_perpendicular_offsets(
         }
     } else if let (Some(prev_lon), Some(prev_lat)) = (prev_lon, prev_lat) {
         // Last point: use bearing from previous
-        calculate_bearing(prev_lon, prev_lat, lon, lat)
+        arrival_bearing(prev_lon, prev_lat, lon, lat)
     } else {
-        // Single point: default to east-west offset
+        // Single point: no direction of travel; treat it as heading north (edges west/east)
         0.0
     };
 
-    // Perpendicular bearings (90 degrees left and right)
-    let left_bearing = bearing + std::f64::consts::FRAC_PI_2;
-    let right_bearing = bearing - std::f64::consts::FRAC_PI_2;
+    // Perpendicular bearings. Bearings grow clockwise, so the left-hand side of the direction
+    // of travel is bearing - 90 degrees and the right-hand side is bearing + 90 degrees.
+    let left_bearing = bearing - std::f64::consts::FRAC_PI_2;
+    let right_bearing = bearing + std::f64::consts::FRAC_PI_2;
 
     let left = destination_point(lon, lat, left_bearing, offset_km);
     let right = destination_point(lon, lat, right_bearing, offset_km);
@@ -1052,73 +1068,69 @@ mod tests {
 
     // ==================== calculate_bearing tests ====================
     //
-    // Note: calculate_bearing computes a direction value using spherical
-    // trigonometry, suitable for determining perpendicular offsets.
-    // The exact interpretation differs from standard compass bearing.
+    // calculate_bearing is the initial great-circle bearing, clockwise from north. Reference
+    // azimuths are pyproj.Geod(ellps="WGS84").inv forward azimuths
+    // (.verification/scratch/fix-edr-met/corridor_refs.py); the sphere is within ~0.15 degrees.
+
+    fn bearing_deg(lon1: f64, lat1: f64, lon2: f64, lat2: f64) -> f64 {
+        calculate_bearing(lon1, lat1, lon2, lat2)
+            .to_degrees()
+            .rem_euclid(360.0)
+    }
 
     #[test]
-    fn test_calculate_bearing_north_positive() {
-        // Moving north (increasing latitude) should give positive bearing
-        let bearing = calculate_bearing(0.0, 0.0, 0.0, 10.0);
+    fn test_calculate_bearing_cardinal_directions() {
+        assert!(bearing_deg(0.0, 0.0, 0.0, 10.0).abs() < 1e-9, "north");
         assert!(
-            bearing > 0.0,
-            "Northward bearing should be positive, got {}",
-            bearing
+            (bearing_deg(0.0, 0.0, 1.0, 0.0) - 90.0).abs() < 1e-9,
+            "east"
+        );
+        assert!(
+            (bearing_deg(0.0, 0.0, 0.0, -10.0) - 180.0).abs() < 1e-9,
+            "south"
+        );
+        assert!(
+            (bearing_deg(0.0, 0.0, -1.0, 0.0) - 270.0).abs() < 1e-9,
+            "west"
         );
     }
 
     #[test]
-    fn test_calculate_bearing_south_negative() {
-        // Moving south (decreasing latitude) should give negative bearing
-        let bearing = calculate_bearing(0.0, 0.0, 0.0, -10.0);
-        assert!(
-            bearing < 0.0,
-            "Southward bearing should be negative, got {}",
-            bearing
-        );
-    }
-
-    #[test]
-    fn test_calculate_bearing_east_at_equator() {
-        // From (0, 0) to (1, 0) at equator - pure longitude change
-        let bearing = calculate_bearing(0.0, 0.0, 1.0, 0.0);
-        assert!(
-            bearing.abs() < 0.1,
-            "Eastward at equator should be near 0, got {}",
-            bearing
-        );
+    fn test_calculate_bearing_matches_pyproj() {
+        // (lon1, lat1, lon2, lat2, WGS84 forward azimuth)
+        let cases = [
+            (-100.0, 39.0, -99.0, 39.0, 89.685),     // due east, Kansas
+            (-100.0, 39.0, -100.0, 40.0, 0.0),       // due north
+            (-99.0, 39.0, -100.0, 39.0, 270.315),    // due west
+            (-100.0, 40.0, -100.0, 39.0, 180.0),     // due south
+            (-100.0, 39.0, -99.0, 40.0, 37.449),     // north-east
+            (-104.67, 39.86, -87.90, 41.98, 75.090), // DEN -> ORD
+            (179.5, -17.0, -179.5, -17.0, 90.146),   // across the antimeridian
+            (20.0, 70.0, 25.0, 71.0, 56.751),        // high latitude
+        ];
+        for (lon1, lat1, lon2, lat2, want) in cases {
+            let got = bearing_deg(lon1, lat1, lon2, lat2);
+            let diff = (got - want + 180.0).rem_euclid(360.0) - 180.0;
+            assert!(
+                diff.abs() < 0.15,
+                "({lon1},{lat1})->({lon2},{lat2}): bearing {got:.3}, pyproj {want:.3}"
+            );
+        }
     }
 
     #[test]
     fn test_calculate_bearing_returns_finite() {
-        // Various cases should all return finite values
+        // Degenerate cases should all return finite values
         assert!(calculate_bearing(0.0, 0.0, 0.0, 0.0).is_finite());
         assert!(calculate_bearing(-180.0, 0.0, 180.0, 0.0).is_finite());
         assert!(calculate_bearing(0.0, -90.0, 0.0, 90.0).is_finite());
     }
 
     #[test]
-    fn test_calculate_bearing_different_from_reverse() {
-        // Bearing from A to B should differ from B to A
-        let b1 = calculate_bearing(0.0, 45.0, 10.0, 50.0);
-        let b2 = calculate_bearing(10.0, 50.0, 0.0, 45.0);
-        assert!(
-            (b1 - b2).abs() > 0.01,
-            "Forward and reverse bearings should differ"
-        );
-    }
-
-    #[test]
-    fn test_calculate_bearing_magnitude_increases_with_distance() {
-        // Larger latitude changes should produce larger bearing magnitudes
-        let b1 = calculate_bearing(0.0, 0.0, 0.0, 5.0);
-        let b2 = calculate_bearing(0.0, 0.0, 0.0, 20.0);
-        assert!(
-            b2 > b1,
-            "Larger latitude change should give larger bearing: {} vs {}",
-            b1,
-            b2
-        );
+    fn test_calculate_bearing_reverse_is_opposite_on_a_meridian() {
+        let forward = bearing_deg(10.0, 45.0, 10.0, 50.0);
+        let back = bearing_deg(10.0, 50.0, 10.0, 45.0);
+        assert!((forward - 0.0).abs() < 1e-9 && (back - 180.0).abs() < 1e-9);
     }
 
     // ==================== destination_point tests ====================
@@ -1180,96 +1192,195 @@ mod tests {
     }
 
     // ==================== calculate_perpendicular_offsets tests ====================
+    //
+    // Reference edge points are pyproj.Geod(ellps="WGS84").fwd(start, azimuth -/+ 90, 25 km)
+    // (.verification/scratch/fix-edr-met/corridor_refs.py). The handler works on a sphere of
+    // radius 6371 km, which puts a 25 km offset within 140 m of the ellipsoidal one.
+
+    /// Great-circle distance in km on the handler's sphere.
+    fn dist_km(a: (f64, f64), b: (f64, f64)) -> f64 {
+        let (lon1, lat1, lon2, lat2) = (
+            a.0.to_radians(),
+            a.1.to_radians(),
+            b.0.to_radians(),
+            b.1.to_radians(),
+        );
+        let h = ((lat2 - lat1) / 2.0).sin().powi(2)
+            + lat1.cos() * lat2.cos() * ((lon2 - lon1) / 2.0).sin().powi(2);
+        2.0 * EARTH_RADIUS_KM * h.sqrt().asin()
+    }
+
+    /// Distance in km of `p` from the great circle through `a` towards `b`; positive to the
+    /// right of the direction of travel, negative to the left.
+    fn cross_track_km(p: (f64, f64), a: (f64, f64), b: (f64, f64)) -> f64 {
+        let d13 = dist_km(a, p) / EARTH_RADIUS_KM;
+        let t13 = calculate_bearing(a.0, a.1, p.0, p.1);
+        let t12 = calculate_bearing(a.0, a.1, b.0, b.1);
+        (d13.sin() * (t13 - t12).sin()).asin() * EARTH_RADIUS_KM
+    }
+
+    #[test]
+    fn test_perpendicular_offsets_match_pyproj_edges() {
+        // (start, next, pyproj left edge, pyproj right edge) for a 50 km wide corridor
+        let cases = [
+            // due east, Kansas: the old formula put both edges 0.1 km from the centreline
+            (
+                (-100.0, 39.0),
+                (-99.0, 39.0),
+                (-100.00159, 39.22519),
+                (-99.99842, 38.77481),
+            ),
+            // due north
+            (
+                (-100.0, 39.0),
+                (-100.0, 40.0),
+                (-100.28859, 38.99964),
+                (-99.71141, 38.99964),
+            ),
+            // due west
+            (
+                (-99.0, 39.0),
+                (-100.0, 39.0),
+                (-99.00158, 38.77481),
+                (-98.99841, 39.22519),
+            ),
+            // due south
+            (
+                (-100.0, 40.0),
+                (-100.0, 39.0),
+                (-99.70724, 39.99963),
+                (-100.29276, 39.99963),
+            ),
+            // north-east
+            (
+                (-100.0, 39.0),
+                (-99.0, 40.0),
+                (-100.22956, 39.13670),
+                (-99.77133, 38.86284),
+            ),
+            // DEN -> ORD
+            (
+                (-104.67, 39.86),
+                (-87.90, 41.98),
+                (-104.74542, 40.07755),
+                (-104.59506, 39.64239),
+            ),
+            // across the antimeridian, heading east
+            (
+                (179.5, -17.0),
+                (-179.5, -17.0),
+                (179.50060, -16.77410),
+                (179.49940, -17.22590),
+            ),
+            // high latitude
+            (
+                (20.0, 70.0),
+                (25.0, 71.0),
+                (19.63780, 70.18704),
+                (20.35575, 69.81223),
+            ),
+        ];
+        for (start, next, want_left, want_right) in cases {
+            let (left, right) = calculate_perpendicular_offsets(
+                None,
+                None,
+                start.0,
+                start.1,
+                Some(next.0),
+                Some(next.1),
+                25.0,
+            );
+            assert!(
+                dist_km(left, want_left) < 0.2,
+                "{start:?}->{next:?}: left edge {left:?} is {:.3} km from pyproj's {want_left:?}",
+                dist_km(left, want_left)
+            );
+            assert!(
+                dist_km(right, want_right) < 0.2,
+                "{start:?}->{next:?}: right edge {right:?} is {:.3} km from pyproj's {want_right:?}",
+                dist_km(right, want_right)
+            );
+            // each edge is the half width off the track, on its own side
+            let (xl, xr) = (
+                cross_track_km(left, start, next),
+                cross_track_km(right, start, next),
+            );
+            assert!((xl + 25.0).abs() < 0.05, "{start:?}->{next:?}: left {xl}");
+            assert!((xr - 25.0).abs() < 0.05, "{start:?}->{next:?}: right {xr}");
+        }
+    }
 
     #[test]
     fn test_perpendicular_offsets_single_point() {
-        // Single point (no prev, no next) defaults to east-west offset
+        // No direction of travel: treated as heading north, so left is west and right is east
         let ((left_lon, left_lat), (right_lon, right_lat)) =
             calculate_perpendicular_offsets(None, None, 0.0, 0.0, None, None, 10.0);
-
-        // Left and right should be offset perpendicular to default bearing (0 = north)
-        // So perpendicular would be east-west
-        assert!(left_lat.abs() < 0.1, "Left lat should be near 0");
-        assert!(right_lat.abs() < 0.1, "Right lat should be near 0");
-        // They should be on opposite sides
-        assert!(
-            (left_lon > 0.0) != (right_lon > 0.0)
-                || (left_lon.abs() < 1e-6 && right_lon.abs() < 1e-6),
-            "Left and right should be on opposite sides"
-        );
+        assert!(left_lat.abs() < 1e-6 && right_lat.abs() < 1e-6);
+        assert!(left_lon < 0.0 && right_lon > 0.0);
+        assert!((dist_km((left_lon, left_lat), (0.0, 0.0)) - 10.0).abs() < 1e-6);
     }
 
     #[test]
-    fn test_perpendicular_offsets_first_point() {
-        // First point of trajectory (no prev, has next)
-        let ((left_lon, left_lat), (right_lon, right_lat)) =
-            calculate_perpendicular_offsets(None, None, 0.0, 0.0, Some(0.0), Some(1.0), 10.0);
-
-        // Should produce valid offset points
-        assert!(left_lon.is_finite() && left_lat.is_finite());
-        assert!(right_lon.is_finite() && right_lat.is_finite());
-        // Left and right should be different
-        assert!(
-            (left_lon - right_lon).abs() > 0.001 || (left_lat - right_lat).abs() > 0.001,
-            "Left and right offsets should be different"
-        );
-    }
-
-    #[test]
-    fn test_perpendicular_offsets_last_point() {
-        // Last point of trajectory (has prev, no next)
-        let ((left_lon, left_lat), (right_lon, right_lat)) =
+    fn test_perpendicular_offsets_last_point_uses_the_incoming_leg() {
+        // Heading north into the last point: left is west, right is east
+        let (left, right) =
             calculate_perpendicular_offsets(Some(0.0), Some(-1.0), 0.0, 0.0, None, None, 10.0);
-
-        // Should produce valid offset points
-        assert!(left_lon.is_finite() && left_lat.is_finite());
-        assert!(right_lon.is_finite() && right_lat.is_finite());
-        // Left and right should be different
-        assert!(
-            (left_lon - right_lon).abs() > 0.001 || (left_lat - right_lat).abs() > 0.001,
-            "Left and right offsets should be different"
-        );
+        assert!(left.0 < 0.0 && right.0 > 0.0, "{left:?} {right:?}");
+        assert!(left.1.abs() < 1e-6 && right.1.abs() < 1e-6);
+        // Heading east into the last point: left is north, right is south
+        let (left, right) =
+            calculate_perpendicular_offsets(Some(-1.0), Some(0.0), 0.0, 0.0, None, None, 10.0);
+        assert!(left.1 > 0.0 && right.1 < 0.0, "{left:?} {right:?}");
+        assert!(left.0.abs() < 1e-6 && right.0.abs() < 1e-6);
     }
 
     #[test]
-    fn test_perpendicular_offsets_middle_point() {
-        // Middle point of trajectory (has prev and next)
-        let ((left_lon, _), (right_lon, _)) = calculate_perpendicular_offsets(
+    fn test_perpendicular_offsets_at_a_turn_bisect_the_angle() {
+        // north then east: the mean bearing is north-east, so left is to the north-west
+        let (left, right) = calculate_perpendicular_offsets(
             Some(0.0),
-            Some(-1.0), // prev: south
+            Some(-1.0),
             0.0,
-            0.0, // current: origin
+            0.0,
+            Some(1.0),
             Some(0.0),
-            Some(1.0), // next: north
             10.0,
         );
-
-        // Should produce valid offsets
-        assert!(left_lon.is_finite());
-        assert!(right_lon.is_finite());
-        // They should be on opposite sides
-        assert!(
-            left_lon != right_lon,
-            "Left and right should be different points"
-        );
+        assert!(left.0 < 0.0 && left.1 > 0.0, "left {left:?}");
+        assert!(right.0 > 0.0 && right.1 < 0.0, "right {right:?}");
+        assert!((left.0 + left.1).abs() < 1e-3 && (right.0 + right.1).abs() < 1e-3);
+        assert!((dist_km(left, (0.0, 0.0)) - 10.0).abs() < 1e-6);
+        assert!((dist_km(right, (0.0, 0.0)) - 10.0).abs() < 1e-6);
     }
 
+    /// The three sampled trajectories of an east-west corridor are three parallel lines, not
+    /// three samples of the centreline shifted fore and aft (F-MET-11).
     #[test]
-    fn test_perpendicular_offsets_symmetry() {
-        // Left and right offsets should be roughly symmetrical
-        let ((left_lon, left_lat), (right_lon, right_lat)) =
-            calculate_perpendicular_offsets(None, None, 0.0, 45.0, Some(1.0), Some(45.0), 50.0);
-
-        // The distance from center should be roughly equal for both
-        let left_dist = ((left_lon - 0.0).powi(2) + (left_lat - 45.0).powi(2)).sqrt();
-        let right_dist = ((right_lon - 0.0).powi(2) + (right_lat - 45.0).powi(2)).sqrt();
-
-        assert!(
-            (left_dist - right_dist).abs() < 0.01,
-            "Left and right distances should be roughly equal: {} vs {}",
-            left_dist,
-            right_dist
-        );
+    fn test_east_west_corridor_edges_are_off_the_centreline() {
+        let route = [(-100.0, 39.0), (-99.0, 39.0), (-98.0, 39.0)];
+        for i in 0..route.len() {
+            let prev = (i > 0).then(|| route[i - 1]);
+            let next = (i + 1 < route.len()).then(|| route[i + 1]);
+            let (left, right) = calculate_perpendicular_offsets(
+                prev.map(|p| p.0),
+                prev.map(|p| p.1),
+                route[i].0,
+                route[i].1,
+                next.map(|p| p.0),
+                next.map(|p| p.1),
+                25.0,
+            );
+            // 25 km is ~0.225 degrees of latitude; longitude barely moves
+            assert!(
+                (left.1 - 39.225).abs() < 0.01,
+                "waypoint {i}: left {left:?}"
+            );
+            assert!(
+                (right.1 - 38.775).abs() < 0.01,
+                "waypoint {i}: right {right:?}"
+            );
+            assert!((left.0 - route[i].0).abs() < 0.01 && (right.0 - route[i].0).abs() < 0.01);
+        }
     }
 
     #[test]
