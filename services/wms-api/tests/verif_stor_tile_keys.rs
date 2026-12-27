@@ -226,6 +226,7 @@ fn warming_l1_key_has_the_shape_gettile_looks_up() {
         y,
         Some(&suffix),
         style_file,
+        "",
     );
     // ... and the L1 key a GetTile on TileMatrixSet=WebMercatorQuad (or the XYZ route) reads.
     let gettile_key = l1_cache_key(
@@ -256,7 +257,8 @@ fn warming_l1_key_has_the_shape_gettile_looks_up() {
             x,
             y,
             Some(&suffix),
-            style_file
+            style_file,
+            ""
         )
         .l2
         .to_string()
