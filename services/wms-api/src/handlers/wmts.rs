@@ -1284,8 +1284,8 @@ fn tile_response(
 /// CPU work, done on every hit for those formats); if that fails or the pool
 /// is saturated the PNG is sent instead, as before.
 async fn encode_tile(png: bytes::Bytes, format: &str) -> (bytes::Bytes, &'static str) {
-    let (convert, content_type): (fn(&[u8]) -> Result<Vec<u8>, String>, &'static str) = match format
-    {
+    type Transcoder = fn(&[u8]) -> Result<Vec<u8>, String>;
+    let (convert, content_type): (Transcoder, &'static str) = match format {
         "image/jpeg" => (convert_png_to_jpeg, "image/jpeg"),
         "image/webp" => (convert_png_to_webp, "image/webp"),
         _ => return (png, "image/png"),
