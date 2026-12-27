@@ -141,6 +141,19 @@ fn ok_data_query_links() {
     }
     assert!(v["corridor"]["link"]["variables"]["width_units"].is_array());
     assert!(v["corridor"]["link"]["variables"]["height_units"].is_array());
+    // WX-076: the metadata says the corridor is not sampled through its height
+    assert_eq!(
+        v["corridor"]["link"]["variables"]["vertical_sampling"],
+        false
+    );
+    assert!(v["corridor"]["link"]["title"]
+        .as_str()
+        .unwrap()
+        .contains("not sampled vertically"));
+    // ... and no other query carries the member
+    assert!(v["position"]["link"]["variables"]
+        .get("vertical_sampling")
+        .is_none());
 }
 
 // ---------------------------------------------------------------------------------------------

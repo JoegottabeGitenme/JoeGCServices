@@ -384,9 +384,14 @@ impl DataQueries {
                 "data",
             )
             .with_type("application/vnd.cov+json")
-            .with_title("Corridor query")
+            .with_title(
+                "Corridor query (not sampled vertically: one level per waypoint, \
+                 whatever corridor-height is)",
+            )
             .with_variables(LinkVariables {
                 query_type: Some("corridor".to_string()),
+                // the corridor has a width only: see `LinkVariables::vertical_sampling`
+                vertical_sampling: Some(false),
                 output_formats: Some(default_output_formats()),
                 // Supported width units (distance units)
                 width_units: Some(vec![

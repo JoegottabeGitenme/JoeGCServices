@@ -56,6 +56,12 @@ pub struct LinkVariables {
     /// Supported height units for corridor queries.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub height_units: Option<Vec<String>>,
+
+    /// Corridor queries only (a member of ours): whether the corridor is sampled through
+    /// its height. `false`: `corridor-height` is accepted and does not change the answer,
+    /// every value is at one level per waypoint, which the response names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vertical_sampling: Option<bool>,
 }
 
 impl Link {

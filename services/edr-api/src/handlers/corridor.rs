@@ -17,6 +17,12 @@
 //! - corridor-height: Total height of corridor (defaults to 0 for 2D corridor)
 //! - height-units: Units for height (defaults to "m")
 //!
+//! **The corridor is NOT sampled vertically** (WX-076): whatever `corridor-height` is, each
+//! waypoint is read at ONE level (its own Z, else the `z` parameter, else the parameter's
+//! default level). The response says so and names the level(s) it holds: the
+//! `X-EDR-Corridor-Level` header and a top-level `corridorVertical` member of the body, see
+//! [`corridor_vertical`].
+//!
 //! The Z coordinate (in LINESTRINGZ/LINESTRINGZM) represents height.
 //! The M coordinate (in LINESTRINGM/LINESTRINGZM) represents Unix epoch time.
 //!
@@ -470,8 +476,9 @@ async fn corridor_query(
     };
 
     // The corridor is sampled on its centre line and its two edges at ONE level per waypoint:
-    // there is no vertical sampling, so a corridor with a height cannot be answered. It used
-    // to be validated and then ignored.
+    // there is no vertical sampling. Any corridor-height is accepted (owner decision, WX-076;
+    // it was a 400 for a while, and silently ignored before that) and the response states
+    // the level(s) it actually holds: see `corridor_vertical`.
     let corridor_height =
         match parse_corridor_dimension("corridor-height", corridor_height_str, true) {
             Ok(height) => height,
@@ -482,9 +489,6 @@ async fn corridor_query(
                 );
             }
         };
-    if let Err(why) = corridor_height_is_answerable(corridor_height) {
-        return error_response(StatusCode::BAD_REQUEST, ExceptionResponse::bad_request(why));
-    }
 
     // `crs`: only lon/lat is answered here (it was ignored: EPSG:3857 got lon/lat back)
     if let Err(why) = super::lon_lat_crs_only("corridor", params.crs.as_deref()) {
@@ -862,6 +866,8 @@ async fn corridor_query(
     let mut read_valid_time: Option<DateTime<Utc>> = None;
     // per trajectory (left, centre, right): each parameter's values along it
     let mut ranges: Vec<Vec<(String, Vec<Option<f32>>)>> = vec![Vec::new(); trajectories.len()];
+    // per parameter: the level(s) its values were read at
+    let mut levels_by_parameter: CorridorLevels = CorridorLevels::new();
 
     for param_name in &params_to_query {
         let param_def = collection_def
@@ -892,15 +898,29 @@ async fn corridor_query(
         let cov_param = CovJsonParameter::new(param_name).with_unit(unit);
         shared_params.insert(param_name.clone(), cov_param);
 
+        // The level of each waypoint of a LINESTRINGZ / ZM (its own Z); the shared level
+        // otherwise.
+        let own_levels: Vec<Option<String>> = waypoint_levels
+            .iter()
+            .map(|z| {
+                build_level_string(&collection_def.level_filter, param_def, *z)
+                    .filter(|_| line_type.has_z())
+            })
+            .collect();
+        levels_by_parameter.insert(
+            param_name.clone(),
+            levels_read(level_str.as_deref(), &own_levels),
+        );
+
         // The query of each waypoint: at its own level and at the instant resolved for it. A
         // waypoint whose instant the collection has nothing near is not read (null).
         let waypoint_queries: Vec<Option<grid_processor::DatasetQuery>> = resolved_times
             .iter()
-            .zip(&waypoint_levels)
-            .map(|(at, z)| {
-                let query = match build_level_string(&collection_def.level_filter, param_def, *z) {
-                    Some(level) if line_type.has_z() => query.clone().at_level(&level),
-                    _ => query.clone(),
+            .zip(&own_levels)
+            .map(|(at, level)| {
+                let query = match level {
+                    Some(level) => query.clone().at_level(level),
+                    None => query.clone(),
                 };
                 match at {
                     Some(dt) => Some(query.in_run_at(reference_time, Some(*dt))),
@@ -1004,34 +1024,31 @@ async fn corridor_query(
         collection = collection.with_coverage(cov);
     }
 
+    // What the answer holds vertically: the level(s) read, never a sampled height
+    let vertical = corridor_vertical(corridor_height, height_units_str, &levels_by_parameter);
+    let level_header = corridor_level_header(&levels_by_parameter);
+
     // Serialize response based on requested format
-    let (json, content_type) = match output_format {
-        OutputFormat::GeoJson => {
-            let geojson = EdrFeatureCollection::from(&collection);
-            match serde_json::to_string_pretty(&geojson) {
-                Ok(j) => (j, output_format.content_type()),
-                Err(e) => {
-                    tracing::error!("Failed to serialize GeoJSON: {}", e);
-                    return error_response(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        ExceptionResponse::internal_error("Failed to serialize response"),
-                    );
-                }
-            }
-        }
-        OutputFormat::CoverageJson => match serde_json::to_string_pretty(&collection) {
-            Ok(j) => (j, output_format.content_type()),
-            Err(e) => {
-                tracing::error!("Failed to serialize CoverageJSON: {}", e);
-                return error_response(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    ExceptionResponse::internal_error("Failed to serialize response"),
-                );
-            }
-        },
+    let serialized = match output_format {
+        OutputFormat::GeoJson => serde_json::to_value(EdrFeatureCollection::from(&collection)),
+        OutputFormat::CoverageJson => serde_json::to_value(&collection),
         OutputFormat::Png => {
             // PNG is rejected earlier in check_png_not_supported, this should never be reached
             unreachable!("PNG format should have been rejected earlier")
+        }
+    };
+    let content_type = output_format.content_type();
+    let json = match serialized
+        .map(|body| with_corridor_vertical(body, vertical))
+        .and_then(|body| serde_json::to_string_pretty(&body))
+    {
+        Ok(json) => json,
+        Err(e) => {
+            tracing::error!("Failed to serialize corridor response: {}", e);
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                ExceptionResponse::internal_error("Failed to serialize response"),
+            );
         }
     };
 
@@ -1058,12 +1075,15 @@ async fn corridor_query(
         .with_embedded_times(line_type.has_m())
         .cache_control(300);
 
-    Response::builder()
+    let mut response = Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, content_type)
-        .header(header::CACHE_CONTROL, cache_control)
-        .body(json.into())
-        .unwrap()
+        .header(header::CACHE_CONTROL, cache_control);
+    // level names are ASCII ("850 mb", "2 m above ground"); one that is not is left to the body
+    if let Ok(value) = header::HeaderValue::from_str(&level_header) {
+        response = response.header(CORRIDOR_LEVEL_HEADER, value);
+    }
+    response.body(json.into()).unwrap()
 }
 
 fn error_response(status: StatusCode, exc: ExceptionResponse) -> Response {
@@ -1098,18 +1118,83 @@ pub fn parse_corridor_dimension(name: &str, text: &str, zero_allowed: bool) -> R
     Ok(value)
 }
 
-/// Whether a corridor of this height can be answered: only a corridor with no vertical extent
-/// (`0`, or the parameter left out) can, because values are sampled at one level per waypoint.
-pub fn corridor_height_is_answerable(corridor_height: f64) -> Result<(), String> {
-    if corridor_height == 0.0 {
-        Ok(())
-    } else {
-        Err(format!(
-            "corridor-height {corridor_height} is not supported: this corridor query samples \
-             one vertical level per waypoint (the z parameter or the Z of a LINESTRINGZ) and \
-             has no vertical extent. Use corridor-height=0."
-        ))
+/// Response header naming the level(s) a corridor answer holds (in the CORS expose list).
+pub const CORRIDOR_LEVEL_HEADER: &str = "x-edr-corridor-level";
+
+/// What a level is called when the request named none (no `z`, no Z in the coordinates): the
+/// parameter is read at the level the collection holds it at by default.
+pub const DEFAULT_LEVEL_NAME: &str = "default";
+
+/// Per parameter, the distinct levels its values were read at, in waypoint order.
+pub type CorridorLevels = std::collections::BTreeMap<String, Vec<String>>;
+
+/// The distinct levels one parameter is read at along the corridor, in waypoint order:
+/// each waypoint's own level where it has one (LINESTRINGZ / ZM), the `shared` level (the
+/// `z` parameter or the parameter's configured level) elsewhere, `default` when neither.
+pub fn levels_read(shared: Option<&str>, own: &[Option<String>]) -> Vec<String> {
+    let mut levels: Vec<String> = Vec::new();
+    let mut note = |level: Option<&str>| {
+        let level = level.unwrap_or(DEFAULT_LEVEL_NAME);
+        if !levels.iter().any(|known| known == level) {
+            levels.push(level.to_string());
+        }
+    };
+    if own.is_empty() {
+        note(shared);
     }
+    for level in own {
+        note(level.as_deref().or(shared));
+    }
+    levels
+}
+
+/// The `corridorVertical` member of a corridor response: the corridor is not sampled
+/// vertically, so the answer says what was asked for and which level(s) the values are at.
+///
+/// ```json
+/// { "sampled": false,
+///   "requestedHeight": 500.0, "heightUnits": "m",
+///   "levels": { "TMP": ["850 mb"] },
+///   "note": "..." }
+/// ```
+pub fn corridor_vertical(
+    corridor_height: f64,
+    height_units: &str,
+    levels: &CorridorLevels,
+) -> serde_json::Value {
+    serde_json::json!({
+        "sampled": false,
+        "requestedHeight": corridor_height,
+        "heightUnits": height_units,
+        "levels": levels,
+        "note": "The corridor is not sampled vertically: corridor-height does not change the \
+                 answer. Every value is at the single level named here for its parameter \
+                 (one per waypoint for a LINESTRINGZ, in waypoint order).",
+    })
+}
+
+/// The `X-EDR-Corridor-Level` value: the distinct levels of the whole answer, comma
+/// separated (one entry when every parameter is at the same level, the usual case).
+pub fn corridor_level_header(levels: &CorridorLevels) -> String {
+    let mut distinct: Vec<&str> = Vec::new();
+    for level in levels.values().flatten() {
+        if !distinct.contains(&level.as_str()) {
+            distinct.push(level);
+        }
+    }
+    distinct.join(", ")
+}
+
+/// Add the `corridorVertical` member to a serialised CoverageJSON / GeoJSON body (both
+/// formats allow members of their own).
+pub fn with_corridor_vertical(
+    mut body: serde_json::Value,
+    vertical: serde_json::Value,
+) -> serde_json::Value {
+    if let Some(object) = body.as_object_mut() {
+        object.insert("corridorVertical".to_string(), vertical);
+    }
+    body
 }
 
 /// The instant each waypoint is asked at: its own M (Unix seconds) for a LINESTRINGM / ZM,
@@ -1192,11 +1277,60 @@ mod tests {
         assert!(parse_corridor_dimension("corridor-width", "0", false).is_err());
     }
 
+    /// WX-076 (owner decision 2026-12-27): any corridor-height is accepted, nothing is
+    /// sampled vertically, and the response names the level(s) it holds.
     #[test]
-    fn a_corridor_with_a_height_is_refused_not_silently_flattened() {
-        assert!(corridor_height_is_answerable(0.0).is_ok());
-        let why = corridor_height_is_answerable(500.0).unwrap_err();
-        assert!(why.contains("corridor-height"), "{why}");
+    fn a_corridor_with_a_height_is_answered_at_the_single_level_and_says_so() {
+        // any finite, non-negative height parses; there is no refusal step after it
+        for height in ["0", "500", "1e6", "0.5"] {
+            assert!(
+                parse_corridor_dimension("corridor-height", height, true).is_ok(),
+                "{height}"
+            );
+        }
+
+        // LINESTRING + z (or neither): one level for every waypoint
+        assert_eq!(levels_read(Some("850 mb"), &[None, None]), vec!["850 mb"]);
+        assert_eq!(levels_read(None, &[None, None]), vec![DEFAULT_LEVEL_NAME]);
+        assert_eq!(levels_read(Some("surface"), &[]), vec!["surface"]);
+        // LINESTRINGZ: each waypoint's own level, distinct, in waypoint order
+        assert_eq!(
+            levels_read(
+                Some("850 mb"),
+                &[
+                    Some("850 mb".to_string()),
+                    Some("500 mb".to_string()),
+                    Some("850 mb".to_string()),
+                    None
+                ]
+            ),
+            vec!["850 mb", "500 mb"]
+        );
+
+        let mut levels = CorridorLevels::new();
+        levels.insert("TMP".to_string(), vec!["850 mb".to_string()]);
+        levels.insert("UGRD".to_string(), vec!["850 mb".to_string()]);
+        assert_eq!(corridor_level_header(&levels), "850 mb");
+        levels.insert("PRMSL".to_string(), vec!["mean sea level".to_string()]);
+        assert_eq!(corridor_level_header(&levels), "mean sea level, 850 mb");
+
+        let vertical = corridor_vertical(500.0, "m", &levels);
+        assert_eq!(vertical["sampled"], false);
+        assert_eq!(vertical["requestedHeight"], 500.0);
+        assert_eq!(vertical["heightUnits"], "m");
+        assert_eq!(vertical["levels"]["TMP"], serde_json::json!(["850 mb"]));
+        assert!(vertical["note"]
+            .as_str()
+            .unwrap()
+            .contains("not sampled vertically"));
+
+        let body = serde_json::json!({"type": "CoverageCollection", "coverages": []});
+        let body = with_corridor_vertical(body, vertical);
+        assert_eq!(body["type"], "CoverageCollection");
+        assert_eq!(
+            body["corridorVertical"]["levels"]["PRMSL"][0],
+            "mean sea level"
+        );
     }
 
     fn at(hour: u32) -> DateTime<Utc> {
