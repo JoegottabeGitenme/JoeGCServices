@@ -246,11 +246,18 @@ impl Grib2Message {
     }
 }
 
-/// GRIB2 file reader that iterates over messages.
+/// GRIB2 file reader that iterates over the fields of a file.
+///
+/// One [`Grib2Message`] is returned per FIELD. A GRIB2 message may repeat sections 2-7, 3-7
+/// or 4-7 and so carry several fields (NCEP ships U and V wind that way in many products);
+/// each of them comes back as its own `Grib2Message`, whose `raw_data` is a complete
+/// single-field message.
 pub struct Grib2Reader {
     data: Bytes,
     current_offset: usize,
     tables: Arc<Grib2Tables>,
+    /// Fields of a multi-field message not handed out yet.
+    pending: std::collections::VecDeque<Grib2Message>,
 }
 
 impl Grib2Reader {
@@ -264,6 +271,7 @@ impl Grib2Reader {
             data,
             current_offset: 0,
             tables,
+            pending: std::collections::VecDeque::new(),
         }
     }
 
@@ -279,18 +287,31 @@ impl Grib2Reader {
 
     /// Check if there's more data to read.
     pub fn has_more(&self) -> bool {
-        self.current_offset < self.data.len()
+        !self.pending.is_empty() || self.current_offset < self.data.len()
     }
 
-    /// Read and parse the next GRIB2 message.
+    /// Read and parse the next field (see the type's documentation for multi-field messages).
     pub fn next_message(&mut self) -> Grib2Result<Option<Grib2Message>> {
+        if let Some(field) = self.pending.pop_front() {
+            return Ok(Some(field));
+        }
         // Check if we're at the end
         if self.current_offset >= self.data.len() {
             return Ok(None);
         }
 
         let message_offset = self.current_offset;
-        let remaining = &self.data[self.current_offset..];
+        let (mut fields, message_length) = self.read_message_at(message_offset)?;
+        self.current_offset = message_offset + message_length;
+        let first = fields.remove(0);
+        self.pending.extend(fields);
+        Ok(Some(first))
+    }
+
+    /// Parse the message starting at `message_offset` into its fields (at least one), and
+    /// return them with the message's length.
+    fn read_message_at(&self, message_offset: usize) -> Grib2Result<(Vec<Grib2Message>, usize)> {
+        let remaining = &self.data[message_offset..];
 
         // Parse Section 0 (Indicator)
         if remaining.len() < 16 {
@@ -305,18 +326,51 @@ impl Grib2Reader {
                 reason: format!("Failed to parse indicator: {}", e),
             })?;
 
-        let message_length = indicator.message_length as usize;
-        if message_length < 16 {
+        let message_length = usize::try_from(indicator.message_length).unwrap_or(usize::MAX);
+        if message_length < 20 {
             return Err(Grib2Error::InvalidFormat(
                 "Message length too short".to_string(),
             ));
         }
 
-        if message_offset + message_length > self.data.len() {
+        if message_length > remaining.len() {
             return Err(Grib2Error::UnexpectedEnd);
         }
 
-        let message_data = &self.data[message_offset..message_offset + message_length];
+        let message_data = &remaining[..message_length];
+
+        // Verify end section
+        if &message_data[message_data.len() - 4..] != b"7777" {
+            return Err(Grib2Error::InvalidFormat(
+                "Message does not end with '7777'".to_string(),
+            ));
+        }
+
+        // One section 7 per field. (A message whose sections cannot be walked is left to the
+        // single-field path, which reports what is wrong with it.)
+        let data_sections = sections::section_spans(message_data)
+            .map(|spans| spans.iter().filter(|s| s.number == 7).count())
+            .unwrap_or(1);
+        if data_sections <= 1 {
+            let field = self.parse_field(message_data, message_offset)?;
+            return Ok((vec![field], message_length));
+        }
+
+        // Several fields in one message: rebuild each as a message of its own
+        let mut fields = Vec::with_capacity(data_sections);
+        for single in sections::split_fields(message_data)? {
+            fields.push(self.parse_field(&single, message_offset)?);
+        }
+        Ok((fields, message_length))
+    }
+
+    /// Parse a single-field message (sections 0, 1, [2], 3, 4, 5, [6], 7, 8).
+    fn parse_field(&self, message_data: &[u8], message_offset: usize) -> Grib2Result<Grib2Message> {
+        let indicator =
+            sections::parse_indicator(message_data).map_err(|e| Grib2Error::ParseError {
+                offset: message_offset,
+                reason: format!("Failed to parse indicator: {}", e),
+            })?;
 
         // Parse all sections - use the full message data for the parsers
         let identification =
@@ -358,14 +412,7 @@ impl Grib2Reader {
                 reason: format!("Failed to parse data section: {}", e),
             })?;
 
-        // Verify end section
-        if message_data.len() < 4 || &message_data[message_data.len() - 4..] != b"7777" {
-            return Err(Grib2Error::InvalidFormat(
-                "Message does not end with '7777'".to_string(),
-            ));
-        }
-
-        let message = Grib2Message {
+        Ok(Grib2Message {
             offset: message_offset,
             indicator,
             identification,
@@ -375,10 +422,7 @@ impl Grib2Reader {
             bitmap,
             data_section,
             raw_data: Bytes::copy_from_slice(message_data),
-        };
-
-        self.current_offset += message_length;
-        Ok(Some(message))
+        })
     }
 
     /// Create an iterator over all messages in the file.

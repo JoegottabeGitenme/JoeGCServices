@@ -970,6 +970,122 @@ pub fn parse_data_section(data: &[u8]) -> Result<DataSection, Grib2Error> {
 
 // ===== Helper Functions =====
 
+/// One section of a message: its number, offset and length.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SectionSpan {
+    pub number: u8,
+    pub offset: usize,
+    pub length: usize,
+}
+
+/// The sections 1-7 of a message (`data` = `GRIB` ... `7777`), in file order. Every span lies
+/// inside the message; a section length that does not is an error.
+pub fn section_spans(data: &[u8]) -> Result<Vec<SectionSpan>, Grib2Error> {
+    let end = data.len().saturating_sub(4); // "7777"
+    let mut spans = Vec::new();
+    let mut offset = 16;
+    while offset < end {
+        let invalid = |reason: &str| Grib2Error::InvalidSection {
+            section: data.get(offset + 4).copied().unwrap_or(0),
+            reason: format!("{reason} at offset {offset}"),
+        };
+        if offset + 5 > end {
+            return Err(invalid("Section header cut short"));
+        }
+        let length = u32::from_be_bytes([
+            data[offset],
+            data[offset + 1],
+            data[offset + 2],
+            data[offset + 3],
+        ]) as usize;
+        if length < 5 || length > end - offset {
+            return Err(invalid("Invalid section length"));
+        }
+        let number = data[offset + 4];
+        if !(1..=7).contains(&number) {
+            return Err(invalid("Invalid section number"));
+        }
+        spans.push(SectionSpan {
+            number,
+            offset,
+            length,
+        });
+        offset += length;
+    }
+    Ok(spans)
+}
+
+/// Split a message holding several fields (repeated sections 2-7, 3-7 or 4-7) into one
+/// complete single-field message per field: section 0 (with the new length), section 1, and
+/// the sections 2, 3, 4, 5, 6 in force when each section 7 is reached.
+///
+/// A bitmap section with indicator 254 ("use the bitmap previously defined in this message")
+/// is replaced by that earlier bitmap, so each result stands alone.
+pub fn split_fields(data: &[u8]) -> Result<Vec<Vec<u8>>, Grib2Error> {
+    let spans = section_spans(data)?;
+    let bytes = |s: &SectionSpan| &data[s.offset..s.offset + s.length];
+    let mut current: [Option<SectionSpan>; 8] = [None; 8];
+    let mut last_real_bitmap: Option<SectionSpan> = None;
+    let mut fields = Vec::new();
+    for span in &spans {
+        match span.number {
+            // a new local-use / grid / product section replaces everything after it
+            2 => current[3..].fill(None),
+            3 => current[4..].fill(None),
+            4 => current[5..].fill(None),
+            6 => {
+                if span.length > 5 && data[span.offset + 5] == 254 {
+                    if last_real_bitmap.is_none() {
+                        return Err(Grib2Error::InvalidSection {
+                            section: 6,
+                            reason: "Bitmap indicator 254 without an earlier bitmap".to_string(),
+                        });
+                    }
+                    current[6] = last_real_bitmap;
+                    continue;
+                }
+                if span.length > 5 && data[span.offset + 5] == 0 {
+                    last_real_bitmap = Some(*span);
+                }
+            }
+            _ => {}
+        }
+        current[span.number as usize] = Some(*span);
+        if span.number != 7 {
+            continue;
+        }
+        let (Some(s1), Some(s3), Some(s4), Some(s5)) =
+            (current[1], current[3], current[4], current[5])
+        else {
+            return Err(Grib2Error::InvalidSection {
+                section: 7,
+                reason: "Data section without sections 1, 3, 4 and 5 before it".to_string(),
+            });
+        };
+        let mut out = Vec::with_capacity(20 + data.len() / 2);
+        out.extend_from_slice(&data[..16]);
+        for s in [
+            Some(s1),
+            current[2],
+            Some(s3),
+            Some(s4),
+            Some(s5),
+            current[6],
+        ]
+        .iter()
+        .flatten()
+        {
+            out.extend_from_slice(bytes(s));
+        }
+        out.extend_from_slice(bytes(span));
+        out.extend_from_slice(b"7777");
+        let total = out.len() as u64;
+        out[8..16].copy_from_slice(&total.to_be_bytes());
+        fields.push(out);
+    }
+    Ok(fields)
+}
+
 /// Find a section by number within a message
 fn find_section(data: &[u8], section_num: u8) -> Result<usize, Grib2Error> {
     let mut offset = 16; // After Section 0

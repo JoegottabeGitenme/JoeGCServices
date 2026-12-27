@@ -1445,6 +1445,18 @@ fn finding_multi_field_messages_lose_every_field_after_the_first() {
         got, want,
         "parser fields (category, number) vs wgrib2's; the second field is never seen"
     );
+    // ... and each field decodes to the values of the single-field message it came from
+    let mut bad = compare_values(
+        "field 1",
+        &msgs[0].unpack_data().unwrap(),
+        &wgrib2_values(&a, 1),
+    );
+    bad.extend(compare_values(
+        "field 2",
+        &msgs[1].unpack_data().unwrap(),
+        &wgrib2_values(&b, 1),
+    ));
+    report(bad);
 }
 
 // ---------------------------------------------------------------------------------------
