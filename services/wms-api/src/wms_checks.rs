@@ -276,9 +276,137 @@ pub fn check_layer_count(parameter: &str, count: usize, limit: usize) -> Result<
     Ok(())
 }
 
+// ============================================================================
+// BBOX
+// ============================================================================
+
+/// True when the BBOX of a request is written `minLat,minLon,maxLat,maxLon`.
+///
+/// Only WMS 1.3.0 with EPSG:4326 uses latitude-first axis order (6.7.3 / 6.7.4).
+/// `CRS:84` is longitude-first by definition, WMS 1.1.x is always x,y, and a
+/// request without VERSION is read the way 1.1.x clients (Leaflet, OpenLayers)
+/// write it. GetMap and GetFeatureInfo must agree on this, or the same
+/// parameters name two different places.
+pub fn bbox_is_lat_lon(crs: Option<&str>, version: Option<&str>) -> bool {
+    let crs = crs.unwrap_or("EPSG:4326").trim().to_ascii_uppercase();
+    version.is_some_and(|v| v.trim().starts_with("1.3")) && crs == "EPSG:4326"
+}
+
+/// True for the Web Mercator CRS (BBOX in metres).
+pub fn crs_is_web_mercator(crs: Option<&str>) -> bool {
+    crs.is_some_and(|c| c.contains("3857"))
+}
+
+/// Parse a BBOX into `[min_x, min_y, max_x, max_y]` in the units of the request
+/// CRS, with x = longitude / easting whatever axis order the request used
+/// (degrees for EPSG:4326 and CRS:84, metres for EPSG:3857).
+///
+/// Exactly four comma-separated finite numbers are required.
+pub fn parse_map_bbox(
+    bbox: &str,
+    crs: Option<&str>,
+    version: Option<&str>,
+) -> Result<[f64; 4], RequestError> {
+    let tokens: Vec<&str> = bbox.split(',').map(str::trim).collect();
+    if tokens.len() != 4 {
+        return Err(RequestError::invalid_parameter(format!(
+            "BBOX must contain exactly 4 comma-separated values, got {}",
+            tokens.len()
+        )));
+    }
+    let mut c = [0.0f64; 4];
+    for (slot, token) in c.iter_mut().zip(&tokens) {
+        *slot = token
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite())
+            .ok_or_else(|| {
+                RequestError::invalid_parameter(format!(
+                    "BBOX value '{}' is not a finite number",
+                    token
+                ))
+            })?;
+    }
+    if !crs_is_web_mercator(crs) && bbox_is_lat_lon(crs, version) {
+        Ok([c[1], c[0], c[3], c[2]])
+    } else {
+        Ok(c)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ------------------------------------------------------------------
+    // WX-032: BBOX axis order shared by GetMap and GetFeatureInfo
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn bbox_axis_order_depends_on_version_and_crs() {
+        // WMS 1.3.0 + EPSG:4326: lat,lon
+        assert!(bbox_is_lat_lon(Some("EPSG:4326"), Some("1.3.0")));
+        assert!(bbox_is_lat_lon(Some("epsg:4326"), Some("1.3.0")));
+        assert!(
+            bbox_is_lat_lon(None, Some("1.3.0")),
+            "CRS defaults to EPSG:4326"
+        );
+        // everything else: lon,lat / x,y
+        assert!(!bbox_is_lat_lon(Some("CRS:84"), Some("1.3.0")));
+        assert!(!bbox_is_lat_lon(Some("crs:84"), Some("1.3.0")));
+        assert!(!bbox_is_lat_lon(Some("EPSG:4326"), Some("1.1.1")));
+        assert!(!bbox_is_lat_lon(Some("EPSG:4326"), None));
+        assert!(!bbox_is_lat_lon(Some("EPSG:3857"), Some("1.3.0")));
+    }
+
+    #[test]
+    fn map_bbox_is_returned_x_first_for_every_request_form() {
+        // the ticket's trigger: lon -100..-90, lat 30..40
+        let want = [-100.0, 30.0, -90.0, 40.0];
+        assert_eq!(
+            parse_map_bbox("-100,30,-90,40", Some("CRS:84"), Some("1.3.0")),
+            Ok(want)
+        );
+        assert_eq!(
+            parse_map_bbox("-100,30,-90,40", Some("EPSG:4326"), Some("1.1.1")),
+            Ok(want)
+        );
+        assert_eq!(
+            parse_map_bbox("-100,30,-90,40", Some("EPSG:4326"), None),
+            Ok(want)
+        );
+        assert_eq!(
+            parse_map_bbox("30,-100,40,-90", Some("EPSG:4326"), Some("1.3.0")),
+            Ok(want)
+        );
+        // metres stay as they are
+        assert_eq!(
+            parse_map_bbox(
+                " -1.0e7, 5.0e6 ,-7.5e6,7.5e6",
+                Some("EPSG:3857"),
+                Some("1.3.0")
+            ),
+            Ok([-1.0e7, 5.0e6, -7.5e6, 7.5e6])
+        );
+    }
+
+    #[test]
+    fn map_bbox_requires_four_finite_numbers() {
+        for bad in [
+            "",
+            "1,2,3",
+            "1,2,3,4,5",
+            "1,2,3,x",
+            "1,2,3,",
+            "NaN,0,1,1",
+            "0,0,inf,1",
+            "0,-inf,1,1",
+            "0,0,1e999,1",
+        ] {
+            let e = parse_map_bbox(bad, Some("EPSG:4326"), Some("1.3.0")).expect_err(bad);
+            assert_eq!(e.code, "InvalidParameterValue", "{bad:?}");
+        }
+    }
 
     // ------------------------------------------------------------------
     // WX-030: layer count limit

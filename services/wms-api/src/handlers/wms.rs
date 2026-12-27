@@ -24,7 +24,10 @@ use crate::layer_config::LayerConfigRegistry;
 use crate::model_config::ModelDimensionRegistry;
 use crate::public_url::{fill_base_url, public_base_url, BASE_URL_PLACEHOLDER};
 use crate::state::AppState;
-use crate::wms_checks::{check_layer_count, layer_limit, parse_bgcolor, MapSizeLimits, WmsVersion};
+use crate::wms_checks::{
+    check_layer_count, crs_is_web_mercator, layer_limit, parse_bgcolor, parse_map_bbox,
+    MapSizeLimits, WmsVersion,
+};
 use storage::ParameterAvailability;
 use wms_protocol::xml_escape;
 
@@ -174,35 +177,20 @@ fn validate_format(format: Option<&str>) -> Result<(), WmsError> {
 /// Validate that the BBOX is properly formed
 /// For WMS 1.3.0 with EPSG:4326, BBOX is minLat,minLon,maxLat,maxLon
 /// For EPSG:3857, BBOX is minX,minY,maxX,maxY
-fn validate_bbox(bbox: Option<&str>, crs: Option<&str>) -> Result<(), WmsError> {
+fn validate_bbox(
+    bbox: Option<&str>,
+    crs: Option<&str>,
+    version: Option<&str>,
+) -> Result<(), WmsError> {
     let bbox_str = match bbox {
         Some(b) => b,
         None => return Ok(()), // BBOX is optional in some contexts
     };
 
-    let coords: Vec<f64> = bbox_str
-        .split(',')
-        .filter_map(|s| s.trim().parse().ok())
-        .collect();
-
-    if coords.len() != 4 {
-        return Err(WmsError::InvalidBBox(format!(
-            "BBOX must contain exactly 4 comma-separated values, got {}",
-            coords.len()
-        )));
-    }
-
-    let crs_str = crs.unwrap_or("EPSG:4326");
-    let is_geographic = !crs_str.contains("3857");
-
-    // For EPSG:4326 (WMS 1.3.0): BBOX is minLat,minLon,maxLat,maxLon
-    // For EPSG:3857: BBOX is minX,minY,maxX,maxY
-    let (min_x, min_y, max_x, max_y) = if is_geographic {
-        // EPSG:4326: coords are [minLat, minLon, maxLat, maxLon]
-        (coords[1], coords[0], coords[3], coords[2]) // Convert to minLon,minLat,maxLon,maxLat
-    } else {
-        (coords[0], coords[1], coords[2], coords[3])
-    };
+    // Same parser (and axis-order rule) the renderer and GetFeatureInfo use, so a
+    // BBOX that passes here is exactly the BBOX that is drawn: four finite numbers.
+    let [min_x, min_y, max_x, max_y] =
+        parse_map_bbox(bbox_str, crs, version).map_err(|e| WmsError::InvalidBBox(e.message))?;
 
     // Check that min < max for both axes (OGC WMS 1.3.0 spec 7.3.3.6)
     if min_x > max_x {
@@ -639,7 +627,7 @@ async fn wms_get_map(state: Arc<AppState>, params: WmsParams) -> Response {
     }
 
     // Validate BBOX
-    if let Err(e) = validate_bbox(bbox, crs) {
+    if let Err(e) = validate_bbox(bbox, crs, version) {
         return wms_exception(e.code(), &e.message(), e.status_code());
     }
 
@@ -787,36 +775,11 @@ async fn wms_get_map(state: Arc<AppState>, params: WmsParams) -> Response {
           time = ?dimensions.time, run = ?dimensions.run, forecast = ?dimensions.forecast,
           elevation = ?dimensions.elevation, "GetMap request");
 
-    // Record bbox for heatmap visualization (parse and convert to WGS84 if needed)
-    if let Some(bbox_str) = bbox {
-        let coords: Vec<f64> = bbox_str
-            .split(',')
-            .filter_map(|s| s.trim().parse().ok())
-            .collect();
-        if coords.len() == 4 {
-            let crs_str = crs.unwrap_or("EPSG:4326");
-            let bbox_array = if crs_str.contains("3857") {
-                let (min_lon, min_lat) = mercator_to_wgs84(coords[0], coords[1]);
-                let (max_lon, max_lat) = mercator_to_wgs84(coords[2], coords[3]);
-                [
-                    min_lon as f32,
-                    min_lat as f32,
-                    max_lon as f32,
-                    max_lat as f32,
-                ]
-            } else {
-                // WMS 1.3.0 with EPSG:4326 uses axis order lat,lon
-                [
-                    coords[1] as f32,
-                    coords[0] as f32,
-                    coords[3] as f32,
-                    coords[2] as f32,
-                ]
-            };
-            state
-                .metrics
-                .record_tile_request_location(&bbox_array, crate::metrics::TileCacheStatus::Miss);
-        }
+    // Record bbox for heatmap visualization (lon/lat, same axis rule as rendering)
+    if let Some(bbox_array) = bbox.and_then(|b| parse_bbox(b, crs, version)) {
+        state
+            .metrics
+            .record_tile_request_location(&bbox_array, crate::metrics::TileCacheStatus::Miss);
     }
 
     // Parse TRANSPARENT parameter (default FALSE per OGC WMS 1.3.0 spec 7.3.3.9)
@@ -1026,25 +989,12 @@ async fn wms_get_feature_info(state: Arc<AppState>, params: WmsParams) -> Respon
         None => InfoFormat::Html, // Default to HTML if not specified
     };
 
-    // Parse BBOX
-    let bbox_coords: Result<Vec<f64>, _> = bbox.split(',').map(|s| s.trim().parse()).collect();
-
-    let bbox_array = match bbox_coords {
-        Ok(coords) if coords.len() == 4 => {
-            if crs.contains("3857") {
-                [coords[0], coords[1], coords[2], coords[3]]
-            } else {
-                // EPSG:4326 - input is [min_lat, min_lon, max_lat, max_lon]
-                [coords[1], coords[0], coords[3], coords[2]]
-            }
-        }
-        _ => {
-            return wms_exception(
-                "InvalidParameterValue",
-                "BBOX must contain 4 coordinates",
-                StatusCode::BAD_REQUEST,
-            )
-        }
+    // Parse BBOX into [min_x, min_y, max_x, max_y] with x = lon / easting, using
+    // the same axis-order rule as GetMap (lat,lon only for 1.3.0 + EPSG:4326;
+    // never for CRS:84, 1.1.x or a request without VERSION).
+    let bbox_array = match parse_map_bbox(bbox, Some(crs), params.version.as_deref()) {
+        Ok(b) => b,
+        Err(e) => return wms_exception(e.code, &e.message, StatusCode::BAD_REQUEST),
     };
 
     // Dimension parameters: the same set GetMap reads (TIME for observation layers,
@@ -1753,43 +1703,22 @@ fn alpha_blend(dst: image::Rgba<u8>, src: image::Rgba<u8>) -> image::Rgba<u8> {
 /// We use CRS:84 semantics (lon,lat) for EPSG:4326 to match common client behavior,
 /// since most clients (including Leaflet, OpenLayers) send lon,lat regardless of WMS version.
 fn parse_bbox(bbox_str: &str, crs: Option<&str>, version: Option<&str>) -> Option<[f32; 4]> {
-    let coords: Vec<f64> = bbox_str
-        .split(',')
-        .filter_map(|s| s.trim().parse().ok())
-        .collect();
-
-    if coords.len() == 4 {
-        let crs_str = crs.unwrap_or("EPSG:4326");
-        let (min_lon, min_lat, max_lon, max_lat) = if crs_str.contains("3857") {
-            // Web Mercator: convert from meters to WGS84
-            let (min_lon, min_lat) = mercator_to_wgs84(coords[0], coords[1]);
-            let (max_lon, max_lat) = mercator_to_wgs84(coords[2], coords[3]);
-            (min_lon, min_lat, max_lon, max_lat)
-        } else if let Some(v) = version {
-            // Version explicitly specified
-            if v.starts_with("1.3") && crs_str.contains("4326") && !crs_str.contains("CRS:84") {
-                // WMS 1.3.0 with EPSG:4326 (not CRS:84): axis order is lat,lon
-                // BBOX = minY,minX,maxY,maxX = minLat,minLon,maxLat,maxLon
-                (coords[1], coords[0], coords[3], coords[2])
-            } else {
-                // WMS 1.1.x or CRS:84: axis order is X,Y (lon,lat)
-                (coords[0], coords[1], coords[2], coords[3])
-            }
-        } else {
-            // No version specified: assume common client behavior (lon,lat order)
-            // Most mapping libraries (Leaflet, OpenLayers) send lon,lat regardless
-            (coords[0], coords[1], coords[2], coords[3])
-        };
-
-        Some([
-            min_lon as f32,
-            min_lat as f32,
-            max_lon as f32,
-            max_lat as f32,
-        ])
+    // One axis-order rule for GetMap and GetFeatureInfo: `parse_map_bbox`.
+    let [min_x, min_y, max_x, max_y] = parse_map_bbox(bbox_str, crs, version).ok()?;
+    let (min_lon, min_lat, max_lon, max_lat) = if crs_is_web_mercator(crs) {
+        // Web Mercator: convert from meters to WGS84
+        let (min_lon, min_lat) = mercator_to_wgs84(min_x, min_y);
+        let (max_lon, max_lat) = mercator_to_wgs84(max_x, max_y);
+        (min_lon, min_lat, max_lon, max_lat)
     } else {
-        None
-    }
+        (min_x, min_y, max_x, max_y)
+    };
+    Some([
+        min_lon as f32,
+        min_lat as f32,
+        max_lon as f32,
+        max_lat as f32,
+    ])
 }
 
 // ============================================================================
@@ -2621,6 +2550,32 @@ mod tests {
         let other = fill_base_url(&raw, "http://127.0.0.1:8080");
         assert!(other.contains(r#"xlink:href="http://127.0.0.1:8080/wms?""#));
         assert!(!other.contains("weather.example.org"));
+    }
+
+    #[test]
+    fn getfeatureinfo_and_getmap_read_the_same_bbox() {
+        // F-OGC-14: whatever the version / CRS, the lon/lat box GetFeatureInfo samples
+        // (parse_map_bbox) is the box GetMap draws (parse_bbox).
+        for (bbox, crs, version) in [
+            ("-100,30,-90,40", Some("CRS:84"), Some("1.3.0")),
+            ("-100,30,-90,40", Some("EPSG:4326"), Some("1.1.1")),
+            ("-100,30,-90,40", Some("EPSG:4326"), None),
+            ("30,-100,40,-90", Some("EPSG:4326"), Some("1.3.0")),
+            ("30,-100,40,-90", None, Some("1.3.0")),
+        ] {
+            let map = parse_bbox(bbox, crs, version).unwrap();
+            let gfi = parse_map_bbox(bbox, crs, version).unwrap();
+            assert_eq!(
+                map,
+                [-100.0, 30.0, -90.0, 40.0],
+                "{bbox} {crs:?} {version:?}"
+            );
+            assert_eq!(
+                gfi,
+                [-100.0, 30.0, -90.0, 40.0],
+                "{bbox} {crs:?} {version:?}"
+            );
+        }
     }
 
     #[test]
