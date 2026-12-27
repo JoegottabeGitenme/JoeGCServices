@@ -136,6 +136,28 @@ paths:
       description: |
         Sample data at a single point location.
 
+        **Which model run answers (forecast collections).**
+        - A run named by the request is the only run read: the `/instances/{run}/` path or the
+          `run` parameter (the same thing). `run` with `forecast-hour` returns exactly those
+          hours of the run, as a time series when there are several (`datetime` is ignored);
+          `run` alone returns every hour the run holds; `run` with `datetime` selects among the
+          run's own times.
+        - A time series (`datetime` interval or list) that names no run is answered from ONE
+          run: the newest run that covers the request, i.e. the newest run whose last valid
+          time reaches the end of the request (the end clipped to the latest time the
+          collection holds) and which has a time inside it. If none reaches the end, the run
+          reaching furthest. A run holds nothing before its own reference time: instants of an
+          interval outside the chosen run are absent (null when `step` generates them), those
+          of a list are null. `stitch-runs=true` asks for the newest run per valid time
+          instead (several runs in one series, with unmarked seams).
+        - A single instant with no run named is read from the newest run holding it.
+
+        The run is reported in the `X-EDR-Reference-Time` response header and, in CoverageJSON,
+        as a top-level `referenceTime` member (`stitched` in the header for `stitch-runs=true`).
+        On the single-instant queries (`/area`, `/cube`, `/radius`, `/trajectory`, `/corridor`,
+        `/locations/{id}`) `run` names the run like the instance path and a single
+        `forecast-hour` is the instant `run + hour`; several forecast hours are a 400 there.
+
         **`nws-alerts`**: the NWS alerts in force at the point, worst first (CAP severity, then
         warning / watch / advisory / statement, then urgency, certainty and the newest
         `effective`), as a compact
@@ -182,6 +204,9 @@ paths:
         `severity` or `event`, and a `datetime` interval that ends before it starts are all 400
         (as is an alert id that is not UTF-8 once unescaped, on `/items/{featureId}`).
       parameters:
+        - $ref: '#/components/parameters/run'
+        - $ref: '#/components/parameters/forecast-hour'
+        - $ref: '#/components/parameters/stitch-runs'
         - $ref: '#/components/parameters/collectionId'
         - $ref: '#/components/parameters/coords'
         - $ref: '#/components/parameters/z'
@@ -1387,6 +1412,39 @@ components:
         - Recurring: R5/1000/100
       schema:
         type: string
+
+    run:
+      name: run
+      in: query
+      required: false
+      description: |
+        Model run (reference time, RFC 3339) to answer from; forecast collections only.
+        Equivalent to the `/instances/{run}/` path. 404 when the collection has no such run.
+      schema:
+        type: string
+        format: date-time
+
+    forecast-hour:
+      name: forecast-hour
+      in: query
+      required: false
+      description: |
+        Forecast hour(s) of `run` (which is then required): `6`, `0,6,12`, `0/24` or `0/24/6`.
+        Every requested hour the run holds is returned; hours it lacks are left out, and it is
+        a 400 when it holds none of them.
+      schema:
+        type: string
+
+    stitch-runs:
+      name: stitch-runs
+      in: query
+      required: false
+      description: |
+        `true`: answer a forecast time series from the newest run per valid time (several runs)
+        instead of from one run. Ignored when a run is named.
+      schema:
+        type: boolean
+        default: false
 
     datetime:
       name: datetime

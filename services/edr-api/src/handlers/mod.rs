@@ -21,6 +21,7 @@ pub mod nws_alerts;
 pub mod observations;
 pub mod position;
 pub mod radius;
+pub mod run_selection;
 pub mod storm_events;
 pub mod trajectory;
 

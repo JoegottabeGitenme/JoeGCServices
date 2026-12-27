@@ -25,6 +25,7 @@ use crate::content_negotiation::{check_png_not_supported, negotiate_format, Outp
 use crate::handlers::forecast_params::{
     validate_not_observation_data, ForecastParams, ForecastQueryStrategy,
 };
+use crate::handlers::run_selection::{self, SeriesSpan};
 use crate::limits::ResponseSizeEstimate;
 use crate::metrics::{
     extract_client_ip, extract_user_agent, format_from_output, EndpointType, FormatType, Timer,
@@ -89,9 +90,95 @@ pub struct PositionQueryParams {
     /// Requires 'run' to be specified.
     #[serde(rename = "forecast-hour")]
     pub forecast_hour: Option<String>,
+
+    /// `true`: answer a forecast time series from the newest run PER VALID TIME (several runs
+    /// stitched together) instead of from one run. See `handlers::run_selection`.
+    #[serde(rename = "stitch-runs")]
+    pub stitch_runs: Option<String>,
 }
 
 impl_time_selectors!(PositionQueryParams);
+
+/// How many instants of a single-run series are re-read from the run at once, when a newer
+/// run answered them in the one-query listing (see `run_series_values`).
+const RUN_SERIES_REREAD_CONCURRENCY: usize = 4;
+
+/// Whether the point a series listing returned for `instant` has to be read again from `run`
+/// itself: the listing answers with the newest run per valid time (and the nearest valid time),
+/// which is the wanted dataset only when it is this run's, at this instant.
+pub fn needs_run_reread(
+    point: Result<&grid_processor::PointValue, &grid_processor::GridProcessorError>,
+    run: DateTime<Utc>,
+    instant: DateTime<Utc>,
+) -> bool {
+    match point {
+        Ok(point) => {
+            point.time != run
+                || point
+                    .forecast_hour
+                    .is_some_and(|h| run + chrono::Duration::hours(h as i64) != instant)
+        }
+        Err(_) => true,
+    }
+}
+
+/// One forecast parameter's value at every one of `instants`, all read from the run `run`
+/// (`base_query` is the parameter's query with its level; its time is set here).
+///
+/// The one-catalog-query listing (`read_forecast_point_series`) is used first: wherever `run`
+/// is the newest run for the instant, which is most of a series answered from the newest
+/// covering run, that IS the run's dataset. The instants a newer run answered are read again
+/// from `run` exactly; an instant `run` has no dataset for is a null.
+async fn run_series_values(
+    grid_data: &grid_processor::GridDataService,
+    base_query: grid_processor::DatasetQuery,
+    run: DateTime<Utc>,
+    instants: &[DateTime<Utc>],
+    (lon, lat): (f64, f64),
+) -> SeriesValues {
+    let mut results = grid_data
+        .read_forecast_point_series(
+            &base_query.model,
+            &base_query.parameter,
+            base_query.level.as_deref(),
+            instants,
+            lon,
+            lat,
+        )
+        .await;
+    let again: Vec<usize> = results
+        .iter()
+        .zip(instants)
+        .enumerate()
+        .filter(|(_, (result, instant))| needs_run_reread(result.as_ref(), run, **instant))
+        .map(|(index, _)| index)
+        .collect();
+    // (collected first: a stream over a borrowing closure is not `Send` enough for a handler)
+    let jobs: Vec<_> = again
+        .iter()
+        .map(|index| {
+            let query = base_query.clone().in_instance(run, Some(instants[*index]));
+            async move { grid_data.read_point(&query, lon, lat).await }
+        })
+        .collect();
+    let reread: Vec<_> = futures::stream::iter(jobs)
+        .buffered(RUN_SERIES_REREAD_CONCURRENCY)
+        .collect()
+        .await;
+    for (index, result) in again.into_iter().zip(reread) {
+        if let Some(slot) = results.get_mut(index) {
+            *slot = result;
+        }
+    }
+    series_values(
+        &base_query.model,
+        &base_query.parameter,
+        (lon, lat),
+        instants,
+        results,
+        false,
+    )
+}
 
 /// How many distinct grids a point series reads at once. Each read blocks a runtime worker for
 /// the S3 fetch and chunk decode, so this is a bound on the workers one request can occupy.
@@ -270,6 +357,33 @@ pub fn plan_time_queries(
         query_plan.push((*target_time, strategy));
     }
     query_plan
+}
+
+/// [`plan_time_queries`] for a request answered from ONE run, whose valid times are
+/// `run_times` (ascending): an instant before the run's first time or after its last is
+/// `Unavailable` (null) whatever the interpolation method. A run says nothing about those
+/// instants; the stitched plan's "outside the range: use the nearest" would repeat the run's
+/// first value under every earlier instant of the request.
+pub fn plan_time_queries_in_run(
+    target_times: &[DateTime<Utc>],
+    run_times: &[DateTime<Utc>],
+    method: TemporalInterpolationMethod,
+) -> Vec<(DateTime<Utc>, QueryStrategy)> {
+    let (first, last) = (run_times.first().copied(), run_times.last().copied());
+    plan_time_queries(target_times, run_times, method)
+        .into_iter()
+        .map(|(target, strategy)| {
+            let inside = matches!((first, last), (Some(first), Some(last)) if target >= first && target <= last);
+            (
+                target,
+                if inside {
+                    strategy
+                } else {
+                    QueryStrategy::Unavailable
+                },
+            )
+        })
+        .collect()
 }
 
 /// Why a position query cannot be answered in one response, or `None` when it can.
@@ -618,17 +732,46 @@ async fn position_query(
         .as_deref()
         .and_then(|id| chrono::DateTime::parse_from_rfc3339(id).ok())
         .map(|dt| dt.with_timezone(&chrono::Utc));
+
+    // Which run answers (see `run_selection` for the rules). A run the request names, by the
+    // instance path or by `run`, is the only run read ...
+    let named_run = match run_selection::named_run(instance_run, forecast_params.run) {
+        Ok(run) => run,
+        Err(why) => {
+            return error_response(StatusCode::BAD_REQUEST, ExceptionResponse::bad_request(why));
+        }
+    };
+    let run_times = run_selection::valid_times_by_run(&model_run_times);
+    if let Some(run) = forecast_params.run {
+        if !run_times.contains_key(&run) {
+            return error_response(
+                StatusCode::NOT_FOUND,
+                ExceptionResponse::not_found(
+                    run_selection::RunHoursError::NoSuchRun(run).to_string(),
+                ),
+            );
+        }
+    }
+    // ... and a forecast time series that names none is answered from ONE run, the newest that
+    // covers the request, unless the request asks for runs stitched per valid time.
+    let stitch_runs = params
+        .stitch_runs
+        .as_deref()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1"));
+    let series_run = if is_observation_model || named_run.is_some() || stitch_runs {
+        None
+    } else {
+        datetime_query
+            .as_ref()
+            .filter(|dq| dq.is_multi_time())
+            .and_then(|dq| run_selection::series_run(&run_times, &SeriesSpan::of(dq)))
+    };
+    let answering_run = named_run.or(series_run);
+
     let axis_times = if is_observation_model {
         available_times.clone()
-    } else if let Some(run) = instance_run {
-        let mut times: Vec<DateTime<Utc>> = model_run_times
-            .iter()
-            .filter(|(r, _)| *r == run)
-            .map(|(_, valid)| *valid)
-            .collect();
-        times.sort_unstable();
-        times.dedup();
-        times
+    } else if let Some(run) = answering_run {
+        run_times.get(&run).cloned().unwrap_or_default()
     } else {
         storage::stitch_valid_times(&model_run_times)
     };
@@ -648,100 +791,47 @@ async fn position_query(
     // Get the list of target times (times user wants in the response)
     let mut target_times: Vec<DateTime<Utc>> = Vec::new();
 
-    // Track if we're using forecast-based time resolution (run + forecast-hour)
-    // In this mode, we store (reference_time, forecast_hour) pairs for later query building
-    let mut forecast_hour_queries: Vec<(DateTime<Utc>, i32)> = Vec::new();
-    let use_forecast_hours = matches!(
-        forecast_strategy,
-        ForecastQueryStrategy::StrictRunHours { .. } | ForecastQueryStrategy::AllHoursForRun(_)
-    );
-
-    // Handle forecast strategy: run/forecast-hour takes precedence over datetime
-    match &forecast_strategy {
-        ForecastQueryStrategy::StrictRunHours { run, hours } => {
-            // Get available forecast hours for this run
-            let available_hours = match state.catalog.get_run_forecast_hours(model_name, *run).await
-            {
-                Ok(h) => h,
-                Err(e) => {
-                    return error_response(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        ExceptionResponse::internal_error(format!(
-                            "Failed to get forecast hours for run: {}",
-                            e
-                        )),
-                    );
-                }
-            };
-
-            if available_hours.is_empty() {
+    // `run` with `forecast-hour` selects those hours of the run, and `run` alone every hour
+    // it holds: ALL of them, as a series (only the first used to be answered, and from the
+    // newest run rather than the one named). `run` with `datetime` and no `forecast-hour`
+    // leaves the selection to `datetime`, among the run's own times.
+    let use_forecast_hours = match &forecast_strategy {
+        ForecastQueryStrategy::StrictRunHours { .. } => true,
+        ForecastQueryStrategy::AllHoursForRun(_) => datetime_query.is_none(),
+        ForecastQueryStrategy::UseDatetime => false,
+    };
+    if let (true, Some(run)) = (use_forecast_hours, forecast_params.run) {
+        let available_hours = match state.catalog.get_run_forecast_hours(model_name, run).await {
+            Ok(h) => h,
+            Err(e) => {
                 return error_response(
-                    StatusCode::NOT_FOUND,
-                    ExceptionResponse::not_found(format!(
-                        "No data available for run {}",
-                        run.format("%Y-%m-%dT%H:%M:%SZ")
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    ExceptionResponse::internal_error(format!(
+                        "Failed to get forecast hours for run: {}",
+                        e
                     )),
                 );
             }
-
-            // Expand the requested hours against available hours
-            let requested_hours = hours.expand(&available_hours);
-
-            if requested_hours.is_empty() {
+        };
+        target_times = match run_selection::run_hour_times(
+            run,
+            forecast_params.forecast_hour.as_ref(),
+            &available_hours,
+        ) {
+            Ok(times) => times,
+            Err(e @ run_selection::RunHoursError::NoSuchRun(_)) => {
+                return error_response(
+                    StatusCode::NOT_FOUND,
+                    ExceptionResponse::not_found(e.to_string()),
+                );
+            }
+            Err(e) => {
                 return error_response(
                     StatusCode::BAD_REQUEST,
-                    ExceptionResponse::bad_request(format!(
-                        "None of the requested forecast hours are available for run {}. \
-                         Available hours: {:?}",
-                        run.format("%Y-%m-%dT%H:%M:%SZ"),
-                        available_hours
-                    )),
+                    ExceptionResponse::bad_request(e.to_string()),
                 );
             }
-
-            // Build forecast hour queries and corresponding target times
-            for hour in requested_hours {
-                let valid_time = *run + chrono::Duration::hours(hour as i64);
-                forecast_hour_queries.push((*run, hour));
-                target_times.push(valid_time);
-            }
-        }
-        ForecastQueryStrategy::AllHoursForRun(run) => {
-            // Get all available forecast hours for this run
-            let available_hours = match state.catalog.get_run_forecast_hours(model_name, *run).await
-            {
-                Ok(h) => h,
-                Err(e) => {
-                    return error_response(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        ExceptionResponse::internal_error(format!(
-                            "Failed to get forecast hours for run: {}",
-                            e
-                        )),
-                    );
-                }
-            };
-
-            if available_hours.is_empty() {
-                return error_response(
-                    StatusCode::NOT_FOUND,
-                    ExceptionResponse::not_found(format!(
-                        "No data available for run {}",
-                        run.format("%Y-%m-%dT%H:%M:%SZ")
-                    )),
-                );
-            }
-
-            // Use all available hours
-            for hour in available_hours {
-                let valid_time = *run + chrono::Duration::hours(hour as i64);
-                forecast_hour_queries.push((*run, hour));
-                target_times.push(valid_time);
-            }
-        }
-        ForecastQueryStrategy::UseDatetime => {
-            // Fall through to existing datetime handling below
-        }
+        };
     }
 
     // If not using forecast hours, use datetime parameter
@@ -837,7 +927,13 @@ async fn position_query(
 
     // One plan entry per requested instant, in request order: the response's `t` axis is
     // `target_times`, and every parameter gets exactly one value per entry.
-    let query_plan = plan_time_queries(&target_times, &available_times, interpolation_method);
+    // A request answered from one run is planned against that run's own times, so that an
+    // instant is "held" (and interpolation brackets) within the run.
+    let query_plan = if answering_run.is_some() {
+        plan_time_queries_in_run(&target_times, &axis_times, interpolation_method)
+    } else {
+        plan_time_queries(&target_times, &available_times, interpolation_method)
+    };
 
     // Legacy time_strings for compatibility with existing code
     let time_strings: Vec<String> = target_times
@@ -900,16 +996,25 @@ async fn position_query(
     } else {
         None
     };
+    // The run every read of this request is pinned to: the instance, the `run` parameter, or
+    // the one run chosen for a series.
+    let reference_time = reference_time.or(answering_run);
 
     // Determine if this is a multi-z query (VerticalProfile)
     let is_multi_z = z_values.as_ref().map(|v| v.len() > 1).unwrap_or(false);
     let z_val = z_values.as_ref().and_then(|v| v.first().copied());
 
     // Determine if this is a multi-time query (PointSeries) or single time (Point)
-    let is_multi_time = datetime_query
-        .as_ref()
-        .map(|dq| dq.is_multi_time())
-        .unwrap_or(false);
+    let is_multi_time = if use_forecast_hours {
+        // several hours of a run are a series (this looked at `datetime` only, so
+        // `forecast-hour=0,6,12` took the single-time branch and answered the first hour)
+        target_times.len() > 1
+    } else {
+        datetime_query
+            .as_ref()
+            .map(|dq| dq.is_multi_time())
+            .unwrap_or(false)
+    };
 
     // What one position response can hold: a time series at one point and level (PointSeries),
     // a vertical profile at one point and instant, or several points at one instant and level.
@@ -1109,7 +1214,6 @@ async fn position_query(
         && !parsed_times.is_empty()
         && !is_multi_z
         && !is_observation_model
-        && reference_time.is_none()
         && series_instants.len() > 1
     {
         // A repeated `parameter-name` is resolved once and answered at each of its places.
@@ -1126,14 +1230,41 @@ async fn position_query(
                     .parameters
                     .iter()
                     .find(|p| p.name == **param_name);
-                forecast_series_values(
-                    &state.grid_data_service,
-                    &model_config.model,
-                    param_name,
-                    build_level_string(&collection_def.level_filter, param_def, z_val),
-                    &series_instants,
-                    (lon, lat),
-                )
+                let level = build_level_string(&collection_def.level_filter, param_def, z_val);
+                let mut base_query = model_config.create_query(param_name);
+                if let Some(level) = &level {
+                    base_query = base_query.at_level(level);
+                }
+                let series_instants = &series_instants;
+                let grid_data = &state.grid_data_service;
+                let model = &model_config.model;
+                async move {
+                    match reference_time {
+                        // one run: every instant from that run
+                        Some(run) => {
+                            run_series_values(
+                                grid_data,
+                                base_query,
+                                run,
+                                series_instants,
+                                (lon, lat),
+                            )
+                            .await
+                        }
+                        // runs stitched: the newest run per valid time
+                        None => {
+                            forecast_series_values(
+                                grid_data,
+                                model,
+                                param_name,
+                                level,
+                                series_instants,
+                                (lon, lat),
+                            )
+                            .await
+                        }
+                    }
+                }
             })
             .collect();
         let resolved: Vec<_> = futures::stream::iter(jobs)
@@ -1471,7 +1602,13 @@ async fn position_query(
                 }
             }
         }
-        OutputFormat::CoverageJson => match serde_json::to_string_pretty(&coverage) {
+        OutputFormat::CoverageJson => match serde_json::to_value(&coverage)
+            .map(|body| match reference_time {
+                Some(run) if !is_observation_model => run_selection::with_reference_time(body, run),
+                _ => body,
+            })
+            .and_then(|body| serde_json::to_string_pretty(&body))
+        {
             Ok(j) => (j, output_format.content_type()),
             Err(e) => {
                 tracing::error!("Failed to serialize CoverageJSON: {}", e);
@@ -1508,13 +1645,23 @@ async fn position_query(
         .record_point_query(lon, lat, &collection_id)
         .await;
 
-    Response::builder()
+    let mut response = Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, content_type)
-        .header(header::CACHE_CONTROL, cache_control)
-        .body(json.into())
-        .unwrap()
+        .header(header::CACHE_CONTROL, cache_control);
+    // Which run the values are from: one run, or (only when asked for) several stitched.
+    if !is_observation_model {
+        if let Some(run) = reference_time {
+            response = response.header(REFERENCE_TIME_HEADER, run_selection::rfc3339(run));
+        } else if is_multi_time && stitch_runs {
+            response = response.header(REFERENCE_TIME_HEADER, "stitched");
+        }
+    }
+    response.body(json.into()).unwrap()
 }
+
+/// Response header naming the model run (reference time) a forecast answer was read from.
+pub const REFERENCE_TIME_HEADER: &str = "X-EDR-Reference-Time";
 
 fn error_response(status: StatusCode, exc: ExceptionResponse) -> Response {
     let json = serde_json::to_string(&exc).unwrap_or_default();
@@ -1776,5 +1923,72 @@ mod tests {
         assert_eq!(plan[0].1, QueryStrategy::Nearest(t(3, 0, 0)));
         assert_eq!(plan[1].1, QueryStrategy::Nearest(t(4, 0, 0)));
         assert_eq!(plan[2].1, QueryStrategy::Nearest(t(3, 0, 0)));
+    }
+
+    // ---- WX-078 / WX-084: one run answers ----
+
+    #[test]
+    fn a_single_run_plan_is_null_outside_the_run_and_interpolates_inside_it() {
+        // the run holds 03:00..06:00 hourly; the request runs from 01:00 to 07:00
+        let run_times = [t(3, 0, 0), t(4, 0, 0), t(5, 0, 0), t(6, 0, 0)];
+        let targets = [
+            t(1, 0, 0),
+            t(2, 30, 0),
+            t(3, 0, 0),
+            t(4, 30, 0),
+            t(6, 0, 0),
+            t(7, 0, 0),
+        ];
+        for method in [
+            TemporalInterpolationMethod::Linear,
+            TemporalInterpolationMethod::Nearest,
+        ] {
+            let plan = plan_time_queries_in_run(&targets, &run_times, method);
+            assert_eq!(plan.len(), targets.len());
+            // before the run's reference time: null, not its first value repeated
+            assert_eq!(plan[0].1, QueryStrategy::Unavailable, "{method:?}");
+            assert_eq!(plan[1].1, QueryStrategy::Unavailable, "{method:?}");
+            assert_eq!(plan[2].1, QueryStrategy::Exact(t(3, 0, 0)));
+            assert_ne!(plan[3].1, QueryStrategy::Unavailable);
+            assert_eq!(plan[4].1, QueryStrategy::Exact(t(6, 0, 0)));
+            // beyond its last hour: null
+            assert_eq!(plan[5].1, QueryStrategy::Unavailable, "{method:?}");
+        }
+        let linear =
+            plan_time_queries_in_run(&targets, &run_times, TemporalInterpolationMethod::Linear);
+        assert_eq!(
+            linear[3].1,
+            QueryStrategy::Interpolate(t(4, 0, 0), t(5, 0, 0), 0.5)
+        );
+        // a run with no times at all answers nothing
+        let empty = plan_time_queries_in_run(&targets, &[], TemporalInterpolationMethod::Linear);
+        assert!(empty.iter().all(|(_, s)| *s == QueryStrategy::Unavailable));
+    }
+
+    #[test]
+    fn a_listed_point_is_kept_only_if_it_is_the_runs_own_at_that_instant() {
+        let run = t(0, 0, 0);
+        let point = |reference: DateTime<Utc>, hour: Option<u32>| grid_processor::PointValue {
+            value: Some(1.0),
+            units: "K".to_string(),
+            model: "hrrr".to_string(),
+            parameter: "TMP".to_string(),
+            level: "2 m above ground".to_string(),
+            time: reference,
+            forecast_hour: hour,
+        };
+        // the run's own dataset at that instant: keep
+        assert!(!needs_run_reread(Ok(&point(run, Some(3))), run, t(3, 0, 0)));
+        // a newer run answered the instant: read it from the run asked for
+        assert!(needs_run_reread(
+            Ok(&point(t(2, 0, 0), Some(1))),
+            run,
+            t(3, 0, 0)
+        ));
+        // the run's dataset of a neighbouring hour (the listing takes the nearest): read again
+        assert!(needs_run_reread(Ok(&point(run, Some(2))), run, t(3, 0, 0)));
+        // nothing listed
+        let err = grid_processor::GridProcessorError::NotFound("none".to_string());
+        assert!(needs_run_reread(Err(&err), run, t(3, 0, 0)));
     }
 }
