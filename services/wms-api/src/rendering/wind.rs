@@ -18,7 +18,7 @@ use storage::{Catalog, CatalogEntry};
 use tracing::{debug, info, warn};
 
 use super::resampling::{
-    buffered_tile_render, resample_for_model_geographic, resample_grid_for_bbox, RowSpacing,
+    buffered_tile_render, resample_for_model_geographic, resample_for_rows, RowSpacing,
 };
 use grid_processor::GridProcessorFactory;
 
@@ -246,8 +246,11 @@ pub async fn render_wind_barbs_uv(
         "Rendering wind barbs with level"
     );
 
-    // Resample data to the render bbox (model-aware for proper projection handling)
-    let u_resampled = resample_for_model_geographic(
+    // Resample data to the render bbox (model-aware for proper projection handling), with the
+    // row spacing of the output: Mercator for a WebMercatorQuad tile, linear in latitude
+    // otherwise.
+    let rows = tile.map_or(RowSpacing::LinearLatitude, |t| t.rows);
+    let u_resampled = resample_for_rows(
         &u_data,
         grid_width,
         grid_height,
@@ -255,10 +258,11 @@ pub async fn render_wind_barbs_uv(
         render_height,
         render_bbox,
         data_bounds,
+        rows,
         model,
         grid_uses_360,
     );
-    let v_resampled = resample_for_model_geographic(
+    let v_resampled = resample_for_rows(
         &v_data,
         grid_width,
         grid_height,
@@ -266,6 +270,7 @@ pub async fn render_wind_barbs_uv(
         render_height,
         render_bbox,
         data_bounds,
+        rows,
         model,
         grid_uses_360,
     );
@@ -273,15 +278,30 @@ pub async fn render_wind_barbs_uv(
     // Load barb config from style file (or use defaults)
     let barb_config = load_barb_config_from_style(style_file, style_name);
 
-    // Render wind barbs with geographic alignment
-    let barb_pixels = barbs::render_wind_barbs_aligned(
-        &u_resampled,
-        &v_resampled,
-        render_width,
-        render_height,
-        render_bbox,
-        &barb_config,
-    );
+    let barb_pixels = if rows.is_mercator() {
+        // Barbs sit on a global lat/lon lattice so that neighbouring tiles agree on them. In a
+        // Mercator tile a lattice latitude is at a Mercator row, which only the
+        // speed/direction renderer can place, so hand it speed and direction.
+        let (speed, direction) = uv_to_speed_and_direction(&u_resampled, &v_resampled);
+        barbs::render_wind_barbs_from_speed_direction_mercator(
+            &speed,
+            &direction,
+            render_width,
+            render_height,
+            render_bbox,
+            &barb_config,
+        )
+    } else {
+        // Render wind barbs with geographic alignment
+        barbs::render_wind_barbs_aligned(
+            &u_resampled,
+            &v_resampled,
+            render_width,
+            render_height,
+            render_bbox,
+            &barb_config,
+        )
+    };
 
     // Crop to center tile if we used buffer rendering
     let final_pixels = match &tile {
@@ -292,6 +312,28 @@ pub async fn render_wind_barbs_uv(
     // Encode as PNG
     renderer::png::create_png(&final_pixels, width as usize, height as usize)
         .map_err(|e| format!("PNG encoding failed: {}", e))
+}
+
+/// Wind speed (m/s) and meteorological direction (degrees the wind blows FROM, clockwise from
+/// north: 0 = northerly, 90 = easterly) of U/V components, element by element. NaN stays NaN.
+///
+/// This is the input contract of `renderer::barbs::render_wind_barbs_from_speed_direction_*`
+/// ("degrees true, meteorological convention"), so U/V data can use the Mercator-positioned
+/// barb renderer, which exists for speed/direction input only.
+pub(crate) fn uv_to_speed_and_direction(u: &[f32], v: &[f32]) -> (Vec<f32>, Vec<f32>) {
+    u.iter()
+        .zip(v)
+        .map(|(&u, &v)| {
+            if u.is_nan() || v.is_nan() {
+                return (f32::NAN, f32::NAN);
+            }
+            let (u, v) = (u as f64, v as f64);
+            let speed = u.hypot(v);
+            // FROM direction: the wind vector reversed, as a compass bearing
+            let direction = (-u).atan2(-v).to_degrees().rem_euclid(360.0);
+            (speed as f32, direction as f32)
+        })
+        .unzip()
 }
 
 /// Render wind barbs combining U and V component data
@@ -959,63 +1001,35 @@ pub async fn render_wind_barbs_speed_direction(
 
     // Mercator resampling and positioning only for tiles whose rows ARE Mercator
     // (WebMercatorQuad). WorldCRS84Quad tiles and WMS images are linear in latitude.
-    let use_mercator = tile.is_some_and(|t| t.rows.is_mercator());
+    let rows = tile.map_or(RowSpacing::LinearLatitude, |t| t.rows);
+    let use_mercator = rows.is_mercator();
 
     // Resample data to the render bbox using model-aware resampling
     // This handles projection transformations for different models (e.g., NBM Alaska uses Polar Stereographic)
-    let (speed_resampled, dir_resampled) = if use_mercator {
-        // Use model-aware Mercator resampling for WMTS tiles
-        let speed = resample_grid_for_bbox(
-            &speed_data,
-            grid_width,
-            grid_height,
-            render_width,
-            render_height,
-            render_bbox,
-            data_bounds,
-            true, // use_mercator
-            model,
-            grid_uses_360,
-        );
-        let dir = resample_grid_for_bbox(
-            &dir_data,
-            grid_width,
-            grid_height,
-            render_width,
-            render_height,
-            render_bbox,
-            data_bounds,
-            true, // use_mercator
-            model,
-            grid_uses_360,
-        );
-        (speed, dir)
-    } else {
-        // Use geographic resampling for WMS requests
-        let speed = resample_for_model_geographic(
-            &speed_data,
-            grid_width,
-            grid_height,
-            render_width,
-            render_height,
-            render_bbox,
-            data_bounds,
-            model,
-            grid_uses_360,
-        );
-        let dir = resample_for_model_geographic(
-            &dir_data,
-            grid_width,
-            grid_height,
-            render_width,
-            render_height,
-            render_bbox,
-            data_bounds,
-            model,
-            grid_uses_360,
-        );
-        (speed, dir)
-    };
+    let speed_resampled = resample_for_rows(
+        &speed_data,
+        grid_width,
+        grid_height,
+        render_width,
+        render_height,
+        render_bbox,
+        data_bounds,
+        rows,
+        model,
+        grid_uses_360,
+    );
+    let dir_resampled = resample_for_rows(
+        &dir_data,
+        grid_width,
+        grid_height,
+        render_width,
+        render_height,
+        render_bbox,
+        data_bounds,
+        rows,
+        model,
+        grid_uses_360,
+    );
 
     // Load barb config from style file (or use defaults)
     let barb_config = load_barb_config_from_style(style_file, style_name);
@@ -1300,4 +1314,43 @@ async fn load_wind_speed_direction_from_zarr(
         data_bounds,
         grid_uses_360,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::uv_to_speed_and_direction;
+
+    /// WX-048: U/V components handed to the speed/direction barb renderer must arrive as
+    /// meteorological direction (degrees the wind blows FROM, clockwise from north).
+    #[test]
+    fn uv_becomes_speed_and_meteorological_from_direction() {
+        // (u, v) -> (speed, direction FROM)
+        let cases = [
+            ((0.0f32, -5.0f32), (5.0f32, 0.0f32)), // blowing southward = northerly
+            ((-5.0, 0.0), (5.0, 90.0)),            // blowing westward = easterly
+            ((0.0, 5.0), (5.0, 180.0)),            // southerly
+            ((5.0, 0.0), (5.0, 270.0)),            // westerly
+            ((3.0, 3.0), (18.0f32.sqrt(), 225.0)), // from the south-west
+            ((-3.0, -4.0), (5.0, 36.869_9)),
+        ];
+        let u: Vec<f32> = cases.iter().map(|c| c.0 .0).collect();
+        let v: Vec<f32> = cases.iter().map(|c| c.0 .1).collect();
+        let (speed, direction) = uv_to_speed_and_direction(&u, &v);
+        for (i, (_, (want_speed, want_dir))) in cases.iter().enumerate() {
+            assert!(
+                (speed[i] - want_speed).abs() < 1e-4,
+                "case {i}: speed {}",
+                speed[i]
+            );
+            assert!(
+                (direction[i] - want_dir).abs() < 1e-3,
+                "case {i}: direction {} want {want_dir}",
+                direction[i]
+            );
+            assert!((0.0..360.0).contains(&direction[i]));
+        }
+
+        let (speed, direction) = uv_to_speed_and_direction(&[f32::NAN, 1.0], &[1.0, f32::NAN]);
+        assert!(speed.iter().chain(&direction).all(|x| x.is_nan()));
+    }
 }

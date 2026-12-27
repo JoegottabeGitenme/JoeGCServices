@@ -87,7 +87,13 @@ pub fn buffered_tile_render(
         tile_bbox[2] as f64,
         tile_bbox[3] as f64,
     );
-    let expanded = buffer.expanded_bbox(&tile);
+    // The margin is `buffer_pixels` of the tile's OWN pixels. A Mercator tile's pixels are
+    // equal steps of Mercator y, not of latitude: adding the margin in degrees there would
+    // leave the tile off-centre in the render (by 97 px at z3) and can pass the pole.
+    let expanded = match rows {
+        RowSpacing::Mercator => buffer.expanded_bbox_mercator(&tile),
+        RowSpacing::LinearLatitude => buffer.expanded_bbox(&tile),
+    };
     BufferedTileRender {
         render_bbox: [
             expanded.min_x as f32,
@@ -739,6 +745,36 @@ pub fn resample_grid_for_bbox_at_level(
             grid_uses_360,
         )
     }
+}
+
+/// Model-aware resampling of `data` to an image over `output_bbox` whose rows are spaced as
+/// `rows`. The one call both wind-barb paths make, for tiles of either matrix set and for
+/// plain geographic images, so the data under a pixel is always the data of that pixel's
+/// own latitude.
+pub fn resample_for_rows(
+    data: &[f32],
+    data_width: usize,
+    data_height: usize,
+    output_width: usize,
+    output_height: usize,
+    output_bbox: [f32; 4],
+    data_bounds: [f32; 4],
+    rows: RowSpacing,
+    model: &str,
+    grid_uses_360: bool,
+) -> Vec<f32> {
+    resample_grid_for_bbox(
+        data,
+        data_width,
+        data_height,
+        output_width,
+        output_height,
+        output_bbox,
+        data_bounds,
+        rows.is_mercator(),
+        model,
+        grid_uses_360,
+    )
 }
 
 /// Model-aware resampling for geographic output: rows linear in latitude (WMS GetMap wind

@@ -116,7 +116,9 @@ pub const UNRESOLVED_VERSION: &str = "unresolved";
 /// 4.5 km) off at HRRR level 2. 3 places them by the level's factor and downsampling method. 3
 /// still rendered `WorldCRS84Quad` tiles with Web Mercator row spacing (and their wind barbs for
 /// the area of the Web Mercator tile with the same index); 4 renders them linear in latitude
-/// over their own bbox. A
+/// over their own bbox. 4 also places wind barbs of Web Mercator tiles in Mercator rows (3 added
+/// the render margin in degrees of latitude and sampled U/V linearly in latitude: barbs up to
+/// 97 px off at z3), and resamples NBM/NDFD/hrrr-subh through their own projection everywhere. A
 /// tile cached by an older revision has a key of its own that nothing reads, and ages out through
 /// the normal TTL.
 ///

@@ -18,7 +18,8 @@ mod resampling;
 
 use resampling::{
     buffered_tile_render, lat_to_mercator_y, mercator_y_to_lat, resample_for_mercator,
-    resample_for_model_geographic, resample_from_geographic, resample_grid_for_bbox, RowSpacing,
+    resample_for_model_geographic, resample_for_rows, resample_from_geographic,
+    resample_grid_for_bbox, RowSpacing,
 };
 use wms_common::tile::{tile_bbox, wgs84_tile_to_latlon_bounds, TileBufferConfig, TileCoord};
 
@@ -505,11 +506,11 @@ fn projected_wind_grids_are_resampled_through_their_projection_for_geographic_ou
     assert!(report.is_empty(), "\n{}", report.join("\n"));
 }
 
-/// U/V wind barbs on WebMercatorQuad tiles (rendering/wind.rs:273-326, called from
-/// wmts.rs:1209 with `Some(coord)`): the expanded tile bbox is resampled with
+/// WX-048 (b). U/V wind barbs on WebMercatorQuad tiles (rendering/wind.rs, called from
+/// GetTile): the expanded tile bbox WAS resampled with
 /// `resample_for_model_geographic` (rows linear in latitude) and the barbs are placed by
-/// `calculate_barb_positions_geographic`, but the tile's rows are Mercator. The wind
-/// drawn at a pixel row is therefore the wind of a different latitude.
+/// `calculate_barb_positions_geographic`, but the tile's rows are Mercator, so the wind
+/// drawn at a pixel row was the wind of a different latitude. Now Mercator throughout.
 #[test]
 fn uv_barb_tiles_sample_the_latitude_of_their_pixel_row_finding() {
     let (d, w, h, bounds) = gfs_grid(|_, lat| lat);
@@ -523,16 +524,21 @@ fn uv_barb_tiles_sample_the_latitude_of_their_pixel_row_finding() {
         TileCoord::new(6, 18, 22),
     ] {
         let tb = tile_bbox(&coord);
-        let e = buf.expanded_bbox(&tb);
-        let render_bbox = [
-            e.min_x as f32,
-            e.min_y as f32,
-            e.max_x as f32,
-            e.max_y as f32,
-        ];
-        let (rw, rh) = (buf.render_width() as usize, buf.render_height() as usize);
+        // what both barb paths do for a WebMercatorQuad tile (wind.rs): margin and row
+        // spacing from `buffered_tile_render`, data through `resample_for_rows`
+        let t = buffered_tile_render(
+            [
+                tb.min_x as f32,
+                tb.min_y as f32,
+                tb.max_x as f32,
+                tb.max_y as f32,
+            ],
+            RowSpacing::for_tile_matrix_set("WebMercatorQuad"),
+            buf,
+        );
+        let (rw, rh) = (t.render_width, t.render_height);
         let lat_field =
-            resample_for_model_geographic(&d, w, h, rw, rh, render_bbox, bounds, "gfs", true);
+            resample_for_rows(&d, w, h, rw, rh, t.render_bbox, bounds, t.rows, "gfs", true);
         let tile_bb = [
             tb.min_x as f32,
             tb.min_y as f32,
@@ -564,11 +570,12 @@ fn uv_barb_tiles_sample_the_latitude_of_their_pixel_row_finding() {
     assert!(report.is_empty(), "\n{}", report.join("\n"));
 }
 
-/// Speed/direction wind barbs (NBM, NDFD) on WebMercatorQuad tiles (wind.rs:960-1049):
-/// the buffer is added in DEGREES of latitude (`TileBufferConfig::expanded_bbox`), the
+/// WX-048 (a). Speed/direction wind barbs (NBM, NDFD) on WebMercatorQuad tiles:
+/// the buffer WAS added in DEGREES of latitude (`TileBufferConfig::expanded_bbox`), the
 /// expanded box is then resampled in Mercator and the centre 256 px are cropped. The
 /// centre of a Mercator rendering of a degree-padded box is not the tile, and for tiles
-/// whose padded box passes the pole the Mercator transform is NaN.
+/// whose padded box passes the pole the Mercator transform is NaN. The margin is now
+/// added in Mercator pixels (`expanded_bbox_mercator`).
 #[test]
 fn speed_direction_barb_tiles_crop_the_tile_itself_finding() {
     let (d, w, h, bounds) = gfs_grid(|_, lat| lat);
@@ -582,17 +589,21 @@ fn speed_direction_barb_tiles_crop_the_tile_itself_finding() {
         TileCoord::new(6, 18, 22),
     ] {
         let tb = tile_bbox(&coord);
-        let e = buf.expanded_bbox(&tb);
-        let render_bbox = [
-            e.min_x as f32,
-            e.min_y as f32,
-            e.max_x as f32,
-            e.max_y as f32,
-        ];
-        let (rw, rh) = (buf.render_width() as usize, buf.render_height() as usize);
-        // "gfs" stands in for any lat/lon source; the geometry of the output is what is tested
+        // what both barb paths do for a WebMercatorQuad tile (wind.rs): margin and row
+        // spacing from `buffered_tile_render`, data through `resample_for_rows`
+        let t = buffered_tile_render(
+            [
+                tb.min_x as f32,
+                tb.min_y as f32,
+                tb.max_x as f32,
+                tb.max_y as f32,
+            ],
+            RowSpacing::for_tile_matrix_set("WebMercatorQuad"),
+            buf,
+        );
+        let (rw, rh) = (t.render_width, t.render_height);
         let lat_field =
-            resample_grid_for_bbox(&d, w, h, rw, rh, render_bbox, bounds, true, "gfs", true);
+            resample_for_rows(&d, w, h, rw, rh, t.render_bbox, bounds, t.rows, "gfs", true);
         let tile_bb = [
             tb.min_x as f32,
             tb.min_y as f32,
