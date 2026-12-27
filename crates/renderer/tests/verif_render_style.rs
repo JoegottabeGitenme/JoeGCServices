@@ -404,17 +404,162 @@ fn shipped_style_ranges_cover_their_stops_finding() {
     assert!(report.is_empty(), "{report:?}");
 }
 
-/// F-REND-08. The default style of `wind.json` (used by the UGRD / VGRD layers) is a
-/// speed ramp starting at 0 kt: every negative component is drawn like 0.
+/// `(layer id, parameter, style file)` of every layer in `config/layers/*.yaml`
+/// (a line scan: the renderer crate has no YAML dependency).
+fn layer_style_files() -> Vec<(String, String, String)> {
+    let dir = format!("{}/../../config/layers", env!("CARGO_MANIFEST_DIR"));
+    let mut out = Vec::new();
+    let mut files: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|e| e == "yaml"))
+        .collect();
+    files.sort();
+    for path in files {
+        let (mut id, mut param) = (String::new(), String::new());
+        for line in std::fs::read_to_string(&path).unwrap().lines() {
+            let value = |key: &str| {
+                line.trim_start()
+                    .strip_prefix(key)
+                    .map(|v| v.trim().trim_matches('"').to_string())
+            };
+            if let Some(v) = line.strip_prefix("  - id:") {
+                id = v.trim().trim_matches('"').to_string();
+            } else if let Some(v) = value("parameter:") {
+                param = v;
+            } else if let Some(v) = value("style_file:") {
+                out.push((id.clone(), param.clone(), v));
+            }
+        }
+    }
+    assert!(out.len() > 150, "only {} layers found", out.len());
+    out
+}
+
+/// The default style a layer is served with: the default of its style file.
+fn default_style_of_layer(layer_id: &str) -> (String, StyleDefinition) {
+    let layers = layer_style_files();
+    let (_, _, file) = layers
+        .iter()
+        .find(|(id, _, _)| id == layer_id)
+        .unwrap_or_else(|| panic!("layer {layer_id} not found in config/layers"));
+    let cfg = StyleConfig::from_file(&format!("{}/{}", styles_dir(), file))
+        .unwrap_or_else(|e| panic!("{layer_id}: {file}: {e}"));
+    let (name, st) = cfg.get_default_style().unwrap();
+    (format!("{file}:{name}"), st.clone())
+}
+
+/// F-REND-08 / WX-013. A layer has no style setting of its own: it is drawn with the
+/// default style of its `style_file`. The U/V component layers used `wind.json`, whose
+/// default is a speed ramp starting at 0 kt, so every negative component was drawn
+/// like 0 (invisible).
+///
+/// The audit version of this test asserted on the default of `wind.json` itself. That
+/// file is also the style file of the wind SPEED and gust layers, for which a ramp
+/// from 0 is right, so the fix gives the component layers their own style file
+/// (`wind_component.json`) and the test now checks what is actually served: the
+/// default style of every UGRD / VGRD layer.
 #[test]
 fn default_wind_style_distinguishes_negative_components_finding() {
-    let cfg = StyleConfig::from_file(&format!("{}/wind.json", styles_dir())).unwrap();
-    let (name, st) = cfg.get_default_style().unwrap();
-    assert_ne!(
-        indexed(st, -15.0),
-        indexed(st, 0.0),
-        "default style '{name}' draws a -15 m/s wind component exactly like 0 m/s"
+    let layers = layer_style_files();
+    let components: Vec<_> = layers
+        .iter()
+        .filter(|(_, p, _)| p == "UGRD" || p == "VGRD")
+        .collect();
+    assert!(
+        components.len() >= 4,
+        "gfs + hrrr UGRD/VGRD: {components:?}"
     );
+    for (id, _, _) in components {
+        let (name, st) = default_style_of_layer(id);
+        let (neg, zero, pos) = (indexed(&st, -15.0), indexed(&st, 0.0), indexed(&st, 15.0));
+        assert_ne!(
+            neg, zero,
+            "{id}: default style '{name}' draws -15 m/s like 0 m/s"
+        );
+        assert_ne!(
+            pos, zero,
+            "{id}: default style '{name}' draws +15 m/s like 0 m/s"
+        );
+        assert_ne!(
+            neg, pos,
+            "{id}: default style '{name}' draws -15 m/s like +15 m/s"
+        );
+        assert!(neg[3] > 0 && pos[3] > 0, "{id}: components must be visible");
+    }
+    // the speed layers keep a ramp from 0
+    let (name, st) = default_style_of_layer("gfs_GUST");
+    assert_ne!(indexed(&st, 5.0), indexed(&st, 25.0), "{name}");
+}
+
+/// WX-013 (F-REND-07 / F-CFG-06 / F-CFG-07): the default style of a layer must resolve
+/// the layer's native values. For each listed layer two typical native values, which
+/// used to fall on one colour of an unrelated ramp, must be drawn differently, and
+/// the style's display unit must be the expected one.
+#[test]
+fn default_styles_fit_the_layers_they_are_attached_to() {
+    // (layer, typical low native value, typical high native value, style units)
+    let cases: &[(&str, f32, f32, &str)] = &[
+        // kg/kg on a 0-100 % ramp
+        ("nldas-forcing_Qair_f_inst", 0.002, 0.015, "g/kg"),
+        // 0-1 fractions on 0-100 % / 0-8 index ramps
+        ("nldas-noah_SnowFrac", 0.2, 0.8, "%"),
+        ("nldas-noah_GVEG", 0.2, 0.8, "%"),
+        // kg/m^2/s on a 0-100 mm/hr ramp without transform
+        ("nldas-forcing_Rainf_f_tavg", 2.0e-4, 2.0e-3, "mm/hr"),
+        // surface pressure of high terrain on a 960-1050 hPa sea-level ramp
+        ("nldas-forcing_Psurf_f_inst", 70_000.0, 85_000.0, "hPa"),
+        // precipitable water on the relative-humidity ramp
+        ("gfs_PWAT", 10.0, 50.0, "mm"),
+        // accumulations (mm) on the mm/hr rate ramp
+        ("gfs_APCP", 2.0, 40.0, "mm"),
+        ("hrrr_APCP", 2.0, 40.0, "mm"),
+        ("mrms-qpe_QPE_01H", 2.0, 40.0, "mm"),
+        ("mrms-qpe_QPE_24H", 20.0, 150.0, "mm"),
+        ("nbm_conus_APCP06", 2.0, 40.0, "mm"),
+        ("nbm_alaska_APCP01", 2.0, 40.0, "mm"),
+        ("nldas-noah_Rainf", 2.0, 40.0, "mm"),
+        // sea-ice temperature (233-271 K) on the 271-305 K sea-surface ramp
+        ("gfs_ICETMP", 240.0, 265.0, ""),
+    ];
+    for &(layer, low, high, units) in cases {
+        let (name, st) = default_style_of_layer(layer);
+        assert_ne!(
+            indexed(&st, low),
+            indexed(&st, high),
+            "{layer}: default style '{name}' draws {low} and {high} with the same colour"
+        );
+        assert_ne!(
+            rgba(&st, low),
+            rgba(&st, high),
+            "{layer} ({name}), RGBA path"
+        );
+        if !units.is_empty() {
+            assert_eq!(
+                st.units.as_deref(),
+                Some(units),
+                "{layer}: units of '{name}'"
+            );
+        }
+    }
+}
+
+/// Every layer's style file exists, loads and has a default style.
+#[test]
+fn every_layer_style_file_loads_and_has_a_default() {
+    for (id, _, file) in layer_style_files() {
+        let path = format!("{}/{}", styles_dir(), file);
+        let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{id}: {path}: {e}"));
+        let json: serde_json::Value =
+            serde_json::from_str(&text).unwrap_or_else(|e| panic!("{id}: {file}: {e}"));
+        let defaults = json["styles"]
+            .as_object()
+            .unwrap_or_else(|| panic!("{id}: {file} has no styles"))
+            .values()
+            .filter(|s| s["default"].as_bool() == Some(true))
+            .count();
+        assert_eq!(defaults, 1, "{id}: {file} has {defaults} default styles");
+    }
 }
 
 /// Each shipped style file names exactly one default; with none or several the default

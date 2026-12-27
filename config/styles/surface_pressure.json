@@ -1,0 +1,80 @@
+{
+  "version": "1.0",
+  "metadata": {
+    "name": "Surface Pressure Styles",
+    "description": "Surface pressure (not reduced to sea level). Native data is Pa; converted to hPa before colour mapping."
+  },
+  "styles": {
+    "gradient": {
+      "default": true,
+      "name": "Surface Pressure",
+      "description": "Surface (station) pressure, 500-1050 hPa: covers high terrain, unlike the 960-1050 hPa sea-level scale",
+      "type": "gradient",
+      "units": "hPa",
+      "transform": {
+        "type": "pa_to_hpa"
+      },
+      "stops": [
+        {
+          "value": 500.0,
+          "color": "#4B0082",
+          "label": "500 hPa"
+        },
+        {
+          "value": 622.0,
+          "color": "#0000FF",
+          "label": "622 hPa"
+        },
+        {
+          "value": 744.0,
+          "color": "#00FFFF",
+          "label": "744 hPa"
+        },
+        {
+          "value": 824.0,
+          "color": "#00FF00",
+          "label": "824 hPa"
+        },
+        {
+          "value": 867.0,
+          "color": "#FFFF00",
+          "label": "867 hPa"
+        },
+        {
+          "value": 928.0,
+          "color": "#FFA500",
+          "label": "928 hPa"
+        },
+        {
+          "value": 989.0,
+          "color": "#FF0000",
+          "label": "989 hPa"
+        },
+        {
+          "value": 1050.0,
+          "color": "#800000",
+          "label": "1050 hPa"
+        }
+      ],
+      "interpolation": "linear",
+      "out_of_range": "clamp",
+      "legend": {
+        "title": "Surface Pressure (hPa)",
+        "labels": [
+          "960",
+          "980",
+          "1000",
+          "1013",
+          "1020",
+          "1030",
+          "1040",
+          "1050"
+        ]
+      },
+      "range": {
+        "min": 500.0,
+        "max": 1050.0
+      }
+    }
+  }
+}

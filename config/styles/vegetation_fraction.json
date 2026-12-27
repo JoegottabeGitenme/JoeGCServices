@@ -1,0 +1,90 @@
+{
+  "version": "1.0",
+  "metadata": {
+    "name": "Vegetation Fraction Styles",
+    "description": "Green vegetation fraction. Native data is a 0-1 fraction; a linear transform (scale 100) converts to percent. Colours follow vegetation.json."
+  },
+  "styles": {
+    "gradient": {
+      "default": true,
+      "name": "Green Vegetation Fraction",
+      "description": "Green vegetation fraction (0-1) drawn as 0-100 %",
+      "type": "gradient",
+      "units": "%",
+      "range": {
+        "min": 0.0,
+        "max": 100.0
+      },
+      "stops": [
+        {
+          "value": 0.0,
+          "color": "#A0522D",
+          "label": "0%"
+        },
+        {
+          "value": 6.25,
+          "color": "#CD853F",
+          "label": "6.25%"
+        },
+        {
+          "value": 12.5,
+          "color": "#DEB887",
+          "label": "12.5%"
+        },
+        {
+          "value": 18.75,
+          "color": "#F5DEB3",
+          "label": "18.75%"
+        },
+        {
+          "value": 25.0,
+          "color": "#C8E6A0",
+          "label": "25%"
+        },
+        {
+          "value": 37.5,
+          "color": "#90D050",
+          "label": "37.5%"
+        },
+        {
+          "value": 50.0,
+          "color": "#50B020",
+          "label": "50%"
+        },
+        {
+          "value": 62.5,
+          "color": "#228B22",
+          "label": "62.5%"
+        },
+        {
+          "value": 75.0,
+          "color": "#006400",
+          "label": "75%"
+        },
+        {
+          "value": 100.0,
+          "color": "#003200",
+          "label": "100%"
+        }
+      ],
+      "interpolation": "linear",
+      "out_of_range": "clamp",
+      "legend": {
+        "title": "Green Vegetation Fraction (%)",
+        "labels": [
+          "0",
+          "1",
+          "2",
+          "4",
+          "6",
+          "8"
+        ]
+      },
+      "transform": {
+        "type": "linear",
+        "scale": 100.0,
+        "offset": 0.0
+      }
+    }
+  }
+}
