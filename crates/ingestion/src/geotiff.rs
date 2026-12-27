@@ -569,6 +569,13 @@ fn stream_geotiff_to_zarr<R: Read + std::io::Seek>(
 }
 
 /// Write a row of Zarr chunks from the row buffer.
+///
+/// A chunk is always stored at its full `chunk_size` x `chunk_size` shape, row-major, so image
+/// row `r` of a chunk starts at offset `r * chunk_size` even in the last chunk column, where the
+/// image has fewer than `chunk_size` columns left: the rest of each row (and the rows below the
+/// image) are NaN. Packing the partial rows back to back and padding at the end put every row
+/// after the first at the wrong offset (the easternmost 385 columns of the 86401-wide VIIRS
+/// grid).
 fn write_zarr_chunk_row(
     array: &Array<FilesystemStore>,
     row_buffer: &[Vec<f32>],
@@ -581,21 +588,14 @@ fn write_zarr_chunk_row(
     for chunk_x in 0..chunks_x {
         let start_col = chunk_x * chunk_size;
         let end_col = (start_col + chunk_size).min(width);
-        let chunk_width = end_col - start_col;
-        let chunk_height = row_buffer.len();
 
-        // Extract chunk data
-        let mut chunk_data = Vec::with_capacity(chunk_height * chunk_width);
-        for row in row_buffer {
-            for col in start_col..end_col {
-                chunk_data.push(if col < row.len() { row[col] } else { f32::NAN });
+        let mut chunk_data = vec![f32::NAN; chunk_size * chunk_size];
+        for (r, row) in row_buffer.iter().take(chunk_size).enumerate() {
+            let end = end_col.min(row.len());
+            if start_col < end {
+                let at = r * chunk_size;
+                chunk_data[at..at + (end - start_col)].copy_from_slice(&row[start_col..end]);
             }
-        }
-
-        // Pad to full chunk size if needed
-        let full_chunk_size = chunk_size * chunk_size;
-        while chunk_data.len() < full_chunk_size {
-            chunk_data.push(f32::NAN);
         }
 
         // Write chunk
@@ -876,6 +876,66 @@ fn decompress_gzip(data: &Bytes) -> Result<Bytes> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// WX-102: a 20 x 12 image in 8-cell chunks (the real writer: 512). The last chunk column
+    /// holds 4 image columns and the last chunk row 4 image rows; every cell must read back
+    /// where it was written. Driven as `stream_geotiff_to_zarr` drives it: a buffer of up to
+    /// `chunk` full-width rows per call.
+    #[test]
+    fn the_streaming_writer_keeps_partial_edge_chunks_in_place() {
+        let (width, height, chunk) = (20usize, 12usize, 8usize);
+        let value = |col: usize, row: usize| (col * 1000 + row) as f32;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = FilesystemStore::new(dir.path()).unwrap();
+        let array = ArrayBuilder::new(
+            vec![height as u64, width as u64],
+            DataType::Float32,
+            vec![chunk as u64, chunk as u64].try_into().unwrap(),
+            FillValue::from(f32::NAN),
+        )
+        .build(Arc::new(store), "/0")
+        .unwrap();
+
+        let mut chunk_row = 0;
+        let mut row_buffer: Vec<Vec<f32>> = Vec::new();
+        for row in 0..height {
+            row_buffer.push((0..width).map(|col| value(col, row)).collect());
+            if (row + 1) % chunk == 0 {
+                write_zarr_chunk_row(&array, &row_buffer, chunk_row, width, chunk).unwrap();
+                chunk_row += 1;
+                row_buffer.clear();
+            }
+        }
+        if !row_buffer.is_empty() {
+            write_zarr_chunk_row(&array, &row_buffer, chunk_row, width, chunk).unwrap();
+        }
+        array.store_metadata().unwrap();
+
+        let back: Vec<f32> = array
+            .retrieve_array_subset_elements(
+                &ArraySubset::new_with_start_shape(vec![0, 0], vec![height as u64, width as u64])
+                    .unwrap(),
+            )
+            .unwrap();
+        let wrong: Vec<String> = (0..height)
+            .flat_map(|row| (0..width).map(move |col| (col, row)))
+            .filter(|&(col, row)| back[row * width + col] != value(col, row))
+            .map(|(col, row)| {
+                format!(
+                    "({col},{row}) = {}, want {}",
+                    back[row * width + col],
+                    value(col, row)
+                )
+            })
+            .collect();
+        assert!(
+            wrong.is_empty(),
+            "{} cells hold another cell's value or NaN: {}",
+            wrong.len(),
+            wrong[..wrong.len().min(6)].join("; ")
+        );
+    }
 
     /// A 4x2 GeoTIFF of 0.5-degree pixels whose corner is at (-10 E, 50 N): pixel centres run
     /// from (-9.75, 49.75) to (-8.25, 49.25), and that is the bbox readers must be given.
