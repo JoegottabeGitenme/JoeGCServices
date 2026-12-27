@@ -293,6 +293,7 @@ impl DataQueries {
                 .with_type("application/vnd.cov+json")
                 .with_title("Position query")
                 .with_variables(LinkVariables {
+                    query_type: Some("position".to_string()),
                     output_formats: Some(default_output_formats()),
                     ..Default::default()
                 }),
@@ -311,6 +312,7 @@ impl DataQueries {
             .with_type("application/vnd.cov+json")
             .with_title("Area query")
             .with_variables(LinkVariables {
+                query_type: Some("area".to_string()),
                 output_formats: Some(default_output_formats()),
                 ..Default::default()
             }),
@@ -328,6 +330,7 @@ impl DataQueries {
             .with_type("application/vnd.cov+json")
             .with_title("Cube query")
             .with_variables(LinkVariables {
+                query_type: Some("cube".to_string()),
                 output_formats: Some(default_output_formats()),
                 ..Default::default()
             }),
@@ -345,6 +348,7 @@ impl DataQueries {
             .with_type("application/vnd.cov+json")
             .with_title("Radius query")
             .with_variables(LinkVariables {
+                query_type: Some("radius".to_string()),
                 output_formats: Some(default_output_formats()),
                 ..Default::default()
             }),
@@ -362,6 +366,7 @@ impl DataQueries {
             .with_type("application/vnd.cov+json")
             .with_title("Trajectory query")
             .with_variables(LinkVariables {
+                query_type: Some("trajectory".to_string()),
                 output_formats: Some(default_output_formats()),
                 ..Default::default()
             }),
@@ -381,6 +386,7 @@ impl DataQueries {
             .with_type("application/vnd.cov+json")
             .with_title("Corridor query")
             .with_variables(LinkVariables {
+                query_type: Some("corridor".to_string()),
                 output_formats: Some(default_output_formats()),
                 // Supported width units (distance units)
                 width_units: Some(vec![
@@ -436,6 +442,7 @@ impl DataQueries {
             .with_type("application/geo+json")
             .with_title("Locations query")
             .with_variables(LinkVariables {
+                query_type: Some("locations".to_string()),
                 // Use locations_output_formats which includes "GeoJSON" for OGC ETS compatibility
                 output_formats: Some(locations_output_formats()),
                 ..Default::default()

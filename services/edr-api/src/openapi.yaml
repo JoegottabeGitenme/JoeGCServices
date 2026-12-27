@@ -821,6 +821,375 @@ paths:
         '404':
           description: Instance not found
 
+  /collections/{collectionId}/instances/{instanceId}/position:
+    get:
+      operationId: getInstancePosition
+      summary: Position query on one instance
+      description: |
+        The `position` query of the collection, answered from the single instance (model run)
+        `instanceId` instead of the newest data: same parameters and response as
+        `/collections/{collectionId}/position`. A `datetime` the instance does not hold is not
+        answered from another run.
+      parameters:
+        - $ref: '#/components/parameters/collectionId'
+        - $ref: '#/components/parameters/instanceId'
+        - $ref: '#/components/parameters/coords'
+        - $ref: '#/components/parameters/z'
+        - $ref: '#/components/parameters/datetime'
+        - $ref: '#/components/parameters/parameter-name'
+        - $ref: '#/components/parameters/crs'
+        - $ref: '#/components/parameters/f'
+      responses:
+        '200':
+          description: Data at the specified position
+          content:
+            application/prs.coverage+json:
+              schema:
+                $ref: '#/components/schemas/CoverageJSON'
+            application/geo+json:
+              schema:
+                $ref: '#/components/schemas/GeoJSON'
+        '400':
+          description: Invalid request parameters
+        '404':
+          description: Collection not found
+        '406':
+          description: |
+            `nws-alerts`: no `f` was given and the `Accept` header excludes both
+            `application/geo+json` and `application/json`. JSON exception body.
+        '503':
+          description: |
+            `nws-alerts` only: the query did not finish within the server's time limit
+            (`NWS_ALERTS_QUERY_TIMEOUT_MS`, default 10 s, time spent waiting for a lock included)
+            and was cancelled. JSON exception body (`status: 503`) and `Retry-After: 5`. The
+            database may only have been busy: try again shortly; a large area that keeps failing
+            needs to be smaller or simpler.
+
+  /collections/{collectionId}/instances/{instanceId}/area:
+    get:
+      operationId: getInstanceArea
+      summary: Area query on one instance
+      description: |
+        The `area` query of the collection, answered from the single instance (model run)
+        `instanceId` instead of the newest data: same parameters and response as
+        `/collections/{collectionId}/area`. A `datetime` the instance does not hold is not
+        answered from another run.
+      parameters:
+        - $ref: '#/components/parameters/collectionId'
+        - $ref: '#/components/parameters/instanceId'
+        - $ref: '#/components/parameters/coords'
+        - $ref: '#/components/parameters/z'
+        - $ref: '#/components/parameters/datetime'
+        - $ref: '#/components/parameters/parameter-name'
+        - $ref: '#/components/parameters/crs'
+        - name: limit
+          in: query
+          required: false
+          description: |
+            Feature collections only (`trails`, storm events) and point-observation collections:
+            maximum features returned (trails: clamped to 1-5000, default 1000). Ignored by
+            gridded collections. Detect truncation with `numberReturned == limit`.
+            `nws-alerts`: default 500, at most 2000 (more is cut to it, `truncated: true` says
+            when the list was cut, by this limit or by the 50 MB the geometry of an answer may
+            come to), 0 or less is a 400.
+          schema:
+            type: integer
+            minimum: 1
+        - name: class
+          in: query
+          required: false
+          description: Trails only. Filter by `feature_class`.
+          schema:
+            type: string
+            enum: [mtb_trail, hiking_trail, track, bridleway]
+        - $ref: '#/components/parameters/lightningWindow'
+        - $ref: '#/components/parameters/lightningAfter'
+        - $ref: '#/components/parameters/lightningSatellite'
+        - $ref: '#/components/parameters/trailConditions'
+        - $ref: '#/components/parameters/f'
+        - $ref: '#/components/parameters/width'
+        - $ref: '#/components/parameters/height'
+        - $ref: '#/components/parameters/depth'
+        - $ref: '#/components/parameters/crop'
+      responses:
+        '200':
+          description: Data within the specified area
+          content:
+            application/prs.coverage+json:
+              schema:
+                $ref: '#/components/schemas/CoverageJSON'
+            application/geo+json:
+              schema:
+                $ref: '#/components/schemas/GeoJSON'
+            image/png:
+              schema:
+                type: string
+                format: binary
+                description: |
+                  PNG-encoded data for GPU shader consumption.
+                  Use depth=8 for 8-bit grayscale+alpha (smaller) or depth=16 (default) for 16-bit precision.
+                  Response headers include:
+                  - X-EDR-Parameter: Parameter name
+                  - X-EDR-Units: Unit symbol
+                  - X-EDR-Min: Minimum value for decoding
+                  - X-EDR-Max: Maximum value for decoding
+                  - X-EDR-Encoding: Encoding type (uint8 or uint16)
+                  - X-EDR-BBox: Bounding box (west,south,east,north) of the image, the outer pixel
+                    edges. For a projected grid (HRRR) without `crop=true` this is the whole
+                    model domain, whatever the polygon; with `crop=true` it is the polygon's
+                    bounding box.
+                  - X-EDR-Width: Image width in pixels
+                  - X-EDR-Height: Image height in pixels
+        '400':
+          description: Invalid request parameters
+        '404':
+          description: Collection not found, or (instance path) a run or time the instance does not hold
+        '406':
+          description: |
+            `nws-alerts`: no `f` was given and the `Accept` header excludes both
+            `application/geo+json` and `application/json`. JSON exception body.
+        '503':
+          description: |
+            `nws-alerts` only: the query did not finish within the server's time limit
+            (`NWS_ALERTS_QUERY_TIMEOUT_MS`, default 10 s, time spent waiting for a lock included)
+            and was cancelled. JSON exception body (`status: 503`) and `Retry-After: 5`. The
+            database may only have been busy: try again shortly; a large area that keeps failing
+            needs to be smaller or simpler.
+
+  /collections/{collectionId}/instances/{instanceId}/radius:
+    get:
+      operationId: getInstanceRadius
+      summary: Radius query on one instance
+      description: |
+        The `radius` query of the collection, answered from the single instance (model run)
+        `instanceId` instead of the newest data: same parameters and response as
+        `/collections/{collectionId}/radius`. A `datetime` the instance does not hold is not
+        answered from another run.
+      parameters:
+        - $ref: '#/components/parameters/collectionId'
+        - $ref: '#/components/parameters/instanceId'
+        - $ref: '#/components/parameters/coords'
+        - name: within
+          in: query
+          required: true
+          style: form
+          explode: false
+          description: Radius distance
+          schema:
+            type: number
+        - name: within-units
+          in: query
+          required: false
+          style: form
+          explode: false
+          description: Units for radius (m, km, mi)
+          schema:
+            type: string
+            default: m
+        - $ref: '#/components/parameters/z'
+        - $ref: '#/components/parameters/datetime'
+        - $ref: '#/components/parameters/parameter-name'
+        - $ref: '#/components/parameters/crs'
+        - name: limit
+          in: query
+          required: false
+          description: |
+            Feature collections only (`trails`, storm events) and point-observation collections:
+            maximum features returned (trails: clamped to 1-5000, default 1000). Ignored by
+            gridded collections. Detect truncation with `numberReturned == limit`.
+            `nws-alerts`: default 500, at most 2000 (more is cut to it, `truncated: true` says
+            when the list was cut, by this limit or by the 50 MB the geometry of an answer may
+            come to), 0 or less is a 400.
+          schema:
+            type: integer
+            minimum: 1
+        - name: class
+          in: query
+          required: false
+          description: Trails only. Filter by `feature_class`.
+          schema:
+            type: string
+            enum: [mtb_trail, hiking_trail, track, bridleway]
+        - $ref: '#/components/parameters/lightningWindow'
+        - $ref: '#/components/parameters/lightningAfter'
+        - $ref: '#/components/parameters/lightningSatellite'
+        - $ref: '#/components/parameters/trailConditions'
+        - $ref: '#/components/parameters/f'
+      responses:
+        '200':
+          description: Data within the specified radius
+          content:
+            application/prs.coverage+json:
+              schema:
+                $ref: '#/components/schemas/CoverageJSON'
+            application/geo+json:
+              schema:
+                $ref: '#/components/schemas/GeoJSON'
+        '400':
+          description: Invalid request parameters
+        '404':
+          description: Collection not found
+        '406':
+          description: |
+            `nws-alerts`: no `f` was given and the `Accept` header excludes both
+            `application/geo+json` and `application/json`. JSON exception body.
+        '503':
+          description: |
+            `nws-alerts` only: the query did not finish within the server's time limit
+            (`NWS_ALERTS_QUERY_TIMEOUT_MS`, default 10 s, time spent waiting for a lock included)
+            and was cancelled. JSON exception body (`status: 503`) and `Retry-After: 5`. The
+            database may only have been busy: try again shortly; a large area that keeps failing
+            needs to be smaller or simpler.
+
+  /collections/{collectionId}/instances/{instanceId}/cube:
+    get:
+      operationId: getInstanceCube
+      summary: Cube query on one instance
+      description: |
+        The `cube` query of the collection, answered from the single instance (model run)
+        `instanceId` instead of the newest data: same parameters and response as
+        `/collections/{collectionId}/cube`. A `datetime` the instance does not hold is not
+        answered from another run.
+      parameters:
+        - $ref: '#/components/parameters/collectionId'
+        - $ref: '#/components/parameters/instanceId'
+        - name: bbox
+          in: query
+          required: true
+          style: form
+          explode: false
+          description: Bounding box (minx,miny,maxx,maxy)
+          schema:
+            type: array
+            minItems: 4
+            maxItems: 6
+            items:
+              type: number
+        - $ref: '#/components/parameters/z'
+        - $ref: '#/components/parameters/datetime'
+        - $ref: '#/components/parameters/parameter-name'
+        - $ref: '#/components/parameters/crs'
+        - $ref: '#/components/parameters/f'
+      responses:
+        '200':
+          description: Data within the cube
+          content:
+            application/prs.coverage+json:
+              schema:
+                $ref: '#/components/schemas/CoverageJSON'
+            application/geo+json:
+              schema:
+                $ref: '#/components/schemas/GeoJSON'
+        '400':
+          description: Invalid request parameters
+        '404':
+          description: Collection not found
+
+  /collections/{collectionId}/instances/{instanceId}/trajectory:
+    get:
+      operationId: getInstanceTrajectory
+      summary: Trajectory query on one instance
+      description: |
+        The `trajectory` query of the collection, answered from the single instance (model run)
+        `instanceId` instead of the newest data: same parameters and response as
+        `/collections/{collectionId}/trajectory`. A `datetime` the instance does not hold is not
+        answered from another run.
+      parameters:
+        - $ref: '#/components/parameters/collectionId'
+        - $ref: '#/components/parameters/instanceId'
+        - $ref: '#/components/parameters/coords'
+        - $ref: '#/components/parameters/z'
+        - $ref: '#/components/parameters/datetime'
+        - $ref: '#/components/parameters/parameter-name'
+        - $ref: '#/components/parameters/crs'
+        - $ref: '#/components/parameters/f'
+      responses:
+        '200':
+          description: Data along the trajectory
+          content:
+            application/prs.coverage+json:
+              schema:
+                $ref: '#/components/schemas/CoverageJSON'
+            application/geo+json:
+              schema:
+                $ref: '#/components/schemas/GeoJSON'
+        '400':
+          description: Invalid request parameters
+        '404':
+          description: Collection not found
+
+  /collections/{collectionId}/instances/{instanceId}/corridor:
+    get:
+      operationId: getInstanceCorridor
+      summary: Corridor query on one instance
+      description: |
+        The `corridor` query of the collection, answered from the single instance (model run)
+        `instanceId` instead of the newest data: same parameters and response as
+        `/collections/{collectionId}/corridor`. A `datetime` the instance does not hold is not
+        answered from another run.
+      parameters:
+        - $ref: '#/components/parameters/collectionId'
+        - $ref: '#/components/parameters/instanceId'
+        - $ref: '#/components/parameters/coords'
+        - name: corridor-width
+          in: query
+          required: true
+          style: form
+          explode: false
+          description: Width of the corridor
+          schema:
+            type: number
+        - name: width-units
+          in: query
+          required: false
+          style: form
+          explode: false
+          description: Units for corridor width
+          schema:
+            type: string
+            default: m
+        - $ref: '#/components/parameters/z'
+        - $ref: '#/components/parameters/datetime'
+        - $ref: '#/components/parameters/parameter-name'
+        - $ref: '#/components/parameters/crs'
+        - $ref: '#/components/parameters/f'
+      responses:
+        '200':
+          description: Data within the corridor
+          content:
+            application/prs.coverage+json:
+              schema:
+                $ref: '#/components/schemas/CoverageJSON'
+            application/geo+json:
+              schema:
+                $ref: '#/components/schemas/GeoJSON'
+        '400':
+          description: Invalid request parameters
+        '404':
+          description: Collection not found
+
+  /collections/{collectionId}/instances/{instanceId}/locations:
+    get:
+      operationId: getInstanceLocations
+      summary: Locations query on one instance
+      description: |
+        The `locations` query of the collection, answered from the single instance (model run)
+        `instanceId` instead of the newest data: same parameters and response as
+        `/collections/{collectionId}/locations`. A `datetime` the instance does not hold is not
+        answered from another run.
+      parameters:
+        - $ref: '#/components/parameters/collectionId'
+        - $ref: '#/components/parameters/instanceId'
+      responses:
+        '200':
+          description: GeoJSON FeatureCollection of locations
+          content:
+            application/geo+json:
+              schema:
+                $ref: '#/components/schemas/GeoJSON'
+        '404':
+          description: Collection not found
+
   /locations:
     get:
       operationId: getGlobalLocations

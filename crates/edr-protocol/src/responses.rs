@@ -62,21 +62,21 @@ pub struct ConformanceClasses {
 impl ConformanceClasses {
     /// Create conformance classes for the current implementation.
     ///
-    /// Includes: Core, Collections, Position, Area, Radius, Trajectory, Corridor, Cube,
-    /// Locations, Instances, CoverageJSON, GeoJSON, EDR GeoJSON
+    /// Only classes the standards define (19-086r5 clause 7.2.3 / 19-086r6, OGC API - Common):
+    /// a client or the ETS matches these URIs exactly. The service used to declare eight
+    /// per-query URIs (`.../conf/position`, `area`, ...) that exist in no version of the
+    /// standard, and not the `json`, `oas30` and `queries` classes it implements, so the ETS
+    /// skipped those test groups.
     pub fn current() -> Self {
         Self {
             conforms_to: vec![
+                conformance::COMMON_CORE.to_string(),
+                conformance::COMMON_COLLECTIONS.to_string(),
                 conformance::CORE.to_string(),
                 conformance::COLLECTIONS.to_string(),
-                conformance::POSITION.to_string(),
-                conformance::AREA.to_string(),
-                conformance::RADIUS.to_string(),
-                conformance::TRAJECTORY.to_string(),
-                conformance::CORRIDOR.to_string(),
-                conformance::CUBE.to_string(),
-                conformance::LOCATIONS.to_string(),
-                conformance::INSTANCES.to_string(),
+                conformance::JSON.to_string(),
+                conformance::OAS30.to_string(),
+                conformance::QUERIES.to_string(),
                 conformance::COVJSON.to_string(),
                 // GeoJSON conformance class - basic RFC 7946 GeoJSON for locations list
                 conformance::GEOJSON.to_string(),
@@ -249,14 +249,14 @@ mod tests {
 
         assert!(conf.contains(conformance::CORE));
         assert!(conf.contains(conformance::COLLECTIONS));
-        assert!(conf.contains(conformance::POSITION));
-        assert!(conf.contains(conformance::AREA));
-        assert!(conf.contains(conformance::RADIUS));
-        assert!(conf.contains(conformance::TRAJECTORY));
-        assert!(conf.contains(conformance::CORRIDOR));
-        assert!(conf.contains(conformance::CUBE));
-        assert!(conf.contains(conformance::LOCATIONS));
-        assert!(conf.contains(conformance::INSTANCES));
+        assert!(conf.contains(conformance::JSON));
+        assert!(conf.contains(conformance::OAS30));
+        assert!(conf.contains(conformance::QUERIES));
+        assert!(conf.contains(conformance::COMMON_CORE));
+        assert!(conf.contains(conformance::COMMON_COLLECTIONS));
+        // the per-query URIs exist in no version of the standard
+        assert!(!conf.contains(conformance::POSITION));
+        assert!(!conf.contains(conformance::INSTANCES));
         assert!(conf.contains(conformance::COVJSON));
         assert!(conf.contains(conformance::GEOJSON));
     }
@@ -284,7 +284,7 @@ mod tests {
 
         assert!(json.contains("\"conformsTo\""));
         assert!(json.contains("conf/core"));
-        assert!(json.contains("conf/position"));
+        assert!(json.contains("conf/queries"));
     }
 
     #[test]

@@ -256,6 +256,27 @@ pub(crate) fn rfc3339_z(time: chrono::DateTime<chrono::Utc>) -> String {
     time.format("%Y-%m-%dT%H:%M:%SZ").to_string()
 }
 
+/// Check the `crs` parameter of a query that answers in longitude / latitude only.
+///
+/// Only /area reprojects its output. The other queries ignored `crs` altogether: `crs=EPSG:3857`
+/// and `crs=nonsense` both got lon/lat coordinates under HTTP 200. Now: no `crs`, CRS:84 and
+/// EPSG:4326 are accepted (the coordinates are the same degrees; the document says which axis
+/// is which), a projected CRS is refused for this query, and an unknown value is refused.
+pub fn lon_lat_crs_only(query: &str, crs: Option<&str>) -> Result<(), String> {
+    let Some(crs) = crs.map(str::trim).filter(|c| !c.is_empty()) else {
+        return Ok(());
+    };
+    match edr_protocol::OutputCrs::from_str(crs) {
+        Ok(parsed) if parsed.is_geographic() => Ok(()),
+        Ok(parsed) => Err(format!(
+            "crs={} is not supported by the {query} query, which answers in longitude/latitude \
+             (CRS:84). Only the area query reprojects its output.",
+            parsed.code()
+        )),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
 /// Why a grid query (/area, /radius, /cube) cannot answer `instants` instants and `levels`
 /// levels in one response, or `None` when it can.
 ///
@@ -289,6 +310,19 @@ mod tests {
 
     fn at(d: u32, h: u32, m: u32) -> chrono::DateTime<Utc> {
         Utc.with_ymd_and_hms(2026, 12, d, h, m, 0).unwrap()
+    }
+
+    // ---- WX-069 ----
+
+    #[test]
+    fn crs_is_checked_by_the_queries_that_cannot_reproject() {
+        assert!(lon_lat_crs_only("position", None).is_ok());
+        assert!(lon_lat_crs_only("position", Some("")).is_ok());
+        assert!(lon_lat_crs_only("position", Some("CRS:84")).is_ok());
+        assert!(lon_lat_crs_only("position", Some("EPSG:4326")).is_ok());
+        let why = lon_lat_crs_only("cube", Some("EPSG:3857")).unwrap_err();
+        assert!(why.contains("EPSG:3857") && why.contains("cube"), "{why}");
+        assert!(lon_lat_crs_only("radius", Some("EPSG:9999")).is_err());
     }
 
     // ---- WX-065 ----

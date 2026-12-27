@@ -35,10 +35,10 @@ mod tests {
     fn test_conformance_classes() {
         let conf = ConformanceClasses::current();
 
-        // Must include core, collections, position
+        // Must include core, collections and the data queries class
         assert!(conf.contains(conformance::CORE));
         assert!(conf.contains(conformance::COLLECTIONS));
-        assert!(conf.contains(conformance::POSITION));
+        assert!(conf.contains(conformance::QUERIES));
     }
 
     #[test]

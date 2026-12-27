@@ -512,6 +512,12 @@ async fn position_query(
         None
     };
 
+    // `crs` was read by /area only: here an unsupported value, or EPSG:3857, was silently
+    // answered in the default CRS (19-086r6 A.49 B: crs SHALL be one of the listed values)
+    if let Err(why) = super::lon_lat_crs_only("position", params.crs.as_deref()) {
+        return error_response(StatusCode::BAD_REQUEST, ExceptionResponse::bad_request(why));
+    }
+
     // Parse parameter names
     let requested_params = params
         .parameter_name

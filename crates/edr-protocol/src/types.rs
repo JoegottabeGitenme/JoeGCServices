@@ -39,6 +39,12 @@ pub struct Link {
 /// Used to advertise supported output formats and query-specific options.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 pub struct LinkVariables {
+    /// The query type the link is for ("position", "area", ...). 19-086r6 Requirement A.15
+    /// /req/edr/rc-common-variables A: "A variables property SHALL include a query_type
+    /// property with a value which matches the query type name."
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub query_type: Option<String>,
+
     /// Supported output formats for this query.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub output_formats: Option<Vec<String>>,
