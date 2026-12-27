@@ -1431,7 +1431,10 @@ async fn render_weather_data(
             .layer_configs
             .read()
             .await
-            .get_style_file_for_parameter(model, "WIND_BARBS");
+            .get_style_file_for_parameter(model, "WIND_BARBS")
+            .ok_or_else(|| {
+                WmsError::LayerNotDefined(format!("Layer '{}' is not defined.", layer))
+            })?;
 
         // Check if model uses speed/direction (WSPD/WDIR) or U/V components (UGRD/VGRD)
         // NDFD uses speed/direction, most other models use U/V components
@@ -1500,7 +1503,10 @@ async fn render_weather_data(
             .layer_configs
             .read()
             .await
-            .get_style_file_for_parameter(model, &parameter);
+            .get_style_file_for_parameter(model, &parameter)
+            .ok_or_else(|| {
+                WmsError::LayerNotDefined(format!("Layer '{}' is not defined.", layer))
+            })?;
 
         return crate::rendering::render_isolines_tile_with_level(
             &state.catalog,
@@ -1531,7 +1537,8 @@ async fn render_weather_data(
         .layer_configs
         .read()
         .await
-        .get_style_file_for_parameter(model, &parameter);
+        .get_style_file_for_parameter(model, &parameter)
+        .ok_or_else(|| WmsError::LayerNotDefined(format!("Layer '{}' is not defined.", layer)))?;
 
     let png_data = crate::rendering::render_weather_data(
         &state.catalog,

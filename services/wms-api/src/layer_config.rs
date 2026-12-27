@@ -632,20 +632,15 @@ impl LayerConfigRegistry {
             .map(|layer| format!("{}/{}", self.style_dir, layer.style_file))
     }
 
-    /// Get style file path for a model/parameter combination.
+    /// Style file path for a model/parameter combination; `None` when the
+    /// layer is not configured.
     ///
-    /// # Panics
-    /// Panics if no layer config is found for the model/parameter combination.
-    /// Use `try_get_style_file` if you need to handle missing configs gracefully.
-    pub fn get_style_file_for_parameter(&self, model: &str, parameter: &str) -> String {
+    /// This used to panic for an unconfigured layer. The model and parameter
+    /// come straight from the request (`LAYERS=mrms_WIND_BARBS`), so that was a
+    /// request-triggered panic; every caller now answers with an exception.
+    /// Same as [`Self::try_get_style_file`], kept under the name callers know.
+    pub fn get_style_file_for_parameter(&self, model: &str, parameter: &str) -> Option<String> {
         self.try_get_style_file(model, parameter)
-            .unwrap_or_else(|| {
-                panic!(
-                    "No layer config found for model='{}', parameter='{}'. \
-                 Add this layer to config/layers/{}.yaml or remove it from the catalog.",
-                    model, parameter, model
-                )
-            })
     }
 
     /// Check if a model has layer configs loaded

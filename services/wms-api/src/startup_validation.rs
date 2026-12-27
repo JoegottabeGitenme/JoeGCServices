@@ -433,14 +433,34 @@ async fn run_single_validation(
             .map(|s| s.to_string())
     };
 
+    // The layer's style file. A target without a layer config is a failed
+    // test, not a panic that takes the service down at startup (WX-051).
+    let configured_style_file = state
+        .layer_configs
+        .read()
+        .await
+        .get_style_file_for_parameter(&target.model, &target.parameter);
+    let Some(style_file) = configured_style_file else {
+        warn!(layer = %layer, zoom = zoom, "Validation failed: layer is not configured");
+        return ValidationTestResult {
+            model: target.model.clone(),
+            parameter: target.parameter.clone(),
+            layer,
+            style: target.style.clone(),
+            zoom,
+            success: false,
+            render_time_ms: start.elapsed().as_millis() as u64,
+            tile_size_bytes: 0,
+            error: Some(format!(
+                "No layer config for model='{}', parameter='{}'",
+                target.model, target.parameter
+            )),
+        };
+    };
+
     // Render the tile
     let result = if target.parameter == "WIND_BARBS" {
-        // Get wind barbs style file
-        let wind_style_file = state
-            .layer_configs
-            .read()
-            .await
-            .get_style_file_for_parameter(&target.model, "WIND_BARBS");
+        let wind_style_file = style_file;
         rendering::render_wind_barbs_tile_with_level(
             &state.catalog,
             &state.grid_processor_factory,
@@ -456,12 +476,6 @@ async fn run_single_validation(
         )
         .await
     } else {
-        // Get style file from layer config registry (single source of truth)
-        let style_file = state
-            .layer_configs
-            .read()
-            .await
-            .get_style_file_for_parameter(&target.model, &target.parameter);
         // Check if model requires full grid reads (non-geographic projection)
         let requires_full_grid = state.model_dimensions.requires_full_grid(&target.model);
 
