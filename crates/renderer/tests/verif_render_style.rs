@@ -1,0 +1,494 @@
+//! Verification audit (area `render`): colour mapping, unit transforms, style JSON.
+//!
+//! Tests ending in `_finding` are EXPECTED TO FAIL on the audited revision; see
+//! `.verification/findings/render.md`. The rest pin verified-correct behaviour.
+//!
+//! Run: `cargo test -p renderer -j 3 --test verif_render_style -- --test-threads=4`
+
+use renderer::style::{
+    apply_style_gradient, apply_style_gradient_indexed, apply_transform, ColorStop, StyleConfig,
+    StyleDefinition, Transform, ValueRange,
+};
+
+fn styles_dir() -> String {
+    format!("{}/../../config/styles", env!("CARGO_MANIFEST_DIR"))
+}
+
+fn load(file: &str, name: &str) -> StyleDefinition {
+    let cfg = StyleConfig::from_file(&format!("{}/{}", styles_dir(), file))
+        .unwrap_or_else(|e| panic!("{file}: {e}"));
+    cfg.get_style(name)
+        .unwrap_or_else(|| panic!("{file}: no style {name}"))
+        .clone()
+}
+
+fn stop(value: f32, color: &str) -> ColorStop {
+    ColorStop {
+        value,
+        color: color.to_string(),
+        label: None,
+    }
+}
+
+fn style(
+    kind: &str,
+    stops: Vec<ColorStop>,
+    range: Option<(f32, f32)>,
+    oor: Option<&str>,
+) -> StyleDefinition {
+    StyleDefinition {
+        name: "t".into(),
+        description: None,
+        style_type: kind.into(),
+        default: true,
+        units: None,
+        range: range.map(|(min, max)| ValueRange { min, max }),
+        transform: None,
+        stops,
+        interpolation: None,
+        out_of_range: oor.map(str::to_string),
+        legend: None,
+        wind: None,
+    }
+}
+
+/// RGBA of one value through the straightforward (reference) path.
+fn rgba(style: &StyleDefinition, v: f32) -> [u8; 4] {
+    let px = apply_style_gradient(&[v], 1, 1, style);
+    [px[0], px[1], px[2], px[3]]
+}
+
+/// RGBA of one value through the indexed path that `render_weather_data` serves.
+fn indexed(style: &StyleDefinition, v: f32) -> [u8; 4] {
+    let pal = style.compute_palette().expect("palette");
+    let idx = apply_style_gradient_indexed(&[v], 1, 1, &pal, style);
+    let (r, g, b, a) = pal.colors[idx[0] as usize];
+    [r, g, b, a]
+}
+
+// ---------------------------------------------------------------------------
+// unit transforms
+// ---------------------------------------------------------------------------
+
+#[test]
+fn unit_transforms_are_numerically_right() {
+    let t = |ty: &str| Transform {
+        transform_type: ty.into(),
+        scale: None,
+        offset: None,
+    };
+    let close = |a: f32, b: f32, tol: f32| assert!((a - b).abs() <= tol, "{a} vs {b}");
+    close(apply_transform(273.15, Some(&t("k_to_c"))), 0.0, 1e-4);
+    close(apply_transform(373.15, Some(&t("K_to_C"))), 100.0, 1e-3);
+    close(apply_transform(273.15, Some(&t("k_to_f"))), 32.0, 1e-3);
+    close(apply_transform(233.15, Some(&t("k_to_f"))), -40.0, 1e-3);
+    close(
+        apply_transform(101_325.0, Some(&t("Pa_to_hPa"))),
+        1013.25,
+        1e-3,
+    );
+    close(
+        apply_transform(10.0, Some(&t("mps_to_knots"))),
+        19.438_445,
+        1e-3,
+    );
+    close(
+        apply_transform(10.0, Some(&t("mps_to_mph"))),
+        22.369_363,
+        1e-3,
+    );
+    close(
+        apply_transform(1609.344, Some(&t("m_to_km"))),
+        1.609_344,
+        1e-5,
+    );
+    let lin = Transform {
+        transform_type: "linear".into(),
+        scale: Some(0.1),
+        offset: Some(2.0),
+    };
+    close(apply_transform(5400.0, Some(&lin)), 542.0, 1e-3);
+    assert!(apply_transform(f32::NAN, Some(&t("k_to_c"))).is_nan());
+    close(apply_transform(7.0, None), 7.0, 0.0);
+}
+
+/// Every transform named by a shipped style is one the renderer implements; an unknown
+/// name is silently the identity, which would colour K as if it were degC.
+#[test]
+fn every_shipped_style_transform_is_implemented() {
+    let known = [
+        "pa_to_hpa",
+        "k_to_c",
+        "kelvin_to_celsius",
+        "k_to_f",
+        "kelvin_to_fahrenheit",
+        "m_to_km",
+        "ms_to_mph",
+        "mps_to_mph",
+        "mps_to_knots",
+        "linear",
+    ];
+    let mut unknown = Vec::new();
+    for entry in std::fs::read_dir(styles_dir()).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        for (name, st) in json["styles"].as_object().into_iter().flatten() {
+            if let Some(ty) = st["transform"]["type"].as_str() {
+                if !known.contains(&ty.to_lowercase().as_str()) {
+                    unknown.push(format!("{}:{name}:{ty}", path.display()));
+                }
+            }
+        }
+    }
+    assert!(unknown.is_empty(), "unimplemented transforms: {unknown:?}");
+}
+
+/// The stops of the shipped styles are in the transformed (display) unit: a value
+/// transformed from native units lands on the stop it is meant for.
+#[test]
+fn shipped_styles_map_native_values_onto_their_display_unit_stops() {
+    // mslp: Pa -> hPa, stops 960..1050 hPa
+    let mslp = load("mslp.json", "gradient");
+    assert_eq!(
+        rgba(&mslp, 96_000.0),
+        rgba(&mslp, 90_000.0),
+        "below range clamps"
+    );
+    assert_ne!(rgba(&mslp, 96_000.0), rgba(&mslp, 101_300.0));
+    assert_ne!(rgba(&mslp, 101_300.0), rgba(&mslp, 105_000.0));
+    // wind: m/s -> kt, 60 kt = 30.87 m/s is the last stop
+    let wind = load("wind.json", "wind_speed_knots");
+    assert_eq!(rgba(&wind, 30.87), [0xC0, 0, 0, 255]);
+    assert_ne!(
+        rgba(&wind, 20.0),
+        rgba(&wind, 30.87),
+        "20 m/s is 39 kt, not past the end"
+    );
+    // temperature: stops are in K, no transform
+    let tmp = load("temperature.json", "gradient");
+    assert_ne!(rgba(&tmp, 250.0), rgba(&tmp, 300.0));
+    // smoke: kg/m3 -> ug/m3
+    let smoke = load("smoke.json", "gradient");
+    assert_eq!(rgba(&smoke, 35.0e-9), [0xFF, 0xFF, 0x00, 255]);
+}
+
+// ---------------------------------------------------------------------------
+// NaN / out-of-range / boundaries
+// ---------------------------------------------------------------------------
+
+#[test]
+fn nan_is_transparent_never_a_colour_in_both_paths() {
+    for entry in std::fs::read_dir(styles_dir()).unwrap() {
+        let path = entry.unwrap().path();
+        let Some(file) = path.file_name().and_then(|f| f.to_str()) else {
+            continue;
+        };
+        if !file.ends_with(".json") || file.starts_with("schema") {
+            continue;
+        }
+        let Ok(cfg) = StyleConfig::from_file(path.to_str().unwrap()) else {
+            continue;
+        };
+        for (name, st) in &cfg.styles {
+            if st.stops.is_empty() {
+                continue;
+            }
+            assert_eq!(rgba(st, f32::NAN), [0, 0, 0, 0], "{file}:{name} rgba");
+            if st.compute_palette().is_some() {
+                assert_eq!(indexed(st, f32::NAN)[3], 0, "{file}:{name} indexed");
+            }
+        }
+    }
+}
+
+#[test]
+fn out_of_range_transparent_and_clamp_behave_as_documented() {
+    let stops = vec![stop(0.0, "#FF0000"), stop(10.0, "#0000FF")];
+    let clamp = style("gradient", stops.clone(), None, Some("clamp"));
+    assert_eq!(rgba(&clamp, -5.0), [255, 0, 0, 255]);
+    assert_eq!(rgba(&clamp, 15.0), [0, 0, 255, 255]);
+    assert_eq!(rgba(&clamp, f32::INFINITY), [0, 0, 255, 255]);
+    assert_eq!(rgba(&clamp, f32::NEG_INFINITY), [255, 0, 0, 255]);
+    assert_eq!(indexed(&clamp, -5.0), [255, 0, 0, 255]);
+    assert_eq!(indexed(&clamp, 15.0), [0, 0, 255, 255]);
+    let tr = style("gradient", stops, None, Some("transparent"));
+    for v in [-0.001f32, 10.001, f32::INFINITY, f32::NEG_INFINITY] {
+        assert_eq!(rgba(&tr, v)[3], 0, "rgba {v}");
+        assert_eq!(indexed(&tr, v)[3], 0, "indexed {v}");
+    }
+    // the range ends themselves are inside (inclusive on both sides)
+    assert_eq!(rgba(&tr, 0.0), [255, 0, 0, 255]);
+    assert_eq!(rgba(&tr, 10.0), [0, 0, 255, 255]);
+    assert_eq!(indexed(&tr, 0.0), [255, 0, 0, 255]);
+    assert_eq!(indexed(&tr, 10.0), [0, 0, 255, 255]);
+}
+
+/// A value exactly on a stop gets exactly that stop's colour (reference path), for
+/// every shipped gradient style whose range covers its stops.
+#[test]
+fn value_on_a_stop_gets_the_stop_colour_rgba_path() {
+    for entry in std::fs::read_dir(styles_dir()).unwrap() {
+        let path = entry.unwrap().path();
+        let Some(file) = path.file_name().and_then(|f| f.to_str()) else {
+            continue;
+        };
+        if !file.ends_with(".json") || file.starts_with("schema") {
+            continue;
+        }
+        let Ok(cfg) = StyleConfig::from_file(path.to_str().unwrap()) else {
+            continue;
+        };
+        for (name, st) in &cfg.styles {
+            if st.stops.is_empty() || st.transform.is_some() {
+                continue;
+            }
+            let (lo, hi) = st
+                .range
+                .as_ref()
+                .map(|r| (r.min, r.max))
+                .unwrap_or((f32::MIN, f32::MAX));
+            for s in &st.stops {
+                if s.value < lo || s.value > hi {
+                    continue;
+                }
+                let want = renderer::style::hex_to_rgba(&s.color).unwrap();
+                assert_eq!(
+                    rgba(st, s.value),
+                    [want.0, want.1, want.2, want.3],
+                    "{file}:{name} at stop {}",
+                    s.value
+                );
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// FINDINGS
+// ---------------------------------------------------------------------------
+
+/// F-REND-01. The served (indexed) path resamples the colour ramp to 255 colours
+/// evenly spaced over the style range. Stops closer together than range/254 vanish:
+/// MRMS precipitation rate 0.1-0.39 mm/h is opaque in the style but served fully
+/// transparent.
+#[test]
+fn indexed_path_keeps_light_precipitation_visible_finding() {
+    let mut report = Vec::new();
+    for (file, name, values) in [
+        ("precip_rate.json", "gradient", vec![0.1f32, 0.2, 0.3, 0.39]),
+        (
+            "precipitation.json",
+            "precipitation_rate",
+            vec![0.1, 0.2, 0.3, 0.39],
+        ),
+        (
+            "precipitation.json",
+            "total_precipitation",
+            vec![0.3, 0.5, 0.7],
+        ),
+    ] {
+        let st = load(file, name);
+        for v in values {
+            let (a, b) = (rgba(&st, v), indexed(&st, v));
+            if (a[3] as i32 - b[3] as i32).abs() > 32 {
+                report.push(format!(
+                    "{file}:{name} v={v}: style says {a:?}, served {b:?}"
+                ));
+            }
+        }
+    }
+    assert!(report.is_empty(), "\n{}", report.join("\n"));
+}
+
+/// F-REND-01 (general form): for every shipped gradient style, the served colour at each
+/// stop must be close to the stop's own colour.
+#[test]
+fn indexed_path_reproduces_every_stop_of_every_shipped_style_finding() {
+    let mut report = Vec::new();
+    for entry in std::fs::read_dir(styles_dir()).unwrap() {
+        let path = entry.unwrap().path();
+        let Some(file) = path.file_name().and_then(|f| f.to_str()) else {
+            continue;
+        };
+        if !file.ends_with(".json") || file.starts_with("schema") {
+            continue;
+        }
+        let Ok(cfg) = StyleConfig::from_file(path.to_str().unwrap()) else {
+            continue;
+        };
+        let mut names: Vec<_> = cfg.styles.keys().cloned().collect();
+        names.sort();
+        for name in names {
+            let st = &cfg.styles[&name];
+            if st.stops.is_empty() || st.transform.is_some() || st.compute_palette().is_none() {
+                continue;
+            }
+            for s in &st.stops {
+                let (a, b) = (rgba(st, s.value), indexed(st, s.value));
+                let d = (0..4)
+                    .map(|i| (a[i] as i32 - b[i] as i32).abs())
+                    .max()
+                    .unwrap();
+                if d > 40 {
+                    report.push(format!(
+                        "{file}:{name} stop {}: style {a:?} served {b:?} (max channel diff {d})",
+                        s.value
+                    ));
+                }
+            }
+        }
+    }
+    assert!(
+        report.is_empty(),
+        "{} stops are not reproduced by the served palette:\n{}",
+        report.len(),
+        report.join("\n")
+    );
+}
+
+/// F-REND-06. `config/styles/README.md`: filled_contour = "Discrete color bands between
+/// threshold values". Both paths blend linearly instead.
+#[test]
+fn filled_contour_draws_discrete_bands_finding() {
+    let st = style(
+        "filled_contour",
+        vec![
+            stop(0.0, "#FF0000"),
+            stop(10.0, "#0000FF"),
+            stop(20.0, "#00FF00"),
+        ],
+        None,
+        None,
+    );
+    let mid = rgba(&st, 5.0);
+    assert!(
+        mid == [255, 0, 0, 255] || mid == [0, 0, 255, 255],
+        "value 5 between thresholds 0 (red) and 10 (blue) is drawn {mid:?}: a blend, not a band"
+    );
+}
+
+/// F-REND-07. Stops beyond `range.max` can never be reached: the reference path jumps
+/// to the last stop above the range, the served path saturates at the colour of range.max.
+#[test]
+fn shipped_style_ranges_cover_their_stops_finding() {
+    let mut report = Vec::new();
+    for entry in std::fs::read_dir(styles_dir()).unwrap() {
+        let path = entry.unwrap().path();
+        let Some(file) = path.file_name().and_then(|f| f.to_str()) else {
+            continue;
+        };
+        if !file.ends_with(".json") || file.starts_with("schema") {
+            continue;
+        }
+        let Ok(cfg) = StyleConfig::from_file(path.to_str().unwrap()) else {
+            continue;
+        };
+        for (name, st) in &cfg.styles {
+            let Some(r) = &st.range else { continue };
+            for s in &st.stops {
+                if s.value > r.max || s.value < r.min {
+                    report.push(format!(
+                        "{file}:{name} stop {} outside range {}..{}",
+                        s.value, r.min, r.max
+                    ));
+                }
+            }
+        }
+    }
+    report.sort();
+    assert!(report.is_empty(), "{report:?}");
+}
+
+/// F-REND-08. The default style of `wind.json` (used by the UGRD / VGRD layers) is a
+/// speed ramp starting at 0 kt: every negative component is drawn like 0.
+#[test]
+fn default_wind_style_distinguishes_negative_components_finding() {
+    let cfg = StyleConfig::from_file(&format!("{}/wind.json", styles_dir())).unwrap();
+    let (name, st) = cfg.get_default_style().unwrap();
+    assert_ne!(
+        indexed(st, -15.0),
+        indexed(st, 0.0),
+        "default style '{name}' draws a -15 m/s wind component exactly like 0 m/s"
+    );
+}
+
+/// Each shipped style file names exactly one default; with none or several the default
+/// would depend on HashMap iteration order (different per process).
+#[test]
+fn every_style_file_has_exactly_one_default() {
+    let mut bad = Vec::new();
+    for entry in std::fs::read_dir(styles_dir()).unwrap() {
+        let path = entry.unwrap().path();
+        let Some(file) = path.file_name().and_then(|f| f.to_str()) else {
+            continue;
+        };
+        if !file.ends_with(".json") {
+            continue;
+        }
+        let json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let Some(styles) = json["styles"].as_object() else {
+            continue;
+        };
+        let n = styles
+            .values()
+            .filter(|s| s["default"].as_bool() == Some(true))
+            .count();
+        if n != 1 && !styles.contains_key("default") {
+            bad.push(format!("{file}: {n} defaults"));
+        }
+    }
+    assert!(bad.is_empty(), "{bad:?}");
+}
+
+/// Buffer pool: an image rendered after a larger, fully opaque one must not contain
+/// any of its pixels, on the same thread, in both paths, also when `data` is shorter
+/// than width*height.
+#[test]
+fn buffer_pool_never_leaks_a_previous_image() {
+    let st = style(
+        "gradient",
+        vec![stop(0.0, "#FF0000"), stop(10.0, "#0000FF")],
+        None,
+        None,
+    );
+    let pal = st.compute_palette().unwrap();
+    for round in 0..4 {
+        let (w, h) = (300 + round * 7, 300);
+        let full = vec![5.0f32; w * h];
+        let a = apply_style_gradient(&full, w, h, &st);
+        assert!(a.chunks(4).all(|p| p[3] == 255));
+        let ai = apply_style_gradient_indexed(&full, w, h, &pal, &st);
+        assert!(ai.iter().all(|&i| i != 0));
+
+        // all-missing image, same and smaller sizes
+        for (w2, h2) in [(w, h), (256, 256), (64, 64), (w, h / 2)] {
+            let nan = vec![f32::NAN; w2 * h2];
+            let b = apply_style_gradient(&nan, w2, h2, &st);
+            assert_eq!(b.len(), w2 * h2 * 4);
+            assert!(b.iter().all(|&x| x == 0), "stale RGBA pixels at {w2}x{h2}");
+            let bi = apply_style_gradient_indexed(&nan, w2, h2, &pal, &st);
+            assert!(bi.iter().all(|&x| x == 0), "stale indices at {w2}x{h2}");
+
+            // data shorter than the image: the uncovered tail must be transparent
+            let short = vec![5.0f32; w2 * h2 / 3];
+            let c = apply_style_gradient(&short, w2, h2, &st);
+            assert!(
+                c[short.len() * 4..].iter().all(|&x| x == 0),
+                "stale tail RGBA"
+            );
+            let ci = apply_style_gradient_indexed(&short, w2, h2, &pal, &st);
+            assert!(
+                ci[short.len()..].iter().all(|&x| x == 0),
+                "stale tail indices"
+            );
+            // refill opaque so the next iteration starts from a dirty pool
+            let _ = apply_style_gradient(&vec![5.0f32; w2 * h2], w2, h2, &st);
+            let _ = apply_style_gradient_indexed(&vec![5.0f32; w2 * h2], w2, h2, &pal, &st);
+        }
+    }
+}
