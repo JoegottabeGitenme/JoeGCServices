@@ -12,7 +12,7 @@ use axum::{
 };
 use std::collections::HashMap;
 use std::sync::Arc;
-use tracing::{error, info, instrument};
+use tracing::{error, info, instrument, warn};
 
 use super::common::{
     convert_png_to_jpeg, convert_png_to_webp, get_styles_xml_from_file, layers_message,
@@ -23,6 +23,7 @@ use crate::cite;
 use crate::layer_config::LayerConfigRegistry;
 use crate::model_config::ModelDimensionRegistry;
 use crate::public_url::{fill_base_url, public_base_url, BASE_URL_PLACEHOLDER};
+use crate::rendering::pool::{PoolError, RenderPool};
 use crate::state::AppState;
 use crate::wms_checks::{
     check_layer_count, check_styles_count, crs_is_web_mercator, layer_limit, parse_bgcolor,
@@ -875,64 +876,43 @@ async fn wms_get_map(state: Arc<AppState>, params: WmsParams) -> Response {
     // Time the rendering
     let timer = Timer::start();
 
-    // Render layers (single or multiple)
-    let render_result = if layer_names.len() == 1 {
-        // Single layer - use existing function
-        let style = style_names.first().copied().unwrap_or("default");
-        render_weather_data(
-            &state,
-            layer_names[0],
-            style,
-            width,
-            height,
-            bbox,
-            crs,
-            version,
-            &dimensions,
-            transparent,
-            bgcolor,
-        )
-        .await
-    } else {
-        // Multiple layers - render each and composite
-        render_multi_layer(
-            &state,
-            &layer_names,
-            &style_names,
-            width,
-            height,
-            bbox,
-            crs,
-            version,
-            &dimensions,
-            transparent,
-            bgcolor,
-        )
-        .await
+    // Render layers (single or multiple) and encode the requested format on
+    // the render pool (WX-058): resampling, colour mapping, compositing and
+    // PNG / JPEG / WebP encoding are CPU work that must not occupy an async
+    // worker (health checks and cache hits queue behind it), and the pool
+    // bounds how many renders run at once.
+    let job = GetMapJob {
+        layers: layer_names.iter().map(|s| s.to_string()).collect(),
+        styles: style_names.iter().map(|s| s.to_string()).collect(),
+        width,
+        height,
+        bbox: bbox.map(str::to_string),
+        crs: crs.map(str::to_string),
+        version: version.map(str::to_string),
+        dimensions: dimensions.clone(),
+        transparent,
+        bgcolor,
+        format: format.unwrap_or("image/png").to_lowercase(),
+    };
+    let pooled = {
+        let state = state.clone();
+        RenderPool::global()
+            .run(move || async move { job.render(&state).await })
+            .await
+    };
+    let render_result = match pooled {
+        Ok(result) => result,
+        Err(pool_error) => {
+            state.metrics.record_render(timer.elapsed_us(), false).await;
+            warn!(layers = %layers_param, error = ?pool_error, "WMS GetMap not rendered");
+            return render_pool_error_response(&pool_error);
+        }
     };
 
     // Try to render actual data, return error on failure
     match render_result {
-        Ok(png_data) => {
+        Ok((output_data, content_type)) => {
             state.metrics.record_render(timer.elapsed_us(), true).await;
-
-            // Convert to requested format
-            let requested_format = format.unwrap_or("image/png").to_lowercase();
-            let (output_data, content_type) = match requested_format.as_str() {
-                "image/jpeg" => {
-                    match convert_png_to_jpeg(&png_data) {
-                        Ok(jpeg_data) => (jpeg_data, "image/jpeg"),
-                        Err(_) => (png_data, "image/png"), // Fallback to PNG on error
-                    }
-                }
-                "image/webp" => {
-                    match convert_png_to_webp(&png_data) {
-                        Ok(webp_data) => (webp_data, "image/webp"),
-                        Err(_) => (png_data, "image/png"), // Fallback to PNG on error
-                    }
-                }
-                _ => (png_data, "image/png"),
-            };
 
             Response::builder()
                 .status(StatusCode::OK)
@@ -959,6 +939,106 @@ async fn wms_get_map(state: Arc<AppState>, params: WmsParams) -> Response {
             );
             wms_exception(e.code(), &e.message(), e.status_code())
         }
+    }
+}
+
+/// One GetMap render with everything it needs owned, so it can be moved onto
+/// the render pool.
+struct GetMapJob {
+    layers: Vec<String>,
+    styles: Vec<String>,
+    width: u32,
+    height: u32,
+    bbox: Option<String>,
+    crs: Option<String>,
+    version: Option<String>,
+    dimensions: DimensionParams,
+    transparent: bool,
+    bgcolor: Option<[u8; 3]>,
+    /// Requested FORMAT, lower case
+    format: String,
+}
+
+impl GetMapJob {
+    /// Render the layer(s) and encode the requested format.
+    async fn render(&self, state: &Arc<AppState>) -> Result<(Vec<u8>, &'static str), WmsError> {
+        let layers: Vec<&str> = self.layers.iter().map(String::as_str).collect();
+        let styles: Vec<&str> = self.styles.iter().map(String::as_str).collect();
+        let png_data = if layers.len() == 1 {
+            // Single layer
+            let style = styles.first().copied().unwrap_or("default");
+            render_weather_data(
+                state,
+                layers[0],
+                style,
+                self.width,
+                self.height,
+                self.bbox.as_deref(),
+                self.crs.as_deref(),
+                self.version.as_deref(),
+                &self.dimensions,
+                self.transparent,
+                self.bgcolor,
+            )
+            .await?
+        } else {
+            // Multiple layers - render each and composite
+            render_multi_layer(
+                state,
+                &layers,
+                &styles,
+                self.width,
+                self.height,
+                self.bbox.as_deref(),
+                self.crs.as_deref(),
+                self.version.as_deref(),
+                &self.dimensions,
+                self.transparent,
+                self.bgcolor,
+            )
+            .await?
+        };
+        Ok(encode_getmap_output(png_data, &self.format))
+    }
+}
+
+/// Convert a rendered PNG to the requested GetMap format. A failed conversion
+/// falls back to the PNG (with its own content type).
+fn encode_getmap_output(png_data: Vec<u8>, requested_format: &str) -> (Vec<u8>, &'static str) {
+    match requested_format {
+        "image/jpeg" => match convert_png_to_jpeg(&png_data) {
+            Ok(jpeg_data) => (jpeg_data, "image/jpeg"),
+            Err(_) => (png_data, "image/png"),
+        },
+        "image/webp" => match convert_png_to_webp(&png_data) {
+            Ok(webp_data) => (webp_data, "image/webp"),
+            Err(_) => (png_data, "image/png"),
+        },
+        _ => (png_data, "image/png"),
+    }
+}
+
+/// The exception for a GetMap the render pool did not complete: 503 with
+/// `Retry-After` when the pool is saturated (clients back off instead of the
+/// server queueing without bound), 500 when the render panicked.
+fn render_pool_error_response(error: &PoolError) -> Response {
+    match error {
+        PoolError::Busy => {
+            let mut response = wms_exception(
+                "NoApplicableCode",
+                "The server is rendering at capacity. Try again shortly.",
+                StatusCode::SERVICE_UNAVAILABLE,
+            );
+            response
+                .headers_mut()
+                .insert(header::RETRY_AFTER, header::HeaderValue::from_static("1"));
+            response
+        }
+        PoolError::Panicked => wms_exception(
+            "NoApplicableCode",
+            "Rendering failed: the renderer panicked",
+            StatusCode::INTERNAL_SERVER_ERROR,
+        ),
     }
 }
 
@@ -2293,6 +2373,50 @@ fn normalize_bbox(bbox: &wms_common::BoundingBox) -> (f64, f64, f64, f64) {
 
 #[cfg(test)]
 mod tests {
+    /// WX-058: GetMap renders on the render pool; a saturated pool is a 503
+    /// with Retry-After and a render panic is a 500, both as service exceptions.
+    #[tokio::test]
+    async fn getmap_renders_on_the_pool_and_pool_failures_are_exceptions() {
+        use crate::rendering::pool::{PoolError, RenderPool};
+
+        let busy = super::render_pool_error_response(&PoolError::Busy);
+        assert_eq!(busy.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(busy.headers().get(header::RETRY_AFTER).unwrap(), "1");
+        let body = axum::body::to_bytes(busy.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        assert!(String::from_utf8_lossy(&body).contains("ServiceException"));
+        let panicked = super::render_pool_error_response(&PoolError::Panicked);
+        assert_eq!(panicked.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+        // a job run the way wms_get_map runs it is not on the calling thread,
+        // and a pool without capacity refuses instead of queueing
+        let caller = std::thread::current().id();
+        let pool = RenderPool::new(1, 0);
+        let ran_on = pool
+            .run(move || async move { std::thread::current().id() })
+            .await
+            .unwrap();
+        assert_ne!(ran_on, caller);
+
+        // unknown formats and failed conversions keep the PNG
+        let (data, content_type) = super::encode_getmap_output(vec![1, 2, 3], "image/png");
+        assert_eq!(
+            (data.as_slice(), content_type),
+            (&[1u8, 2, 3][..], "image/png")
+        );
+        let (_, content_type) = super::encode_getmap_output(vec![1, 2, 3], "image/jpeg");
+        assert_eq!(content_type, "image/png", "undecodable input falls back");
+
+        // the handler itself goes through the pool
+        let source = include_str!("wms.rs");
+        let handler = &source[source.find("async fn wms_get_map(").unwrap()
+            ..source.find("struct GetMapJob").unwrap()];
+        assert!(handler.contains("RenderPool::global()"));
+        assert!(!handler.contains("render_weather_data("));
+        assert!(!handler.contains("render_multi_layer("));
+    }
+
     use super::*;
 
     #[test]
