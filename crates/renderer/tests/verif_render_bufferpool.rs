@@ -46,6 +46,7 @@ fn rendering_many_tiles_from_inside_rayon_does_not_panic_finding() {
         out_of_range: None,
         legend: None,
         wind: None,
+        color_by_speed: None,
     };
     let data = vec![5.0f32; 512 * 512];
     let pool = rayon::ThreadPoolBuilder::new()

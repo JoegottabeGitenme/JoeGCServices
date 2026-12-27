@@ -64,6 +64,9 @@ pub struct BarbConfig {
     pub spacing: u32,
     /// Color of the barb (hex format, e.g., "#000000")
     pub color: String,
+    /// Colour by speed: `(knots, RGBA)` stops sorted by speed, interpolated linearly
+    /// and clamped at both ends. Empty (the default) = every barb has `color`.
+    pub speed_colors: Vec<(f32, [u8; 4])>,
     /// Speed in knots below which the calm symbol (circle) is drawn instead of a
     /// barb. The conventional value is 2.5 kt: everything that rounds to 0 kt.
     pub calm_threshold_kt: f64,
@@ -75,8 +78,41 @@ impl Default for BarbConfig {
             size: 108,
             spacing: 30,
             color: "#000000".to_string(),
+            speed_colors: Vec::new(),
             calm_threshold_kt: 2.5,
         }
+    }
+}
+
+impl BarbConfig {
+    /// RGBA the barb of a wind of `speed_ms` is drawn with: the speed-dependent
+    /// colour if `speed_colors` is set, else `color` (black if that is not a valid
+    /// hex colour).
+    pub fn color_for_speed(&self, speed_ms: f64) -> [u8; 4] {
+        let stops = &self.speed_colors;
+        if stops.is_empty() {
+            return crate::style::hex_to_rgba(&self.color)
+                .map(|(r, g, b, a)| [r, g, b, a])
+                .unwrap_or([0, 0, 0, 255]);
+        }
+        let kt = (speed_ms * KNOTS_PER_MS) as f32;
+        if !(kt > stops[0].0) {
+            return stops[0].1;
+        }
+        for pair in stops.windows(2) {
+            let ((v0, c0), (v1, c1)) = (pair[0], pair[1]);
+            if kt <= v1 {
+                let t = if v1 > v0 { (kt - v0) / (v1 - v0) } else { 1.0 };
+                let mix = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * t).round() as u8;
+                return [
+                    mix(c0[0], c1[0]),
+                    mix(c0[1], c1[1]),
+                    mix(c0[2], c1[2]),
+                    mix(c0[3], c1[3]),
+                ];
+            }
+        }
+        stops[stops.len() - 1].1
     }
 }
 
@@ -421,6 +457,7 @@ pub fn render_wind_barbs(
                 svg_content,
                 direction_rad,
                 config,
+                config.color_for_speed(speed_ms),
                 false, // no geography on this path: Northern-Hemisphere glyph
             );
         }
@@ -496,6 +533,7 @@ pub fn render_wind_barbs_aligned(
                 svg_content,
                 direction_rad,
                 config,
+                config.color_for_speed(speed_ms),
                 // WMO: feathers on the low-pressure side, i.e. mirrored south of the equator
                 lat < 0.0,
             );
@@ -563,6 +601,7 @@ pub fn render_wind_barbs_from_speed_direction(
                 svg_content,
                 direction_rad,
                 config,
+                config.color_for_speed(speed_ms),
                 false, // no geography on this path: Northern-Hemisphere glyph
             );
         }
@@ -636,6 +675,7 @@ pub fn render_wind_barbs_from_speed_direction_aligned(
                 svg_content,
                 direction_rad,
                 config,
+                config.color_for_speed(speed_ms),
                 // WMO: feathers on the low-pressure side, i.e. mirrored south of the equator
                 lat < 0.0,
             );
@@ -713,6 +753,7 @@ pub fn render_wind_barbs_from_speed_direction_mercator(
                 svg_content,
                 direction_rad,
                 config,
+                config.color_for_speed(speed_ms),
                 // WMO: feathers on the low-pressure side, i.e. mirrored south of the equator
                 lat < 0.0,
             );
@@ -737,6 +778,7 @@ fn render_barb_at_position(
     svg_content: &str,
     direction_rad: f64,
     config: &BarbConfig,
+    color: [u8; 4],
     mirror: bool,
 ) {
     // Parse and render the SVG
@@ -819,10 +861,17 @@ fn render_barb_at_position(
         x,
         y,
         size as usize,
+        color,
     );
 }
 
-/// Composite a rendered barb pixmap onto the main canvas
+/// Composite a rendered barb glyph onto the main canvas in `color`.
+///
+/// The glyph pixmap is used as a COVERAGE MASK (its alpha channel): the assets are
+/// single-colour drawings, and tiny-skia's colour channels are premultiplied, so
+/// reading them as straight colour (as this function used to) darkened every
+/// anti-aliased edge. The canvas is straight (non-premultiplied) RGBA.
+#[allow(clippy::too_many_arguments)]
 fn composite_barb_onto_canvas(
     canvas: &mut [u8],
     canvas_width: usize,
@@ -831,6 +880,7 @@ fn composite_barb_onto_canvas(
     center_x: usize,
     center_y: usize,
     size: usize,
+    color: [u8; 4],
 ) {
     let half_size = (size / 2) as isize;
 
@@ -843,6 +893,7 @@ fn composite_barb_onto_canvas(
     // Use actual pixmap dimensions for correct indexing
     let pixmap_width = pixmap.width() as usize;
     let pixmap_height = pixmap.height() as usize;
+    let src_data = pixmap.data();
 
     // Composite each pixel
     for py in 0..pixmap_height.min(size) {
@@ -860,52 +911,33 @@ fn composite_barb_onto_canvas(
             }
             let (canvas_x, canvas_y) = (canvas_x as usize, canvas_y as usize);
 
-            // Get pixel from source pixmap (RGBA premultiplied)
-            // Use pixmap_width for correct row stride
+            // Coverage of this pixel by the glyph
             let src_idx = (py * pixmap_width + px) * 4;
-            let src_data = pixmap.data();
             if src_idx + 3 >= src_data.len() {
                 continue;
             }
-
-            let src_r = src_data[src_idx];
-            let src_g = src_data[src_idx + 1];
-            let src_b = src_data[src_idx + 2];
-            let src_a = src_data[src_idx + 3];
-
-            // Skip fully transparent pixels
-            if src_a == 0 {
+            let coverage = src_data[src_idx + 3];
+            if coverage == 0 {
                 continue;
             }
 
-            // Get destination pixel
-            let dst_idx = (canvas_y * canvas_width + canvas_x) * 4;
-
-            // Alpha blending (source-over compositing)
-            let dst_r = canvas[dst_idx];
-            let dst_g = canvas[dst_idx + 1];
-            let dst_b = canvas[dst_idx + 2];
-            let dst_a = canvas[dst_idx + 3];
-
-            let src_a_f = src_a as f32 / 255.0;
-            let dst_a_f = dst_a as f32 / 255.0;
-
-            // Premultiply alpha for proper blending
-            let out_a = src_a_f + dst_a_f * (1.0 - src_a_f);
-
-            if out_a > 0.0 {
-                let out_r = ((src_r as f32 * src_a_f + dst_r as f32 * dst_a_f * (1.0 - src_a_f))
-                    / out_a) as u8;
-                let out_g = ((src_g as f32 * src_a_f + dst_g as f32 * dst_a_f * (1.0 - src_a_f))
-                    / out_a) as u8;
-                let out_b = ((src_b as f32 * src_a_f + dst_b as f32 * dst_a_f * (1.0 - src_a_f))
-                    / out_a) as u8;
-
-                canvas[dst_idx] = out_r;
-                canvas[dst_idx + 1] = out_g;
-                canvas[dst_idx + 2] = out_b;
-                canvas[dst_idx + 3] = (out_a * 255.0) as u8;
+            // Straight-alpha source: the barb colour at (coverage x colour alpha)
+            let src_a = (coverage as f32 / 255.0) * (color[3] as f32 / 255.0);
+            if src_a <= 0.0 {
+                continue;
             }
+
+            // Source-over onto the straight-alpha canvas
+            let dst_idx = (canvas_y * canvas_width + canvas_x) * 4;
+            let dst_a = canvas[dst_idx + 3] as f32 / 255.0;
+            let out_a = src_a + dst_a * (1.0 - src_a);
+            for c in 0..3 {
+                let blended = (color[c] as f32 * src_a
+                    + canvas[dst_idx + c] as f32 * dst_a * (1.0 - src_a))
+                    / out_a;
+                canvas[dst_idx + c] = blended.round().clamp(0.0, 255.0) as u8;
+            }
+            canvas[dst_idx + 3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
         }
     }
 }

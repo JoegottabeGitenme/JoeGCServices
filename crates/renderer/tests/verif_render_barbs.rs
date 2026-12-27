@@ -409,3 +409,72 @@ fn southern_hemisphere_feathers_are_on_the_right_looking_downwind() {
         "mirror image expected: {ns:.2} vs {ss:.2}"
     );
 }
+
+/// WX-012: `wind.color` is the colour the barbs are drawn in (it was ignored: the glyph
+/// was always the asset's own dark slate), anti-aliased edges keep that colour (the
+/// premultiplied glyph used to be composited as straight alpha), and `color_by_speed`
+/// from the shipped `wind_barbs.json:colored` style colours barbs by speed.
+#[test]
+fn barbs_are_drawn_in_the_style_colour_and_by_speed() {
+    let n = 200usize;
+    let draw = |cfg: &BarbConfig, speed_ms: f32| {
+        render_wind_barbs(&vec![0.0; n * n], &vec![-speed_ms; n * n], n, n, cfg)
+    };
+    let colours = |px: &[u8]| -> std::collections::BTreeSet<[u8; 3]> {
+        px.chunks(4)
+            .filter(|p| p[3] > 0)
+            .map(|p| [p[0], p[1], p[2]])
+            .collect()
+    };
+    let cfg = BarbConfig {
+        size: 108,
+        spacing: n as u32,
+        color: "#FF8000".to_string(),
+        ..Default::default()
+    };
+    let px = draw(&cfg, 13.0);
+    assert!(
+        px.chunks(4).any(|p| p[3] > 0 && p[3] < 255),
+        "has soft edges"
+    );
+    assert_eq!(
+        colours(&px).into_iter().collect::<Vec<_>>(),
+        vec![[255, 128, 0]],
+        "every drawn pixel, soft edges included, has the style colour"
+    );
+
+    let path = format!(
+        "{}/../../config/styles/wind_barbs.json",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let styles = renderer::style::StyleConfig::from_file(&path).unwrap();
+    let mut colored = styles.get_style("colored").unwrap().get_barb_config();
+    colored.size = 108;
+    colored.spacing = n as u32;
+    assert!(!colored.speed_colors.is_empty());
+    let kt = |k: f32| k / 1.943_844_5;
+    // stops: 10 kt #00C000, 50 kt #FF4040, 100 kt #C00000
+    assert_eq!(
+        colours(&draw(&colored, kt(10.0)))
+            .into_iter()
+            .collect::<Vec<_>>(),
+        vec![[0, 192, 0]]
+    );
+    assert_eq!(
+        colours(&draw(&colored, kt(50.0)))
+            .into_iter()
+            .collect::<Vec<_>>(),
+        vec![[255, 64, 64]]
+    );
+    assert_eq!(
+        colours(&draw(&colored, kt(150.0)))
+            .into_iter()
+            .collect::<Vec<_>>(),
+        vec![[192, 0, 0]]
+    );
+    // the standard style has one colour and the configured calm threshold
+    let standard = styles.get_style("standard").unwrap().get_barb_config();
+    assert!(standard.speed_colors.is_empty());
+    assert_eq!(standard.calm_threshold_kt, 2.5);
+    assert_eq!(standard.color_for_speed(30.0), [0, 0, 0, 255]);
+}

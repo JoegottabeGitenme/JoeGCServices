@@ -49,6 +49,7 @@ fn style(
         out_of_range: oor.map(str::to_string),
         legend: None,
         wind: None,
+        color_by_speed: None,
     }
 }
 
@@ -527,4 +528,151 @@ fn generate_levels_is_bounded_for_huge_and_non_finite_ranges() {
         style(0.25).generate_levels(-0.6, 0.6),
         vec![-0.5, -0.25, 0.0, 0.25, 0.5]
     );
+}
+
+/// WX-012: discrete bands in BOTH paths: every value takes the colour of the highest
+/// threshold that is not above it, and both paths agree everywhere.
+#[test]
+fn filled_contour_bands_agree_in_both_paths() {
+    let st = style(
+        "filled_contour",
+        vec![
+            stop(0.0, "#FF0000"),
+            stop(10.0, "#0000FF"),
+            stop(20.0, "#00FF00"),
+        ],
+        None,
+        None,
+    );
+    let (red, blue, green) = ([255, 0, 0, 255], [0, 0, 255, 255], [0, 255, 0, 255]);
+    for (v, want) in [
+        (-5.0f32, red),
+        (0.0, red),
+        (5.0, red),
+        (9.99, red),
+        (10.0, blue),
+        (10.01, blue),
+        (19.9, blue),
+        (20.0, green),
+        (25.0, green),
+    ] {
+        assert_eq!(rgba(&st, v), want, "rgba path, value {v}");
+        assert_eq!(indexed(&st, v), want, "indexed path, value {v}");
+    }
+    // a gradient with the same stops still blends
+    let mut grad = st.clone();
+    grad.style_type = "gradient".into();
+    assert_eq!(rgba(&grad, 5.0), [127, 0, 127, 255]);
+    // ... unless it asks for step interpolation
+    grad.interpolation = Some("step".into());
+    assert_eq!(rgba(&grad, 5.0), red);
+    assert_eq!(indexed(&grad, 5.0), red);
+}
+
+/// WX-012: the shipped filled_contour styles (radar reflectivity etc.) serve only
+/// colours that are stops of the style, never a blend.
+#[test]
+fn shipped_filled_contour_styles_serve_only_stop_colours() {
+    let mut checked = 0;
+    for entry in std::fs::read_dir(styles_dir()).unwrap() {
+        let path = entry.unwrap().path();
+        let Some(file) = path.file_name().and_then(|f| f.to_str()) else {
+            continue;
+        };
+        if !file.ends_with(".json") || file.starts_with("schema") {
+            continue;
+        }
+        let Ok(cfg) = StyleConfig::from_file(path.to_str().unwrap()) else {
+            continue;
+        };
+        for (name, st) in &cfg.styles {
+            if st.style_type != "filled_contour" || st.stops.len() < 2 {
+                continue;
+            }
+            let mut values: Vec<f32> = st.stops.iter().map(|s| s.value).collect();
+            values.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let colours: Vec<[u8; 4]> = st
+                .stops
+                .iter()
+                .map(|s| {
+                    let (r, g, b, a) = renderer::style::hex_to_rgba(&s.color).unwrap();
+                    [r, g, b, a]
+                })
+                .collect();
+            let mut st = st.clone();
+            st.transform = None; // feed display-unit values directly
+            for w in values.windows(2) {
+                for f in [0.25f32, 0.5, 0.75] {
+                    let v = w[0] + (w[1] - w[0]) * f;
+                    for got in [rgba(&st, v), indexed(&st, v)] {
+                        assert!(
+                            got[3] == 0 || colours.contains(&got),
+                            "{file}:{name} value {v} is drawn {got:?}, which is not a stop colour"
+                        );
+                    }
+                }
+            }
+            checked += 1;
+        }
+    }
+    assert!(checked >= 4, "only {checked} filled_contour styles found");
+}
+
+/// WX-012: `out_of_range: "wrap"` folds a cyclic quantity into the range, "extend"
+/// is "clamp", and values the renderer does not implement are rejected at load time
+/// instead of being silently ignored.
+#[test]
+fn out_of_range_wrap_and_load_time_validation() {
+    let st = style(
+        "gradient",
+        vec![stop(0.0, "#000000"), stop(360.0, "#FFFFFF")],
+        Some((0.0, 360.0)),
+        Some("wrap"),
+    );
+    for path in [rgba, indexed] {
+        assert_eq!(path(&st, 450.0), path(&st, 90.0));
+        assert_eq!(path(&st, -90.0), path(&st, 270.0));
+        assert_ne!(path(&st, 450.0), path(&st, 360.0), "wrap must not clamp");
+    }
+    let mut ext = st.clone();
+    ext.out_of_range = Some("extend".into());
+    assert_eq!(rgba(&ext, 450.0), [255, 255, 255, 255]);
+
+    let json = |extra: &str| {
+        format!(
+            r##"{{"version":"1.0","styles":{{"s":{{"name":"s","type":"gradient",
+                "stops":[{{"value":0,"color":"#000000"}},{{"value":1,"color":"#FFFFFF"}}]{extra}}}}}}}"##
+        )
+    };
+    assert!(StyleConfig::from_json(&json("")).is_ok());
+    assert!(StyleConfig::from_json(&json(r#","out_of_range":"extend""#)).is_ok());
+    assert!(StyleConfig::from_json(&json(r#","interpolation":"step""#)).is_ok());
+    let e = StyleConfig::from_json(&json(r#","out_of_range":"mirror""#)).unwrap_err();
+    assert!(e.to_string().contains("out_of_range"), "{e}");
+    let e = StyleConfig::from_json(&json(r#","interpolation":"cubic""#)).unwrap_err();
+    assert!(e.to_string().contains("interpolation"), "{e}");
+    let e = StyleConfig::from_json(&json(r#","wind":{"direction_from":false}"#)).unwrap_err();
+    assert!(e.to_string().contains("direction_from"), "{e}");
+}
+
+/// WX-012: every shipped style file still loads under the load-time validation.
+#[test]
+fn every_shipped_style_file_passes_validation() {
+    let mut n = 0;
+    for entry in std::fs::read_dir(styles_dir()).unwrap() {
+        let path = entry.unwrap().path();
+        let Some(file) = path.file_name().and_then(|f| f.to_str()) else {
+            continue;
+        };
+        if !file.ends_with(".json") || file.starts_with("schema") {
+            continue;
+        }
+        let text = std::fs::read_to_string(&path).unwrap();
+        // contour-only files are loaded through ContourStyle, not StyleConfig
+        if let Ok(cfg) = serde_json::from_str::<StyleConfig>(&text) {
+            cfg.validate().unwrap_or_else(|e| panic!("{file}: {e}"));
+            n += 1;
+        }
+    }
+    assert!(n > 20, "{n} style files validated");
 }
