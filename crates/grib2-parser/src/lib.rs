@@ -66,6 +66,17 @@ use thiserror::Error;
 /// Result type for GRIB2 parser operations.
 pub type Grib2Result<T> = Result<T, Grib2Error>;
 
+const NOT_A_GRIB_MESSAGE: &str = "bytes that are not a GRIB message";
+
+impl Grib2Error {
+    /// The error [`Grib2Reader::next_message`] gives for bytes after the last message that
+    /// hold no `GRIB` at all (a bulletin trailer, junk). No field is lost with them: a
+    /// truncated or damaged MESSAGE still starts with `GRIB` and is a different error.
+    pub fn is_trailing_non_grib(&self) -> bool {
+        matches!(self, Grib2Error::ParseError { reason, .. } if reason.ends_with(NOT_A_GRIB_MESSAGE))
+    }
+}
+
 /// Error types for GRIB2 parsing.
 #[derive(Error, Debug)]
 pub enum Grib2Error {
@@ -467,7 +478,7 @@ impl Grib2Reader {
             }
             return Err(Grib2Error::ParseError {
                 offset: from,
-                reason: format!("{} bytes that are not a GRIB message", rest.len()),
+                reason: format!("{} {}", rest.len(), NOT_A_GRIB_MESSAGE),
             });
         };
         let message_offset = from + skip;

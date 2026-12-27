@@ -67,6 +67,7 @@ pub async fn ingest_grib2(
         info!(reference_time = %reference_time, "Extracted reference time");
     }
     let chosen_by_ordinal = plan.chosen;
+    let plan_unreadable = plan.unreadable;
     // Grid-relative U/V (HRRR) are rotated to earth-relative in pairs before they are stored
     let mut wind_stage = WindStage::new(plan.wind);
     // Pass 2: decode and store the chosen messages
@@ -78,7 +79,8 @@ pub async fn ingest_grib2(
     let mut registered_param_names: HashSet<String> = HashSet::new();
     let mut ordinal = 0usize;
 
-    while let Some(message) = next_readable(&mut reader, file_path) {
+    let mut seen_unreadable = Vec::new();
+    while let Some(message) = next_readable(&mut reader, file_path, &mut seen_unreadable) {
         let this = ordinal;
         ordinal += 1;
         // The fields this message completes: itself, or (second half of a wind pair) both
@@ -463,6 +465,12 @@ pub async fn ingest_grib2(
         "GRIB2 ingestion complete"
     );
 
+    // A truncated or corrupt file: everything readable was stored above, but the file is
+    // reported as failed so that it is retried / downloaded again (see `damage_error`).
+    if let Some(error) = damage_error(file_path, &plan_unreadable, datasets_registered) {
+        return Err(error);
+    }
+
     Ok(IngestionResult {
         datasets_registered,
         model,
@@ -505,9 +513,49 @@ pub(crate) fn row_origin_of(scanning_mode: u8) -> RowOrigin {
     }
 }
 
+/// One stretch of a file the reader could not make a message of.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Unreadable {
+    /// Reader position after the stretch was passed over.
+    pub position: usize,
+    pub reason: String,
+    /// `true` when a MESSAGE was lost (it started with `GRIB` and could not be read:
+    /// truncated download, damaged sections). `false` for bytes after the last message that
+    /// are no GRIB message at all (a trailer), with which no field is lost.
+    pub lost_message: bool,
+}
+
+/// The error an ingest of a damaged file ends with (WX-128), `None` for an intact one.
+///
+/// How this fits with WX-117: an unreadable message does NOT end the ingest. The reader
+/// resynchronises on the next `GRIB` and every readable, configured message of the file is
+/// stored and registered as usual. But the file as a whole is then reported as FAILED, so
+/// the ingester answers non-2xx and the downloader keeps the source file, retries it and
+/// finally deletes it together with its `completed` record, which lets it be downloaded
+/// again. Returning `Ok` instead (the old behaviour) made the downloader delete a truncated
+/// download and never fetch the missing fields. Re-ingesting the readable part on a retry is
+/// harmless: registration upserts.
+///
+/// Trailing bytes that contain no `GRIB` are not damage in this sense.
+pub fn damage_error(
+    file_path: &str,
+    unreadable: &[Unreadable],
+    datasets_stored: usize,
+) -> Option<IngestionError> {
+    let lost: Vec<&Unreadable> = unreadable.iter().filter(|u| u.lost_message).collect();
+    let first = lost.first()?;
+    Some(IngestionError::Grib2Parse(format!(
+        "{file_path}: {} unreadable message(s), first before byte {}: {} \
+         (truncated or corrupt file; the {datasets_stored} readable dataset(s) were stored)",
+        lost.len(),
+        first.position,
+        first.reason,
+    )))
+}
+
 /// The next field of the file that can be read, or `None` at the end.
 ///
-/// An unreadable message (damaged, truncated, not GRIB2) is logged with its offset and
+/// An unreadable message (damaged, truncated, not GRIB2) is recorded in `unreadable` and
 /// passed over: the reader resynchronises on the next `GRIB`, so one bad message does not
 /// silently end the file. Both passes over a file (planning and ingesting) use this, so
 /// their message ordinals agree. `file_path` is empty in the planning pass, which leaves the
@@ -515,19 +563,27 @@ pub(crate) fn row_origin_of(scanning_mode: u8) -> RowOrigin {
 fn next_readable(
     reader: &mut grib2_parser::Grib2Reader,
     file_path: &str,
+    unreadable: &mut Vec<Unreadable>,
 ) -> Option<grib2_parser::Grib2Message> {
     loop {
         match reader.next_message() {
             Ok(message) => return message,
             Err(e) => {
+                let lost_message = !e.is_trailing_non_grib();
                 if !file_path.is_empty() {
                     warn!(
                         file = %file_path,
                         position = reader.position(),
                         error = %e,
+                        lost_message,
                         "Unreadable GRIB2 message skipped"
                     );
                 }
+                unreadable.push(Unreadable {
+                    position: reader.position(),
+                    reason: e.to_string(),
+                    lost_message,
+                });
             }
         }
     }
@@ -558,6 +614,8 @@ pub struct MessagePlan {
     /// Grid-relative vector components that are rotated to earth-relative in pairs before
     /// they are stored (see [`crate::wind`]).
     pub wind: WindPairs,
+    /// Stretches of the file that could not be read as a message (see [`damage_error`]).
+    pub unreadable: Vec<Unreadable>,
 }
 
 /// Decide which message of a file becomes which dataset.
@@ -586,7 +644,8 @@ pub fn plan_messages(
 
     let mut reader = grib2_parser::Grib2Reader::new(data, tables);
     let mut ordinal = 0usize;
-    while let Some(message) = next_readable(&mut reader, "") {
+    let mut unreadable = Vec::new();
+    while let Some(message) = next_readable(&mut reader, "", &mut unreadable) {
         let this = ordinal;
         ordinal += 1;
         if reference_time.is_none() {
@@ -653,6 +712,7 @@ pub fn plan_messages(
         chosen,
         reference_time,
         wind,
+        unreadable,
     }
 }
 
