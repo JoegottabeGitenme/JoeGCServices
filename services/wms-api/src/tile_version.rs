@@ -196,16 +196,14 @@ impl LatestVersion {
     }
 }
 
-/// Identifies the dataset a latest request resolves to: run, forecast hour and
-/// minute. Contains no `:` or glob characters, so it is safe inside both the
+/// Identifies the dataset a latest request resolves to: run, forecast hour,
+/// minute and (WX-141) the ingest that produced it, so re-ingesting the same
+/// run and hour - corrected or re-downloaded data upserts the same catalog
+/// row - is a new token and the tiles of the replaced data are not read again.
+/// Contains no `:` or glob characters, so it is safe inside both the
 /// `:`-separated L1 key and a Redis key.
 pub fn version_token(entry: &CatalogEntry) -> String {
-    format!(
-        "r{}f{}m{}",
-        entry.reference_time.timestamp(),
-        entry.forecast_hour,
-        entry.forecast_minute
-    )
+    entry.version_token()
 }
 
 /// The dimension part of a tile cache key.
@@ -1083,6 +1081,39 @@ mod tests {
 
     fn at(secs: i64) -> DateTime<Utc> {
         Utc.timestamp_opt(secs, 0).unwrap()
+    }
+
+    /// WX-141: the same run / hour / minute ingested again is another token,
+    /// and with it another tile key.
+    #[test]
+    fn re_ingesting_a_dataset_changes_the_token_and_the_tile_keys() {
+        let ingested = |at_secs: i64| {
+            let mut e = entry(at(1_700_000_000), 6, 0);
+            e.zarr_metadata = Some(serde_json::json!({ "ingested_at": at_secs }));
+            e
+        };
+        let first = ingested(1_700_003_600);
+        let again = ingested(1_700_090_000);
+        assert_eq!(first.ingest_revision(), Some(1_700_003_600));
+        assert_ne!(version_token(&first), version_token(&again));
+        assert_eq!(
+            version_token(&first),
+            version_token(&ingested(1_700_003_600))
+        );
+        // rows from before the stamp keep the old token shape
+        assert_eq!(
+            version_token(&entry(at(1_700_000_000), 6, 0)),
+            "r1700000000f6m0"
+        );
+        assert!(version_token(&first).starts_with("r1700000000f6m0i"));
+        assert!(!version_token(&first).contains([':', '*', '?', '[']));
+
+        let plan = |e: &CatalogEntry| {
+            dims(false)
+                .cache_plan(Some(&LatestVersion::from_entry(e)))
+                .dimension_suffix
+        };
+        assert_ne!(plan(&first), plan(&again));
     }
 
     fn version(secs: i64, hour: u32) -> LatestVersion {
