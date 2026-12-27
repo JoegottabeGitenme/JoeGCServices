@@ -232,9 +232,14 @@ impl ModelRunner {
         let model_id = self.model.model.id.clone();
         let max_concurrent = self.permit.max_concurrent();
 
-        // Build parameter filters for selective download if enabled
+        // Build parameter filters for selective download if enabled. They carry the idx name,
+        // accumulation window and product kind of each configured parameter, so exactly the
+        // messages the ingester will keep are fetched (WX-110).
         let param_filters: Option<Vec<ParamFilter>> = if self.model.source.use_index_file {
-            let filters = self.model.build_param_filters();
+            let filters = self
+                .model
+                .build_idx_filters()
+                .context("building selective-download filters")?;
             if filters.is_empty() {
                 warn!(
                     model = %model_id,
@@ -247,12 +252,7 @@ impl ModelRunner {
                     filter_count = filters.len(),
                     "Selective download enabled"
                 );
-                Some(
-                    filters
-                        .into_iter()
-                        .map(|(p, l)| ParamFilter::new(p, l))
-                        .collect(),
-                )
+                Some(filters)
             }
         } else {
             None

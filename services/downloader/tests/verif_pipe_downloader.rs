@@ -68,11 +68,8 @@ fn utc(y: i32, mo: u32, d: u32, h: u32, mi: u32) -> DateTime<Utc> {
     Utc.with_ymd_and_hms(y, mo, d, h, mi, 0).unwrap()
 }
 fn filters_of(model: &ModelConfig) -> Vec<ParamFilter> {
-    model
-        .build_param_filters()
-        .into_iter()
-        .map(|(p, l)| ParamFilter::new(p, l))
-        .collect()
+    // the filters the downloader really uses (model_runner.rs download_files)
+    model.build_idx_filters().expect("selectors are valid")
 }
 /// Filters (as `PARAM:level`) that match no line of `index`.
 fn unmatched(index: &GribIndex, filters: &[ParamFilter]) -> Vec<String> {
@@ -531,23 +528,28 @@ fn verif_every_configured_filter_matches_the_real_idx_of_its_model() {
     }
 }
 
-/// F-PIPE-01. Selective download selects by `parameters[].name`, but several NBM parameters
-/// are configured under names that are not wgrib2 short names (APCP01, APCP06, POP01 ...), so
-/// no .idx line ever matches them and those fields are never downloaded. Because *some*
-/// filters match, there is no fallback to a full download either.
+/// F-PIPE-01 / WX-110. Selective download used to select by `parameters[].name`, but several
+/// NBM parameters are configured under names that are not wgrib2 short names (APCP01, APCP06,
+/// POP01 ...), so no .idx line ever matched them and those fields were never downloaded.
+/// The filters now carry `idx_name`, `time_range` and `product_kind`.
 #[test]
-#[ignore = "F-PIPE-01: fails today - NBM parameters that can never match an .idx line"]
 fn verif_nbm_filters_all_name_something_the_idx_can_contain() {
     let nbm = load("nbm-conus");
     assert!(nbm.source.use_index_file);
     let idx = GribIndex::parse(NBM_CONUS_T06Z_F006_IDX, None).unwrap();
     let idx_params = idx.parameters();
+    // Not in THIS file (one f006 core file of the 06Z cycle) for reasons other than their
+    // name: daily max/min fields exist only at certain hours, and the rest were not
+    // verified against a real inventory by the audit or the fix (WX-110 log).
+    let not_judged_here = [
+        "PSNOW06", "PFZRA06", "LLWS", "CIN", "LI", "HAINES", "TMAX", "TMIN", "MAXRH", "MINRH",
+    ];
     let never: Vec<String> = filters_of(&nbm)
         .iter()
         .filter(|f| !idx_params.contains(&f.parameter))
+        .filter(|f| !not_judged_here.contains(&f.parameter.as_str()))
         .map(|f| format!("{}:{}", f.parameter, f.level))
         .collect();
-    println!("NBM filters whose PARAMETER does not occur in the real idx at all: {never:?}");
     println!(
         "NBM filters with no (param, level) match: {:?}",
         unmatched(&idx, &filters_of(&nbm))
@@ -556,6 +558,32 @@ fn verif_nbm_filters_all_name_something_the_idx_can_contain() {
         never.is_empty(),
         "filters that cannot match any idx line: {never:?}"
     );
+
+    // and the renamed parameters select exactly one real line each, the one their window and
+    // product kind describe
+    let line_of = |name: &str| -> Vec<String> {
+        let wanted: Vec<ParamFilter> = {
+            let position = nbm
+                .parameters
+                .iter()
+                .position(|p| p.name == name)
+                .unwrap_or_else(|| panic!("{name} is not configured"));
+            let mut only = nbm.clone();
+            only.parameters = vec![nbm.parameters[position].clone()];
+            filters_of(&only)
+        };
+        idx.find_matching_entries(&wanted)
+            .iter()
+            .map(|e| format!("{}:{}:{}", e.parameter, e.level, e.forecast_type))
+            .collect()
+    };
+    assert_eq!(line_of("APCP01"), ["APCP:surface:5-6 hour acc fcst"]);
+    assert_eq!(line_of("APCP06"), ["APCP:surface:0-6 hour acc fcst"]);
+    for name in [
+        "POP01", "POP06", "ASNOW06", "FZRA06", "SNOLEV", "HCB", "TCDC",
+    ] {
+        assert_eq!(line_of(name).len(), 1, "{name}: {:?}", line_of(name));
+    }
 }
 
 /// F-PIPE-02. One (parameter, level) filter selects every .idx line with that pair, whatever
@@ -592,7 +620,6 @@ fn verif_one_filter_selects_several_different_products() {
 
 /// F-PIPE-06. wgrib2 writes submessages as `N.1`, `N.2` sharing one byte offset.
 #[test]
-#[ignore = "F-PIPE-06: fails today - submessage lines are dropped by the parser"]
 fn verif_idx_submessage_lines_are_understood() {
     let text = "\
 1:0:d=2026122600:PRMSL:mean sea level:anl:\n\

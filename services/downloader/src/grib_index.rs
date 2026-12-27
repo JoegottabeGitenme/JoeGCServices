@@ -274,7 +274,6 @@ impl IdxProduct {
 /// Which product of a parameter a filter wants (`product_kind:` in the model config).
 /// Mirrors `ingestion::tables::ProductSelector`.
 #[derive(Debug, Clone, Copy, PartialEq)]
-#[allow(dead_code)] // constructed by ParamFilter::for_parameter, which config.rs is to call
 pub enum ProductSelector {
     /// Every line with the right parameter and level, whatever its product words (the
     /// behaviour of a plain [`ParamFilter::new`]).
@@ -322,7 +321,6 @@ impl ProductSelector {
     }
 
     /// Parse the model config's `product_kind:` mapping (same rules as the ingester).
-    #[allow(dead_code)] // constructed by ParamFilter::for_parameter, which config.rs is to call
     pub fn from_yaml(value: &serde_yaml::Value) -> Result<Self> {
         let kind = value
             .get("type")
@@ -352,7 +350,6 @@ impl ProductSelector {
 
 /// Which window a filter wants. Mirrors `ingestion::tables::WindowSelector`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)] // constructed by ParamFilter::for_parameter, which config.rs is to call
 pub enum WindowSelector {
     /// `hours: N`: a window exactly N hours long.
     Hours(u32),
@@ -402,7 +399,6 @@ impl TimeRangeSelector {
     }
 
     /// Parse the model config's `time_range:` mapping (same rules as the ingester).
-    #[allow(dead_code)] // constructed by ParamFilter::for_parameter, which config.rs is to call
     pub fn from_yaml(value: &serde_yaml::Value) -> Result<Self> {
         let kind = value
             .get("type")
@@ -469,6 +465,7 @@ pub struct ParamFilter {
 
 impl ParamFilter {
     /// Create a new parameter filter that matches on parameter and level only.
+    #[cfg_attr(not(test), allow(dead_code))] // production filters come from `for_parameter`
     pub fn new(parameter: impl Into<String>, level: impl Into<String>) -> Self {
         Self {
             parameter: parameter.into(),
@@ -489,7 +486,6 @@ impl ParamFilter {
     ///
     /// The result selects, per valid time, the ONE line the ingester keeps (see
     /// [`GribIndex::find_matching_entries`]).
-    #[allow(dead_code)] // until config.rs builds its filters with it (WX-110 wave2 note)
     pub fn for_parameter(
         name: &str,
         idx_name: Option<&str>,
