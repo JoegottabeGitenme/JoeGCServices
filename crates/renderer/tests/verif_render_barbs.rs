@@ -363,3 +363,49 @@ fn station_on_a_shared_horizontal_edge_belongs_to_exactly_one_box() {
     assert_eq!(lower.len(), 4, "{lower:?}");
     assert!(lower.iter().any(|&(_, y)| y == 0));
 }
+
+/// WX-016: south of the equator the feathers sit on the other side of the staff, the
+/// staff itself still points into the wind; north of it nothing changes.
+#[test]
+fn southern_hemisphere_feathers_are_on_the_right_looking_downwind() {
+    let n = 256usize;
+    let cfg = BarbConfig {
+        size: 108,
+        spacing: 256, // 10 degrees: one station per box
+        color: "#000000".to_string(),
+        ..Default::default()
+    };
+    let u = vec![0.0f32; n * n];
+    let v = vec![-13.0f32; n * n]; // 25 kt from the north
+                                   // feather-side offset (x east) of the ink above the station at (sx, sy)
+    let side = |px: &[u8], sx: f64, sy: f64| {
+        let (mut m, mut w) = (0.0, 0.0);
+        for y in 0..n {
+            for x in 0..n {
+                let a = px[(y * n + x) * 4 + 3] as f64;
+                if a > 0.0 && (y as f64) < sy - 8.0 {
+                    m += a * (x as f64 + 0.5 - sx);
+                    w += a;
+                }
+            }
+        }
+        assert!(w > 0.0, "nothing drawn above the station");
+        m / w
+    };
+    // stations at (lon 10, lat 20) and (lon 10, lat -20): pixel (128, 128) of each box
+    let north = render_wind_barbs_aligned(&u, &v, n, n, [5.0, 15.0, 15.0, 25.0], &cfg);
+    let south = render_wind_barbs_aligned(&u, &v, n, n, [5.0, -25.0, 15.0, -15.0], &cfg);
+    let (ns, ss) = (side(&north, 128.0, 128.0), side(&south, 128.0, 128.0));
+    assert!(
+        ns > 0.3,
+        "NH feathers east of a north-pointing staff, got {ns:.2}"
+    );
+    assert!(
+        ss < -0.3,
+        "SH feathers west of a north-pointing staff, got {ss:.2}"
+    );
+    assert!(
+        (ns + ss).abs() < 0.6,
+        "mirror image expected: {ns:.2} vs {ss:.2}"
+    );
+}

@@ -230,6 +230,20 @@ pub fn calculate_barb_positions_geographic(
     bbox: [f32; 4],
     spacing_degrees: f32,
 ) -> Vec<(usize, usize)> {
+    barb_stations_geographic(width, height, bbox, spacing_degrees)
+        .into_iter()
+        .map(|(x, y, _lat)| (x, y))
+        .collect()
+}
+
+/// [`calculate_barb_positions_geographic`] with the latitude of each station
+/// (needed for the hemisphere rule: feathers flip south of the equator).
+fn barb_stations_geographic(
+    width: usize,
+    height: usize,
+    bbox: [f32; 4],
+    spacing_degrees: f32,
+) -> Vec<(usize, usize, f32)> {
     let mut positions = Vec::new();
 
     let [min_lon, min_lat, max_lon, max_lat] = bbox;
@@ -259,7 +273,7 @@ pub fn calculate_barb_positions_geographic(
 
                 // Ensure within bounds
                 if x < width && y < height {
-                    positions.push((x, y));
+                    positions.push((x, y, lat));
                 }
             }
             lon += spacing_degrees;
@@ -287,6 +301,20 @@ pub fn calculate_barb_positions_mercator(
     bbox: [f32; 4],
     spacing_degrees: f32,
 ) -> Vec<(usize, usize)> {
+    barb_stations_mercator(width, height, bbox, spacing_degrees)
+        .into_iter()
+        .map(|(x, y, _lat)| (x, y))
+        .collect()
+}
+
+/// [`calculate_barb_positions_mercator`] with the latitude of each station
+/// (needed for the hemisphere rule: feathers flip south of the equator).
+fn barb_stations_mercator(
+    width: usize,
+    height: usize,
+    bbox: [f32; 4],
+    spacing_degrees: f32,
+) -> Vec<(usize, usize, f32)> {
     let mut positions = Vec::new();
 
     let [min_lon, min_lat, max_lon, max_lat] = bbox;
@@ -321,7 +349,7 @@ pub fn calculate_barb_positions_mercator(
 
                 // Ensure within bounds
                 if x < width && y < height {
-                    positions.push((x, y));
+                    positions.push((x, y, lat));
                 }
             }
             lon += spacing_degrees;
@@ -393,6 +421,7 @@ pub fn render_wind_barbs(
                 svg_content,
                 direction_rad,
                 config,
+                false, // no geography on this path: Northern-Hemisphere glyph
             );
         }
     }
@@ -434,10 +463,10 @@ pub fn render_wind_barbs_aligned(
     let spacing_degrees = degrees_per_pixel * config.spacing as f32;
 
     // Calculate barb positions using global geographic grid
-    let positions = calculate_barb_positions_geographic(width, height, bbox, spacing_degrees);
+    let positions = barb_stations_geographic(width, height, bbox, spacing_degrees);
 
     // Render barb at each position
-    for (x, y) in positions {
+    for (x, y, lat) in positions {
         // Get index in the data grid
         let idx = y * width + x;
         if idx >= u_data.len() || idx >= v_data.len() {
@@ -467,6 +496,8 @@ pub fn render_wind_barbs_aligned(
                 svg_content,
                 direction_rad,
                 config,
+                // WMO: feathers on the low-pressure side, i.e. mirrored south of the equator
+                lat < 0.0,
             );
         }
     }
@@ -532,6 +563,7 @@ pub fn render_wind_barbs_from_speed_direction(
                 svg_content,
                 direction_rad,
                 config,
+                false, // no geography on this path: Northern-Hemisphere glyph
             );
         }
     }
@@ -568,10 +600,10 @@ pub fn render_wind_barbs_from_speed_direction_aligned(
     let spacing_degrees = degrees_per_pixel * config.spacing as f32;
 
     // Calculate barb positions using global geographic grid
-    let positions = calculate_barb_positions_geographic(width, height, bbox, spacing_degrees);
+    let positions = barb_stations_geographic(width, height, bbox, spacing_degrees);
 
     // Render barb at each position
-    for (x, y) in positions {
+    for (x, y, lat) in positions {
         // Get index in the data grid
         let idx = y * width + x;
         if idx >= speed_data.len() || idx >= direction_data.len() {
@@ -604,6 +636,8 @@ pub fn render_wind_barbs_from_speed_direction_aligned(
                 svg_content,
                 direction_rad,
                 config,
+                // WMO: feathers on the low-pressure side, i.e. mirrored south of the equator
+                lat < 0.0,
             );
         }
     }
@@ -643,10 +677,10 @@ pub fn render_wind_barbs_from_speed_direction_mercator(
     let spacing_degrees = degrees_per_pixel * config.spacing as f32;
 
     // Calculate barb positions using Mercator-aware positioning
-    let positions = calculate_barb_positions_mercator(width, height, bbox, spacing_degrees);
+    let positions = barb_stations_mercator(width, height, bbox, spacing_degrees);
 
     // Render barb at each position
-    for (x, y) in positions {
+    for (x, y, lat) in positions {
         // Get index in the data grid
         let idx = y * width + x;
         if idx >= speed_data.len() || idx >= direction_data.len() {
@@ -679,6 +713,8 @@ pub fn render_wind_barbs_from_speed_direction_mercator(
                 svg_content,
                 direction_rad,
                 config,
+                // WMO: feathers on the low-pressure side, i.e. mirrored south of the equator
+                lat < 0.0,
             );
         }
     }
@@ -686,7 +722,12 @@ pub fn render_wind_barbs_from_speed_direction_mercator(
     canvas
 }
 
-/// Render a single wind barb SVG at a specific position with rotation
+/// Render a single wind barb SVG at a specific position with rotation.
+///
+/// `mirror` flips the glyph about its staff before rotating it: the asset has the
+/// feathers on the Northern-Hemisphere side (left of the staff looking downwind);
+/// Southern-Hemisphere stations use the mirror image.
+#[allow(clippy::too_many_arguments)]
 fn render_barb_at_position(
     canvas: &mut [u8],
     canvas_width: usize,
@@ -696,6 +737,7 @@ fn render_barb_at_position(
     svg_content: &str,
     direction_rad: f64,
     config: &BarbConfig,
+    mirror: bool,
 ) {
     // Parse and render the SVG
     let opt = usvg::Options::default();
@@ -759,6 +801,7 @@ fn render_barb_at_position(
 
     let transform = tiny_skia::Transform::identity()
         .post_translate(-svg_center, -svg_center) // Move SVG center to origin
+        .post_scale(if mirror { -1.0 } else { 1.0 }, 1.0) // SH: feathers on the other side
         .post_rotate(angle_deg) // Rotate around origin
         .post_translate(svg_center, svg_center) // Move back
         .post_scale(scale, scale) // Scale down
