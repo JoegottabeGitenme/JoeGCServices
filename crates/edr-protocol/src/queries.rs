@@ -453,32 +453,50 @@ pub enum DateTimeQuery {
 }
 
 impl DateTimeQuery {
-    /// Validate that a datetime string is a valid ISO 8601 format.
-    fn validate_datetime(dt: &str) -> Result<(), CoordinateParseError> {
-        // Allow ".." for open intervals
-        if dt == ".." {
-            return Ok(());
-        }
-
-        // Try to parse as RFC 3339 (ISO 8601 subset)
+    /// Check one instant of a `datetime` value and return it as an RFC 3339 string every
+    /// consumer can parse.
+    ///
+    /// RFC 3339 is kept exactly as given. Two looser forms are accepted and made explicit, so
+    /// that what was validated is what gets honoured (they used to pass validation and then be
+    /// unparseable downstream: an interval bound silently became "unbounded", an instant
+    /// became "no datetime at all"):
+    /// - `YYYY-MM-DDTHH:MM:SS` (no zone) is UTC: `Z` is appended;
+    /// - `YYYY-MM-DD` is the start of that day (`T00:00:00Z`), or its last second
+    ///   (`T23:59:59Z`) when it is the END of an interval, so `2024-12-29/2024-12-29` is that
+    ///   day.
+    ///
+    /// `..` is not an instant: it only means something as one side of an interval, which
+    /// [`DateTimeQuery::parse`] handles before calling this.
+    fn normalize_datetime(dt: &str, interval_end: bool) -> Result<String, CoordinateParseError> {
+        // RFC 3339 (ISO 8601 subset)
         if chrono::DateTime::parse_from_rfc3339(dt).is_ok() {
-            return Ok(());
+            return Ok(dt.to_string());
         }
 
-        // Also try without timezone (common format)
+        // Without timezone (common format): UTC
         if chrono::NaiveDateTime::parse_from_str(dt, "%Y-%m-%dT%H:%M:%S").is_ok() {
-            return Ok(());
+            return Ok(format!("{dt}Z"));
         }
 
-        // Try date-only format
+        // Date only
         if chrono::NaiveDate::parse_from_str(dt, "%Y-%m-%d").is_ok() {
-            return Ok(());
+            return Ok(if interval_end {
+                format!("{dt}T23:59:59Z")
+            } else {
+                format!("{dt}T00:00:00Z")
+            });
         }
 
         Err(CoordinateParseError::InvalidWkt(format!(
             "Invalid datetime format '{}'. Expected ISO 8601 format (e.g., 2024-12-29T12:00:00Z)",
             dt
         )))
+    }
+
+    fn to_utc(s: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+        chrono::DateTime::parse_from_rfc3339(s)
+            .ok()
+            .map(|dt| dt.with_timezone(&chrono::Utc))
     }
 
     /// Parse a datetime parameter.
@@ -489,6 +507,10 @@ impl DateTimeQuery {
     /// - Interval: `2024-12-29T00:00:00Z/2024-12-29T23:59:59Z`
     /// - Open start: `../2024-12-29T23:59:59Z`
     /// - Open end: `2024-12-29T00:00:00Z/..`
+    ///
+    /// Every instant held by the result is RFC 3339 (see `normalize_datetime` for the two
+    /// looser forms that are accepted). An interval whose start is after its end, and a `..`
+    /// that is not one side of an interval, are errors.
     pub fn parse(datetime: &str) -> Result<Self, CoordinateParseError> {
         let datetime = datetime.trim();
 
@@ -504,31 +526,43 @@ impl DateTimeQuery {
             let start = if parts[0] == ".." {
                 None
             } else {
-                Self::validate_datetime(parts[0])?;
-                Some(parts[0].to_string())
+                Some(Self::normalize_datetime(parts[0], false)?)
             };
 
             let end = if parts[1] == ".." {
                 None
             } else {
-                Self::validate_datetime(parts[1])?;
-                Some(parts[1].to_string())
+                Some(Self::normalize_datetime(parts[1], true)?)
             };
+
+            if let (Some(s), Some(e)) = (
+                start.as_deref().and_then(Self::to_utc),
+                end.as_deref().and_then(Self::to_utc),
+            ) {
+                if s > e {
+                    return Err(CoordinateParseError::InvalidWkt(format!(
+                        "Invalid datetime interval '{}': the start is after the end",
+                        datetime
+                    )));
+                }
+            }
 
             return Ok(DateTimeQuery::Interval { start, end });
         }
 
         // Check for comma-separated list
         if datetime.contains(',') {
-            let times: Vec<String> = datetime
+            let times = datetime
                 .split(',')
-                .map(|s| s.trim().to_string())
+                .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .collect();
+                .map(|t| Self::normalize_datetime(t, false))
+                .collect::<Result<Vec<String>, _>>()?;
 
-            // Validate each datetime in the list
-            for t in &times {
-                Self::validate_datetime(t)?;
+            if times.is_empty() {
+                return Err(CoordinateParseError::InvalidWkt(
+                    "Invalid datetime: empty list".to_string(),
+                ));
             }
 
             if times.len() == 1 {
@@ -538,9 +572,10 @@ impl DateTimeQuery {
             return Ok(DateTimeQuery::List(times));
         }
 
-        // Single instant - validate it
-        Self::validate_datetime(datetime)?;
-        Ok(DateTimeQuery::Instant(datetime.to_string()))
+        // Single instant
+        Ok(DateTimeQuery::Instant(Self::normalize_datetime(
+            datetime, false,
+        )?))
     }
 
     /// Get all datetime values as a vector of strings.

@@ -575,3 +575,50 @@ fn f_edr_11_extended_notation_polygon_contains_its_cells_east_of_180() {
          at lon={lon_normalized} and masks it to null"
     );
 }
+
+/// WX-067: every instant a parsed `datetime` holds is RFC 3339, so the handlers (which parse
+/// with `DateTime::parse_from_rfc3339`) honour exactly what the parser accepted.
+#[test]
+fn f_edr_04_accepted_forms_come_out_as_rfc3339() {
+    let rfc3339 = |q: &DateTimeQuery| {
+        q.to_vec()
+            .iter()
+            .all(|s| chrono::DateTime::parse_from_rfc3339(s).is_ok())
+    };
+    assert_eq!(
+        DateTimeQuery::parse("2026-12-01").unwrap(),
+        DateTimeQuery::Instant("2026-12-01T00:00:00Z".into())
+    );
+    assert_eq!(
+        DateTimeQuery::parse("2026-12-01T06:00:00").unwrap(),
+        DateTimeQuery::Instant("2026-12-01T06:00:00Z".into())
+    );
+    // a date as the END of an interval is the whole day
+    assert_eq!(
+        DateTimeQuery::parse("2026-12-01/2026-12-01").unwrap(),
+        DateTimeQuery::Interval {
+            start: Some("2026-12-01T00:00:00Z".into()),
+            end: Some("2026-12-01T23:59:59Z".into())
+        }
+    );
+    for ok in [
+        "2026-12-01,2026-12-02T00:00:00,2026-12-03T00:00:00+01:00",
+        "2026-12-01/..",
+        "../2026-12-01",
+        "../..",
+        "2026-12-01T00:00:00Z/2026-12-01T00:00:00Z",
+    ] {
+        let q = DateTimeQuery::parse(ok).unwrap_or_else(|e| panic!("{ok}: {e:?}"));
+        assert!(rfc3339(&q), "{ok} -> {q:?}");
+    }
+    // `..` only as one side of an interval; offsets are compared as instants
+    for bad in [
+        "..",
+        "..,2026-12-01T00:00:00Z",
+        ",",
+        "2026-12-01T01:00:00+01:00/2026-11-30T23:59:59Z",
+        "2026-12-02/2026-12-01",
+    ] {
+        assert!(DateTimeQuery::parse(bad).is_err(), "{bad:?}");
+    }
+}
