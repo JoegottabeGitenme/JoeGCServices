@@ -2,7 +2,7 @@
 
 use metrics::{counter, histogram};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 use tokio::sync::RwLock;
@@ -332,7 +332,101 @@ struct CollectionStats {
     requests: AtomicU64,
 }
 
+/// Longest label / map key kept from request-controlled text (characters).
+pub const MAX_LABEL_CHARS: usize = 64;
+/// Distinct collection labels kept when the known collections have not been registered.
+pub const MAX_TRACKED_COLLECTIONS: usize = 256;
+/// Distinct parameter labels kept.
+pub const MAX_TRACKED_PARAMETERS: usize = 1024;
+/// Distinct client addresses kept for the top-clients panel.
+pub const MAX_TRACKED_CLIENTS: usize = 10_000;
+/// Distinct user-agent names kept.
+pub const MAX_TRACKED_USER_AGENTS: usize = 1_000;
+/// Label that takes everything beyond a cap.
+pub const OVERFLOW_LABEL: &str = "_other";
+/// Label for a collection id that is not one of the registered collections.
+pub const UNKNOWN_LABEL: &str = "_unknown";
+
+/// Cut request-controlled text down to something safe to keep as a key or label: at most
+/// [`MAX_LABEL_CHARS`] characters, control characters dropped.
+fn sanitize_label(raw: &str) -> String {
+    let label: String = raw
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(MAX_LABEL_CHARS)
+        .collect();
+    if label.is_empty() {
+        OVERFLOW_LABEL.to_string()
+    } else {
+        label
+    }
+}
+
+/// The label to count `raw` under in a label set limited to `max` distinct values: its
+/// sanitized self if that is already tracked or there is room for it, else [`OVERFLOW_LABEL`].
+fn bounded_label(
+    raw: &str,
+    tracked: usize,
+    max: usize,
+    is_tracked: impl Fn(&str) -> bool,
+) -> String {
+    let label = sanitize_label(raw);
+    if is_tracked(&label) || tracked < max {
+        label
+    } else {
+        OVERFLOW_LABEL.to_string()
+    }
+}
+
+/// Request counts per key with a hard limit on the number of keys.
+///
+/// When a new key arrives and the map is full, the least active half is forgotten. A flood
+/// of one-off keys therefore pushes out other one-off keys, never the busy clients a "top N"
+/// view is for.
+#[derive(Debug)]
+struct BoundedCounter {
+    counts: HashMap<String, u64>,
+    max_keys: usize,
+}
+
+impl BoundedCounter {
+    fn new(max_keys: usize) -> Self {
+        Self {
+            counts: HashMap::new(),
+            max_keys: max_keys.max(2),
+        }
+    }
+
+    fn increment(&mut self, key: &str) {
+        let key = sanitize_label(key);
+        if let Some(count) = self.counts.get_mut(&key) {
+            *count += 1;
+            return;
+        }
+        if self.counts.len() >= self.max_keys {
+            self.forget_least_active();
+        }
+        self.counts.insert(key, 1);
+    }
+
+    /// Keep only the keys that are strictly busier than the median one (at most half).
+    fn forget_least_active(&mut self) {
+        let mut by_count: Vec<u64> = self.counts.values().copied().collect();
+        by_count.sort_unstable_by(|a, b| b.cmp(a));
+        let threshold = by_count[(self.max_keys / 2).min(by_count.len() - 1)];
+        self.counts.retain(|_, count| *count > threshold);
+    }
+
+    fn clear(&mut self) {
+        self.counts.clear();
+    }
+}
+
 /// Metrics collector for the EDR API.
+///
+/// Every map in here that is keyed by something a request controls (collection id, parameter
+/// name, client address, user agent) is bounded: an unbounded one is both a slow memory leak
+/// and, for the Prometheus labels, a series explosion any client can trigger.
 #[derive(Debug)]
 pub struct MetricsCollector {
     /// Per-endpoint request stats
@@ -369,11 +463,14 @@ pub struct MetricsCollector {
     /// Geographic query heatmap
     query_heatmap: RwLock<QueryHeatmap>,
 
-    /// Client tracking (IP -> request count)
-    client_requests: RwLock<HashMap<String, u64>>,
+    /// Client tracking (IP -> request count), bounded
+    client_requests: RwLock<BoundedCounter>,
 
-    /// User-Agent tracking
-    user_agent_requests: RwLock<HashMap<String, u64>>,
+    /// User-Agent tracking, bounded
+    user_agent_requests: RwLock<BoundedCounter>,
+
+    /// Collection ids that exist, when the service has told us (see `set_known_collections`)
+    known_collections: RwLock<Option<HashSet<String>>>,
 
     /// Start time for uptime calculation
     start_time: Instant,
@@ -395,8 +492,9 @@ impl MetricsCollector {
             rate_tracker: RwLock::new(RateTracker::new(start_time)),
             overall_timing: RwLock::new(TimingStats::default()),
             query_heatmap: RwLock::new(QueryHeatmap::new()),
-            client_requests: RwLock::new(HashMap::new()),
-            user_agent_requests: RwLock::new(HashMap::new()),
+            client_requests: RwLock::new(BoundedCounter::new(MAX_TRACKED_CLIENTS)),
+            user_agent_requests: RwLock::new(BoundedCounter::new(MAX_TRACKED_USER_AGENTS)),
+            known_collections: RwLock::new(None),
             start_time,
         }
     }
@@ -455,29 +553,34 @@ impl MetricsCollector {
             timing.entry(endpoint).or_default().record(duration_us);
         }
 
-        // Update collection stats
+        // Update collection stats. The name is a path segment of the request and is recorded
+        // on error paths too (before it is checked against the config), so it is resolved to a
+        // bounded label set first: see `collection_label`.
         if let Some(coll) = collection {
+            let label = self.collection_label(coll).await;
             counter!("edr_requests_total",
                 "endpoint" => endpoint.label().to_string(),
-                "collection" => coll.to_string()
+                "collection" => label.clone()
             )
             .increment(1);
 
             let mut stats = self.collection_stats.write().await;
             stats
-                .entry(coll.to_string())
+                .entry(label)
                 .or_default()
                 .requests
                 .fetch_add(1, Ordering::Relaxed);
         }
 
-        // Update parameter stats
+        // Update parameter stats (`parameter-name` values are request-controlled as well)
         for param in parameters {
-            counter!("edr_parameter_requests_total", "parameter" => param.to_string()).increment(1);
-
             let mut stats = self.parameter_stats.write().await;
+            let label = bounded_label(param, stats.len(), MAX_TRACKED_PARAMETERS, |l| {
+                stats.contains_key(l)
+            });
+            counter!("edr_parameter_requests_total", "parameter" => label.clone()).increment(1);
             stats
-                .entry(param.clone())
+                .entry(label)
                 .or_insert_with(|| AtomicU64::new(0))
                 .fetch_add(1, Ordering::Relaxed);
         }
@@ -492,10 +595,10 @@ impl MetricsCollector {
                 .fetch_add(1, Ordering::Relaxed);
         }
 
-        // Update client tracking
+        // Update client tracking (bounded: the least active clients are forgotten first)
         if let Some(ip) = client_ip {
             let mut clients = self.client_requests.write().await;
-            *clients.entry(ip.to_string()).or_insert(0) += 1;
+            clients.increment(ip);
         }
 
         // Update user-agent tracking
@@ -504,8 +607,40 @@ impl MetricsCollector {
             let ua_simple = ua.split('/').next().unwrap_or(ua);
             let ua_simple = ua_simple.split(' ').next().unwrap_or(ua_simple);
             let mut agents = self.user_agent_requests.write().await;
-            *agents.entry(ua_simple.to_string()).or_insert(0) += 1;
+            agents.increment(ua_simple);
         }
+    }
+
+    /// Tell the collector which collection ids exist (call at startup and after a config
+    /// reload). Once set, a request for any other id is counted under [`UNKNOWN_LABEL`] instead
+    /// of minting a new `edr_requests_total{collection=...}` series and map entry per distinct
+    /// path segment. Until it is set, distinct names are capped at
+    /// [`MAX_TRACKED_COLLECTIONS`].
+    pub async fn set_known_collections<I, S>(&self, collections: I)
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        *self.known_collections.write().await =
+            Some(collections.into_iter().map(Into::into).collect());
+    }
+
+    /// The label a collection id is counted under: itself if it is a known collection;
+    /// [`UNKNOWN_LABEL`] if the known set is configured and does not hold it; otherwise the
+    /// truncated name while fewer than [`MAX_TRACKED_COLLECTIONS`] distinct names have been
+    /// seen and [`OVERFLOW_LABEL`] after that.
+    async fn collection_label(&self, collection: &str) -> String {
+        if let Some(known) = self.known_collections.read().await.as_ref() {
+            return if known.contains(collection) {
+                collection.to_string()
+            } else {
+                UNKNOWN_LABEL.to_string()
+            };
+        }
+        let stats = self.collection_stats.read().await;
+        bounded_label(collection, stats.len(), MAX_TRACKED_COLLECTIONS, |l| {
+            stats.contains_key(l)
+        })
     }
 
     /// Record a query extent for geographic heatmap.
@@ -603,7 +738,7 @@ impl MetricsCollector {
 
         // Get top clients
         let client_requests = self.client_requests.read().await;
-        let mut top_clients: Vec<_> = client_requests.iter().collect();
+        let mut top_clients: Vec<_> = client_requests.counts.iter().collect();
         top_clients.sort_by(|a, b| b.1.cmp(a.1));
         let top_clients: Vec<(String, u64)> = top_clients
             .into_iter()
@@ -734,26 +869,41 @@ impl Timer {
     }
 }
 
-/// Extract client IP from request headers.
-/// Checks X-Forwarded-For, X-Real-IP, then falls back to connection info.
+/// Extract the client address from request headers, for the top-clients statistics.
+///
+/// Trust order:
+/// 1. `X-Real-IP`: set (overwritten) by our reverse proxy from the address it authenticated
+///    (`proxy_set_header X-Real-IP $real_client_ip` in the nginx template).
+/// 2. The LAST element of `X-Forwarded-For`: the proxy appends the peer it saw
+///    (`$proxy_add_x_forwarded_for`), so only the last element is its own statement. The first
+///    element is whatever the client sent and must not be used: one client could mint
+///    unlimited distinct "addresses" and falsify the panel.
+///
+/// The value must parse as an IP address; anything else is ignored.
 pub fn extract_client_ip(headers: &axum::http::HeaderMap) -> Option<String> {
-    // Try X-Forwarded-For first (may contain multiple IPs, take the first)
-    if let Some(xff) = headers.get("x-forwarded-for") {
-        if let Ok(xff_str) = xff.to_str() {
-            if let Some(first_ip) = xff_str.split(',').next() {
-                return Some(first_ip.trim().to_string());
-            }
-        }
+    let parse = |value: &str| {
+        value
+            .trim()
+            .parse::<std::net::IpAddr>()
+            .ok()
+            .map(|ip| ip.to_string())
+    };
+
+    if let Some(ip) = headers
+        .get("x-real-ip")
+        .and_then(|v| v.to_str().ok())
+        .and_then(parse)
+    {
+        return Some(ip);
     }
 
-    // Try X-Real-IP
-    if let Some(xri) = headers.get("x-real-ip") {
-        if let Ok(ip) = xri.to_str() {
-            return Some(ip.to_string());
-        }
-    }
-
-    None
+    headers
+        .get_all("x-forwarded-for")
+        .iter()
+        .next_back()
+        .and_then(|v| v.to_str().ok())
+        .and_then(|xff| xff.rsplit(',').next())
+        .and_then(parse)
 }
 
 /// Extract User-Agent from request headers.
@@ -798,6 +948,160 @@ mod tests {
         assert_eq!(snapshot.total_requests, 1);
         assert_eq!(snapshot.total_errors, 0);
         assert!(snapshot.endpoints.contains_key(&EndpointType::Position));
+    }
+
+    async fn record(collector: &MetricsCollector, collection: &str, ip: &str, ua: &str) {
+        collector
+            .record_request(
+                EndpointType::Position,
+                Some(collection),
+                &[],
+                FormatType::CoverageJson,
+                1000,
+                false,
+                Some(ip),
+                Some(ua),
+            )
+            .await;
+    }
+
+    /// F-STOR-09 (1): `GET /edr/collections/<random>/position?f=x` records the raw path segment
+    /// on the error path. Distinct names must not create distinct series/map entries forever.
+    #[tokio::test]
+    async fn test_collection_labels_are_bounded() {
+        let collector = MetricsCollector::new();
+        for i in 0..(MAX_TRACKED_COLLECTIONS + 500) {
+            record(&collector, &format!("random-{i}"), "10.0.0.1", "curl/8").await;
+        }
+        let snapshot = collector.snapshot().await;
+        assert_eq!(snapshot.collections.len(), MAX_TRACKED_COLLECTIONS + 1);
+        assert_eq!(snapshot.collections[OVERFLOW_LABEL], 500);
+        // a name already tracked keeps counting under itself
+        record(&collector, "random-0", "10.0.0.1", "curl/8").await;
+        assert_eq!(collector.snapshot().await.collections["random-0"], 2);
+        // a huge name is not stored whole
+        let collector = MetricsCollector::new();
+        record(&collector, &"x".repeat(100_000), "10.0.0.1", "curl/8").await;
+        let snapshot = collector.snapshot().await;
+        assert!(snapshot
+            .collections
+            .keys()
+            .all(|k| k.chars().count() <= MAX_LABEL_CHARS));
+    }
+
+    /// With the real collection ids registered, nothing else gets a label of its own.
+    #[tokio::test]
+    async fn test_unknown_collections_share_one_label_once_known_ones_are_registered() {
+        let collector = MetricsCollector::new();
+        collector
+            .set_known_collections(["hrrr-surface", "gfs-isobaric"])
+            .await;
+        for i in 0..1000 {
+            record(&collector, &format!("random-{i}"), "10.0.0.1", "curl/8").await;
+        }
+        record(&collector, "hrrr-surface", "10.0.0.1", "curl/8").await;
+        let snapshot = collector.snapshot().await;
+        assert_eq!(snapshot.collections.len(), 2);
+        assert_eq!(snapshot.collections[UNKNOWN_LABEL], 1000);
+        assert_eq!(snapshot.collections["hrrr-surface"], 1);
+    }
+
+    #[tokio::test]
+    async fn test_parameter_labels_are_bounded() {
+        let collector = MetricsCollector::new();
+        for i in 0..(MAX_TRACKED_PARAMETERS + 100) {
+            collector
+                .record_request(
+                    EndpointType::Position,
+                    None,
+                    &[format!("param-{i}")],
+                    FormatType::CoverageJson,
+                    1000,
+                    true,
+                    None,
+                    None,
+                )
+                .await;
+        }
+        let snapshot = collector.snapshot().await;
+        assert_eq!(snapshot.parameters.len(), MAX_TRACKED_PARAMETERS + 1);
+        assert_eq!(snapshot.parameters[OVERFLOW_LABEL], 100);
+    }
+
+    /// F-STOR-09 (2): the client and user-agent maps had no cap. A flood of one-off keys must
+    /// stay within the cap and must not push out the busy clients.
+    #[tokio::test]
+    async fn test_client_and_user_agent_maps_are_bounded_and_keep_the_busy_keys() {
+        let collector = MetricsCollector::new();
+        for _ in 0..50 {
+            record(&collector, "c", "192.0.2.1", "folkweather-mcp/1.0").await;
+        }
+        for i in 0..(3 * MAX_TRACKED_CLIENTS) {
+            let ip = format!("10.{}.{}.{}", (i >> 16) & 255, (i >> 8) & 255, i & 255);
+            let ua = format!("{}{i}/1.0 (junk)", "A".repeat(500));
+            record(&collector, "c", &ip, &ua).await;
+        }
+        let clients = collector.client_requests.read().await;
+        let agents = collector.user_agent_requests.read().await;
+        assert!(clients.counts.len() <= MAX_TRACKED_CLIENTS);
+        assert!(agents.counts.len() <= MAX_TRACKED_USER_AGENTS);
+        assert_eq!(clients.counts["192.0.2.1"], 50);
+        assert_eq!(agents.counts["folkweather-mcp"], 50);
+        assert!(agents
+            .counts
+            .keys()
+            .all(|k| k.chars().count() <= MAX_LABEL_CHARS));
+        drop((clients, agents));
+        let snapshot = collector.snapshot().await;
+        assert_eq!(snapshot.top_clients[0], ("192.0.2.1".to_string(), 50));
+    }
+
+    #[test]
+    fn test_bounded_counter_forgets_the_least_active_half() {
+        let mut counter = BoundedCounter::new(4);
+        for key in ["a", "a", "a", "b", "b", "c", "d"] {
+            counter.increment(key);
+        }
+        assert_eq!(counter.counts.len(), 4);
+        counter.increment("e"); // full: c and d (and the median, b) go; a stays
+        assert_eq!(counter.counts.get("a"), Some(&3));
+        assert_eq!(counter.counts.get("e"), Some(&1));
+        assert!(counter.counts.len() <= 4);
+        assert!(!counter.counts.contains_key("c") && !counter.counts.contains_key("d"));
+    }
+
+    /// F-STOR-09 (3): the first `X-Forwarded-For` element is whatever the client sent (nginx
+    /// appends); it must not be taken as the client's address.
+    #[test]
+    fn test_client_ip_comes_from_the_proxy_not_from_the_client() {
+        use axum::http::{HeaderMap, HeaderValue};
+        let headers = |pairs: &[(&'static str, &'static str)]| {
+            let mut h = HeaderMap::new();
+            for (name, value) in pairs {
+                h.append(*name, HeaderValue::from_static(value));
+            }
+            h
+        };
+        // what nginx forwards for a client that forged X-Forwarded-For
+        let h = headers(&[
+            ("x-real-ip", "203.0.113.7"),
+            ("x-forwarded-for", "6.6.6.6, 198.51.100.4"),
+        ]);
+        assert_eq!(extract_client_ip(&h).as_deref(), Some("203.0.113.7"));
+        // no X-Real-IP: the element our proxy appended, never the first
+        let h = headers(&[("x-forwarded-for", "6.6.6.6, 7.7.7.7, 198.51.100.4")]);
+        assert_eq!(extract_client_ip(&h).as_deref(), Some("198.51.100.4"));
+        let h = headers(&[
+            ("x-forwarded-for", "6.6.6.6"),
+            ("x-forwarded-for", "2001:db8::1"),
+        ]);
+        assert_eq!(extract_client_ip(&h).as_deref(), Some("2001:db8::1"));
+        // not an address: not a key
+        let h = headers(&[("x-real-ip", "not-an-ip-AAAAAAAAAAAAAAAAAAAA")]);
+        assert_eq!(extract_client_ip(&h), None);
+        let h = headers(&[("x-forwarded-for", "garbage-1, garbage-2")]);
+        assert_eq!(extract_client_ip(&h), None);
+        assert_eq!(extract_client_ip(&HeaderMap::new()), None);
     }
 
     #[tokio::test]
