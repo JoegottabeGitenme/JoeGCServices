@@ -31,7 +31,7 @@ use crate::metrics::{
     extract_client_ip, extract_user_agent, format_from_output, EndpointType, Timer,
 };
 use crate::resampling::{
-    extract_dateline_region, extract_prime_meridian_region, resample_to_geographic,
+    extract_dateline_region, extract_prime_meridian_region, resample_to_geographic_for_parameter,
 };
 use crate::state::AppState;
 use crate::validation::validate_z_against_vertical_extent;
@@ -1008,6 +1008,7 @@ async fn area_query(
                 projection_type,
                 read.metadata.row_origin,
                 &model_config.model,
+                &params_to_query[0],
                 &grid_bbox,
             )
         }
@@ -1373,6 +1374,7 @@ pub(crate) fn into_geographic(
     projection_type: ProjectionType,
     row_origin: RowOrigin,
     model: &str,
+    parameter: &str,
     grid_bbox: &BoundingBox,
 ) -> (GridRegion, RegionGeometry) {
     // If the request crosses the prime meridian on a 0-360 grid (like GFS),
@@ -1395,7 +1397,9 @@ pub(crate) fn into_geographic(
             "Reprojecting grid data to geographic coordinates"
         );
         (
-            resample_to_geographic(&region, projection_type, model, None),
+            // by what the parameter is: directions as unit vectors, category codes from the
+            // nearest cell, the rest bilinear (WX-092)
+            resample_to_geographic_for_parameter(&region, projection_type, model, parameter, None),
             RegionGeometry::resampled(),
         )
     } else if cut_at_prime_meridian {
@@ -1466,6 +1470,7 @@ async fn read_geographic(
                 read.metadata.projection,
                 read.metadata.row_origin,
                 model,
+                &query.parameter,
                 grid_bbox,
             );
             Ok((read.metadata.units, region, geometry))

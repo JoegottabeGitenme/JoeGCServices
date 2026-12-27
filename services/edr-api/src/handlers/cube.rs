@@ -880,6 +880,7 @@ async fn read_cube_cells(
             read.metadata.projection,
             read.metadata.row_origin,
             model,
+            &query.parameter,
             bbox,
         ),
     };
