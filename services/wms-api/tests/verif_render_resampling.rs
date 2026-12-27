@@ -385,6 +385,126 @@ fn world_crs84_quad_barb_tiles_cover_their_own_bbox_with_linear_rows() {
     }
 }
 
+/// WX-047 (F-PROJ-06). WMS GetMap wind barbs for NBM / NDFD (`resample_for_model_geographic`,
+/// reached from wind.rs with no tile) treated the projected grid as a north-up lat/lon grid
+/// spanning its lat/lon envelope: Seattle was sampled 2064 km from its cell, Miami 2952 km.
+/// Each grid here holds the latitude / longitude its own projection assigns to each cell
+/// (south row first, as stored), so the resampled value at a pixel must be that pixel's
+/// own latitude / longitude.
+#[test]
+fn projected_wind_grids_are_resampled_through_their_projection_for_geographic_output() {
+    use grid_processor::projection::NativeGrid;
+
+    // (model, columns, rows, bbox to render, named points inside the grid)
+    let cases: &[(&str, usize, usize, [f32; 4], &[(&str, f64, f64)])] = &[
+        (
+            "nbm-conus",
+            2345,
+            1597,
+            [-125.0, 25.0, -67.0, 50.0],
+            &[
+                ("Seattle", -122.33, 47.61),
+                ("Miami", -80.19, 25.76),
+                ("New York", -74.0, 40.71),
+                ("Denver", -104.99, 39.74),
+                ("Kansas City", -94.58, 39.1),
+            ],
+        ),
+        (
+            "ndfd",
+            2145,
+            1377,
+            [-120.0, 25.0, -70.0, 49.0],
+            &[("Denver", -104.99, 39.74), ("Miami", -80.19, 25.76)],
+        ),
+        (
+            "hrrr-subh",
+            1799,
+            1059,
+            [-120.0, 25.0, -75.0, 48.0],
+            &[("Denver", -104.99, 39.74)],
+        ),
+        (
+            "nbm-alaska",
+            1649,
+            1105,
+            [-165.0, 55.0, -135.0, 70.0],
+            &[("Anchorage", -149.9, 61.22), ("Fairbanks", -147.72, 64.84)],
+        ),
+        (
+            "nbm-hawaii",
+            625,
+            561,
+            [-160.0, 18.5, -154.5, 22.5],
+            &[("Honolulu", -157.86, 21.31)],
+        ),
+    ];
+
+    let mut report = Vec::new();
+    for &(model, nx, ny, bbox, points) in cases {
+        let native = resampling::native_grid_for_model(model)
+            .unwrap_or_else(|| panic!("{model} must resolve to its native projection"));
+        let cell = |i: usize, j: usize| -> (f64, f64) {
+            let (lat, lon) = match &native {
+                NativeGrid::Lambert(p) => p.grid_to_geo(i as f64, j as f64),
+                NativeGrid::Polar(p) => p.grid_to_geo(i as f64, j as f64),
+                NativeGrid::Mercator(p) => p.grid_to_geo(i as f64, j as f64),
+            };
+            (lat, if lon > 180.0 { lon - 360.0 } else { lon })
+        };
+        let mut lat_grid = Vec::with_capacity(nx * ny);
+        let mut lon_grid = Vec::with_capacity(nx * ny);
+        let (mut w, mut s, mut e, mut n) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
+        for j in 0..ny {
+            for i in 0..nx {
+                let (lat, lon) = cell(i, j);
+                lat_grid.push(lat as f32);
+                lon_grid.push(lon as f32);
+                w = w.min(lon);
+                e = e.max(lon);
+                s = s.min(lat);
+                n = n.max(lat);
+            }
+        }
+        // what the wind loader reports: the lat/lon envelope of the grid
+        let envelope = [w as f32, s as f32, e as f32, n as f32];
+        let (ow, oh) = (512usize, 256usize);
+        let lat_out =
+            resample_for_model_geographic(&lat_grid, nx, ny, ow, oh, bbox, envelope, model, false);
+        let lon_out =
+            resample_for_model_geographic(&lon_grid, nx, ny, ow, oh, bbox, envelope, model, false);
+
+        for &(name, lon, lat) in points {
+            let x = ((lon - bbox[0] as f64) / (bbox[2] - bbox[0]) as f64 * ow as f64) as usize;
+            let y = ((bbox[3] as f64 - lat) / (bbox[3] - bbox[1]) as f64 * oh as f64) as usize;
+            let (got_lat, got_lon) = (lat_out[y * ow + x] as f64, lon_out[y * ow + x] as f64);
+            let (want_lat, want_lon) = (pixel_lat_linear(bbox, oh, y), pixel_lon(bbox, ow, x));
+            // 0.02 deg ~ 2 km: under one cell of every grid here
+            if !((got_lat - want_lat).abs() < 0.02 && (got_lon - want_lon).abs() < 0.02) {
+                report.push(format!(
+                    "{model} {name}: pixel at ({want_lon:.2}, {want_lat:.2}) shows the cell at ({got_lon:.2}, {got_lat:.2})"
+                ));
+            }
+        }
+        // and nowhere in the image is a valid pixel misplaced
+        let mut worst = 0.0f64;
+        for y in 0..oh {
+            for x in 0..ow {
+                let v = lat_out[y * ow + x] as f64;
+                if !v.is_nan() {
+                    worst = worst.max((v - pixel_lat_linear(bbox, oh, y)).abs());
+                }
+            }
+        }
+        if worst > 0.02 {
+            report.push(format!(
+                "{model}: some pixel is {worst:.2} deg of latitude off"
+            ));
+        }
+    }
+    assert!(report.is_empty(), "\n{}", report.join("\n"));
+}
+
 /// U/V wind barbs on WebMercatorQuad tiles (rendering/wind.rs:273-326, called from
 /// wmts.rs:1209 with `Some(coord)`): the expanded tile bbox is resampled with
 /// `resample_for_model_geographic` (rows linear in latitude) and the barbs are placed by
