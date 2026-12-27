@@ -36,6 +36,8 @@ use tracing::{debug, warn};
 pub struct IndexEntry {
     /// Message number (1-based line number in index)
     pub message_number: u32,
+    /// Field within a multi-field message: 1, 2, ... for `N.1`, `N.2`; 0 for a plain `N`.
+    pub submessage: u32,
     /// Byte offset where this message starts in the GRIB file
     pub byte_offset: u64,
     /// Reference date string (e.g., "d=2026011500")
@@ -77,7 +79,17 @@ impl IndexEntry {
             ));
         }
 
-        let message_number = parts[0]
+        // wgrib2 numbers the fields of a multi-field message `N.1`, `N.2`, ...; they share
+        // the message's byte offset
+        let (number, submessage) = match parts[0].split_once('.') {
+            Some((n, s)) => (
+                n,
+                s.parse::<u32>()
+                    .context("Failed to parse submessage number")?,
+            ),
+            None => (parts[0], 0),
+        };
+        let message_number = number
             .parse::<u32>()
             .context("Failed to parse message number")?;
 
@@ -93,6 +105,7 @@ impl IndexEntry {
 
         Ok(Self {
             message_number,
+            submessage,
             byte_offset,
             date,
             parameter,
@@ -724,6 +737,8 @@ impl GribIndex {
 
         // Sort ranges by start byte
         ranges.sort_by_key(|r| r.start);
+        // Fields of one multi-field message (N.1, N.2) are one range
+        ranges.dedup();
 
         ranges
     }
@@ -775,19 +790,14 @@ impl GribIndex {
     ///
     /// Uses binary search for O(log n) performance since entries are sorted by byte_offset.
     fn get_message_end_byte(&self, entry: &IndexEntry) -> u64 {
-        // Binary search for the entry's position
-        let search_result = self
+        // The message ends where the next message begins: the first entry with a LARGER
+        // offset (entries are sorted by offset; the fields of a multi-field message, N.1
+        // and N.2, share one offset and must not end each other at offset - 1).
+        let next = self
             .entries
-            .binary_search_by_key(&entry.byte_offset, |e| e.byte_offset);
-
-        let current_idx = match search_result {
-            Ok(i) => i,
-            Err(i) => i.saturating_sub(1), // Entry not found exactly, use nearest
-        };
-
-        // If there's a next entry, use its offset - 1
-        if current_idx + 1 < self.entries.len() {
-            return self.entries[current_idx + 1].byte_offset.saturating_sub(1);
+            .partition_point(|e| e.byte_offset <= entry.byte_offset);
+        if let Some(following) = self.entries.get(next) {
+            return following.byte_offset.saturating_sub(1);
         }
 
         // This is the last message - use file size if available
@@ -1329,6 +1339,51 @@ mod tests {
 ";
         assert_eq!(selected(tie, &[surface("APCP")]), [596]);
         assert_eq!(selected(tie, &config_filters("gfs", "APCP")), [596]);
+    }
+
+    #[test]
+    fn submessage_lines_are_parsed_and_share_their_message_range() {
+        // WX-125: wgrib2 writes the fields of a multi-field message as N.1, N.2 with one
+        // byte offset (NAM/RAP style U and V wind)
+        let text = "\
+1:0:d=2026122600:PRMSL:mean sea level:anl:
+2.1:1000:d=2026122600:UGRD:10 m above ground:anl:
+2.2:1000:d=2026122600:VGRD:10 m above ground:anl:
+3:5000:d=2026122600:TMP:2 m above ground:anl:
+";
+        let idx = GribIndex::parse(text, Some(9000)).unwrap();
+        assert_eq!(idx.len(), 4);
+        let subs: Vec<(u32, u32)> = idx
+            .find_matching_entries(&[
+                ParamFilter::new("UGRD", "10 m above ground"),
+                ParamFilter::new("VGRD", "10 m above ground"),
+            ])
+            .iter()
+            .map(|e| (e.message_number, e.submessage))
+            .collect();
+        assert_eq!(subs, [(2, 1), (2, 2)]);
+        // both fields: the one message, once, up to the next message
+        let both = idx.get_byte_ranges(&[
+            ParamFilter::new("UGRD", "10 m above ground"),
+            ParamFilter::new("VGRD", "10 m above ground"),
+        ]);
+        assert_eq!(both, [ByteRange::new(1000, 4999)]);
+        // one field of the pair still needs the whole message
+        let v = idx.get_byte_ranges(&[ParamFilter::new("VGRD", "10 m above ground")]);
+        assert_eq!(v, [ByteRange::new(1000, 4999)]);
+        // neighbours are unaffected, and a submessage pair at the end runs to the file end
+        let p = idx.get_byte_ranges(&[ParamFilter::new("PRMSL", "mean sea level")]);
+        assert_eq!(p, [ByteRange::new(0, 999)]);
+        let tail = GribIndex::parse(
+            "1:0:d=2026122600:PRMSL:mean sea level:anl:\n\
+             2.1:1000:d=2026122600:UGRD:10 m above ground:anl:\n\
+             2.2:1000:d=2026122600:VGRD:10 m above ground:anl:\n",
+            Some(9000),
+        )
+        .unwrap();
+        let u = tail.get_byte_ranges(&[ParamFilter::new("UGRD", "10 m above ground")]);
+        assert_eq!(u, [ByteRange::new(1000, 8999)]);
+        assert!(IndexEntry::parse("2.x:1000:d=2026122600:UGRD:surface:anl:").is_err());
     }
 
     #[test]
