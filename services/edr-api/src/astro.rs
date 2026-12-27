@@ -320,22 +320,72 @@ pub fn solar_transit_near(lat: f64, lon: f64, unix: f64) -> f64 {
 /// # Returns
 /// Solar data including sunrise, sunset, position, etc.
 pub fn compute_solar(lat: f64, lon: f64, datetime: &DateTime<Utc>) -> SolarData {
+    compute_solar_with_day(lat, lon, datetime, None).0
+}
+
+/// Sunrise/sunset of one solar day, remembered between consecutive instants of a series.
+#[derive(Debug, Clone, Copy)]
+struct SolarDay {
+    /// Solar noon (transit), Unix seconds.
+    noon: f64,
+    sunrise: Option<i64>,
+    sunset: Option<i64>,
+}
+
+/// [`compute_solar`] that reuses `previous` when the instant belongs to the same solar day (its
+/// nearest transit is the same one), so a series searches for rise/set once per day rather than
+/// once per instant.
+fn compute_solar_with_day(
+    lat: f64,
+    lon: f64,
+    datetime: &DateTime<Utc>,
+    previous: Option<SolarDay>,
+) -> (SolarData, SolarDay) {
     let (altitude, azimuth) = sun_position(lat, lon, datetime).unwrap_or((f64::NAN, f64::NAN));
 
+    // The solar day this instant belongs to is the one whose noon is nearest: from one solar
+    // midnight to the next. Its sunrise and sunset are "today's" for an observer at that
+    // longitude at that instant - whatever the UTC date says (F-MET-05).
     let unix = datetime.timestamp() as f64 + datetime.timestamp_subsec_nanos() as f64 / 1e9;
-    let solar_noon = solar_transit_near(lat, lon, unix).round() as i64;
+    let noon = solar_transit_near(lat, lon, unix);
 
-    // Compute sunrise and sunset for the date (not time-dependent - same for whole day)
-    let date = NaiveDate::from_ymd_opt(datetime.year(), datetime.month(), datetime.day()).unwrap();
-    let (sunrise, sunset) = compute_sunrise_sunset(lat, lon, date);
+    let day = match previous {
+        Some(day) if (day.noon - noon).abs() < 60.0 => day,
+        _ => {
+            let (sunrise, sunset) = sunrise_sunset_around_noon(lat, lon, noon);
+            SolarDay {
+                noon,
+                sunrise,
+                sunset,
+            }
+        }
+    };
 
-    SolarData {
-        sunrise,
-        sunset,
-        solar_noon,
-        altitude,
-        azimuth,
-    }
+    (
+        SolarData {
+            sunrise: day.sunrise,
+            sunset: day.sunset,
+            solar_noon: day.noon.round() as i64,
+            altitude,
+            azimuth,
+        },
+        day,
+    )
+}
+
+/// [`compute_solar`] for a series of instants at one place. Equivalent to mapping
+/// `compute_solar` over `times`, but the rise/set search runs once per solar day when
+/// consecutive instants share one (a 1000-step hourly request covers 42 days, not 1000).
+pub fn compute_solar_series(lat: f64, lon: f64, times: &[DateTime<Utc>]) -> Vec<SolarData> {
+    let mut previous = None;
+    times
+        .iter()
+        .map(|time| {
+            let (solar, day) = compute_solar_with_day(lat, lon, time, previous);
+            previous = Some(day);
+            solar
+        })
+        .collect()
 }
 
 /// Mean synodic month in days.
@@ -629,6 +679,96 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// WX-095: whenever the sun is up, the sunrise/sunset pair returned for that instant contains
+    /// it - at every longitude and in both seasons (it used to depend on whether the sun
+    /// happened to be up at 03:00 UTC: Alaska in summer got yesterday's pair).
+    #[test]
+    fn test_daytime_instant_is_between_its_sunrise_and_sunset() {
+        // (place, lat, lon)
+        let places = [
+            ("anchorage", 61.2, -149.9),
+            ("adak", 51.88, -176.65),
+            ("honolulu", 21.3, -157.86),
+            ("denver", 39.7392, -104.9903),
+            ("london", 51.5, -0.12),
+            ("tokyo", 35.68, 139.69),
+            ("guam", 13.4, 144.8),
+            ("sydney", -33.87, 151.21),
+            ("fiji", -17.7, 178.0),
+        ];
+        let mut checked = 0;
+        for (name, lat, lon) in places {
+            for (y, m, d) in [(2026, 6, 21), (2026, 12, 21), (2026, 3, 20)] {
+                for hour in 0..24 {
+                    let t = Utc.with_ymd_and_hms(y, m, d, hour, 0, 0).unwrap();
+                    let s = compute_solar(lat, lon, &t);
+                    let (rise, set) = (s.sunrise.unwrap(), s.sunset.unwrap());
+                    assert!(rise < s.solar_noon && s.solar_noon < set, "{name} {t}");
+                    assert!((s.solar_noon - t.timestamp()).abs() <= 43_300, "{name} {t}");
+                    let up = s.altitude > 0.0;
+                    let inside = rise <= t.timestamp() && t.timestamp() <= set;
+                    // within a degree of the horizon either answer is right (refraction)
+                    if s.altitude.abs() > 1.0 {
+                        assert_eq!(
+                            up, inside,
+                            "{name} at {t}: altitude {:.1}, sunrise {rise}, sunset {set}",
+                            s.altitude
+                        );
+                        checked += 1;
+                    }
+                }
+            }
+        }
+        assert!(checked > 500);
+    }
+
+    /// F-CLIENT-09: folkweather-mcp asks at local noon and at local noon yesterday. Guam
+    /// (UTC+10) at 02:00Z on the 26th must get the sunrise of ~20:20Z on the 25th (06:20 ChST
+    /// that morning) and that evening's sunset, and "yesterday" exactly the day before.
+    #[test]
+    fn test_local_noon_queries_get_that_local_days_pair() {
+        let noon = Utc.with_ymd_and_hms(2026, 12, 26, 2, 0, 0).unwrap();
+        let today = compute_solar(13.4, 144.8, &noon);
+        let yesterday = compute_solar(13.4, 144.8, &(noon - chrono::Duration::days(1)));
+        let (rise, set) = (today.sunrise.unwrap(), today.sunset.unwrap());
+        let expected_rise = Utc
+            .with_ymd_and_hms(2026, 12, 25, 20, 38, 0)
+            .unwrap()
+            .timestamp();
+        assert!((rise - expected_rise).abs() < 1800, "sunrise {rise}");
+        assert!(rise < noon.timestamp() && noon.timestamp() < set);
+        assert!(set - rise > 11 * 3600 && set - rise < 12 * 3600);
+        let day = 86_400;
+        assert!((rise - yesterday.sunrise.unwrap() - day).abs() < 120);
+        assert!((set - yesterday.sunset.unwrap() - day).abs() < 120);
+    }
+
+    #[test]
+    fn test_solar_series_matches_per_instant_computation() {
+        let start = Utc.with_ymd_and_hms(2026, 6, 20, 0, 0, 0).unwrap();
+        let times: Vec<_> = (0..72)
+            .map(|h| start + chrono::Duration::hours(h))
+            .collect();
+        for (lat, lon) in [(61.2, -149.9), (-17.7, 178.0), (78.22, 15.63)] {
+            let series = compute_solar_series(lat, lon, &times);
+            assert_eq!(series.len(), times.len());
+            for (t, got) in times.iter().zip(&series) {
+                let want = compute_solar(lat, lon, t);
+                assert_eq!(got.sunrise, want.sunrise, "{lat},{lon} {t}");
+                assert_eq!(got.sunset, want.sunset, "{lat},{lon} {t}");
+                assert!(
+                    (got.solar_noon - want.solar_noon).abs() <= 1,
+                    "{lat},{lon} {t}"
+                );
+                assert_eq!(got.altitude, want.altitude);
+            }
+            // three days of hourly instants are three or four solar days, not 72
+            let mut noons: Vec<i64> = series.iter().map(|s| s.solar_noon).collect();
+            noons.dedup();
+            assert!(noons.len() <= 4, "{} distinct solar noons", noons.len());
         }
     }
 

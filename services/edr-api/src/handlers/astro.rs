@@ -20,7 +20,7 @@ use edr_protocol::{
 use serde::Deserialize;
 use std::sync::Arc;
 
-use crate::astro::{compute_lunar, compute_solar, compute_sunrise_sunset, MoonPhase};
+use crate::astro::{compute_lunar, compute_solar_series, MoonPhase};
 use crate::content_negotiation::{check_png_not_supported, negotiate_format};
 use crate::metrics::{extract_client_ip, extract_user_agent, EndpointType, FormatType, Timer};
 use crate::state::AppState;
@@ -154,22 +154,14 @@ pub async fn position_handler(
         return error_response(StatusCode::BAD_REQUEST, ExceptionResponse::bad_request(e));
     }
 
-    // Compute astro data for each time
-    let mut solar_data = Vec::new();
-    let mut lunar_data = Vec::new();
-
-    for time in &times {
-        solar_data.push(compute_solar(lat, lon, time));
-        lunar_data.push(compute_lunar(lat, lon, time));
-    }
-
-    // Compute sunrise/sunset once per unique date
-    use std::collections::{HashMap, HashSet};
-    let unique_dates: HashSet<_> = times.iter().map(|dt| dt.date_naive()).collect();
-    let mut sunrise_sunset_by_date: HashMap<_, _> = HashMap::new();
-    for date in unique_dates {
-        sunrise_sunset_by_date.insert(date, compute_sunrise_sunset(lat, lon, date));
-    }
+    // Compute astro data for each time. Sunrise, sunset and solar noon are those of the local
+    // solar day each instant belongs to (not of its UTC date); the rise/set search runs once
+    // per solar day, not once per instant.
+    let solar_data = compute_solar_series(lat, lon, &times);
+    let lunar_data: Vec<_> = times
+        .iter()
+        .map(|time| compute_lunar(lat, lon, time))
+        .collect();
 
     // Build CoverageJSON response
     let coverage = build_coverage_json(
@@ -178,7 +170,6 @@ pub async fn position_handler(
         &times,
         &solar_data,
         &lunar_data,
-        &sunrise_sunset_by_date,
         &requested_params,
     );
 
@@ -304,10 +295,6 @@ fn build_coverage_json(
     times: &[DateTime<Utc>],
     solar_data: &[crate::astro::SolarData],
     lunar_data: &[crate::astro::LunarData],
-    sunrise_sunset_by_date: &std::collections::HashMap<
-        chrono::NaiveDate,
-        (Option<i64>, Option<i64>),
-    >,
     requested_params: &[String],
 ) -> CoverageJson {
     let time_strings: Vec<String> = times.iter().map(|t| t.to_rfc3339()).collect();
@@ -326,35 +313,21 @@ fn build_coverage_json(
     for param_name in requested_params {
         match param_name.as_str() {
             "sunrise_time" => {
-                let values: Vec<Option<i64>> = times
-                    .iter()
-                    .map(|dt| {
-                        let date = dt.date_naive();
-                        sunrise_sunset_by_date.get(&date).and_then(|(sr, _)| *sr)
-                    })
-                    .collect();
                 coverage = add_timestamp_parameter(
                     coverage,
                     "sunrise_time",
                     "Sunrise Time",
-                    "Time of sunrise for this date (Unix timestamp in seconds). Null during polar night.",
-                    values,
+                    "Sunrise of the local solar day containing the requested instant, at this longitude (Unix timestamp in seconds). Null when the sun does not rise that day (polar night or midnight sun).",
+                    solar_data.iter().map(|s| s.sunrise).collect(),
                 );
             }
             "sunset_time" => {
-                let values: Vec<Option<i64>> = times
-                    .iter()
-                    .map(|dt| {
-                        let date = dt.date_naive();
-                        sunrise_sunset_by_date.get(&date).and_then(|(_, ss)| *ss)
-                    })
-                    .collect();
                 coverage = add_timestamp_parameter(
                     coverage,
                     "sunset_time",
                     "Sunset Time",
-                    "Time of sunset for this date (Unix timestamp in seconds). Null during midnight sun.",
-                    values,
+                    "Sunset of the local solar day containing the requested instant, at this longitude (Unix timestamp in seconds). Null when the sun does not set that day (polar night or midnight sun).",
+                    solar_data.iter().map(|s| s.sunset).collect(),
                 );
             }
             "solar_noon" => {
