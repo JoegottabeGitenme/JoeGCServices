@@ -334,9 +334,150 @@ pub fn parse_map_bbox(
     }
 }
 
+// ============================================================================
+// Integer parameters
+// ============================================================================
+
+/// Read WIDTH or HEIGHT.
+///
+/// - absent: `default` (this server has always defaulted a missing size to 256;
+///   see WX-041 for why that leniency is kept);
+/// - present but not a positive integer (`abc`, `-5`, `1e3`, `0`, empty, too
+///   large for u32): `InvalidParameterValue`. A malformed value used to be
+///   indistinguishable from a missing one and silently rendered 256 px; a zero
+///   size reached `par_chunks_mut(0)` / `width - 1` and panicked.
+pub fn parse_map_dimension(
+    name: &str,
+    raw: Option<&str>,
+    default: u32,
+) -> Result<u32, RequestError> {
+    let Some(raw) = raw else {
+        return Ok(default);
+    };
+    match raw.trim().parse::<u32>() {
+        Ok(v) if v >= 1 => Ok(v),
+        _ => Err(RequestError::invalid_parameter(format!(
+            "{} value '{}' is not a positive integer",
+            name, raw
+        ))),
+    }
+}
+
+/// Read GetFeatureInfo I or J (`alias` is the WMS 1.1.1 spelling, X / Y) for a
+/// map `size` pixels wide / high.
+///
+/// Absent: `MissingParameterValue`. Not an integer, negative, or outside
+/// `0..size`: `InvalidPoint` (WMS 1.3.0 7.4.3.7: "If the value of I or of J is
+/// invalid, the server shall issue a service exception (code = InvalidPoint)").
+pub fn parse_pixel_coordinate(
+    name: &str,
+    alias: &str,
+    size_name: &str,
+    raw: Option<&str>,
+    size: u32,
+) -> Result<u32, RequestError> {
+    let Some(raw) = raw else {
+        return Err(RequestError::new(
+            "MissingParameterValue",
+            format!("{} (or {}) parameter is required", name, alias),
+        ));
+    };
+    let invalid = |why: String| RequestError::new("InvalidPoint", why);
+    let value = raw.trim().parse::<u32>().map_err(|_| {
+        invalid(format!(
+            "{} parameter value '{}' is not a non-negative integer",
+            name, raw
+        ))
+    })?;
+    if value >= size {
+        return Err(invalid(format!(
+            "{} parameter value {} is out of range. Must be between 0 and {} ({}-1).",
+            name,
+            value,
+            size.saturating_sub(1),
+            size_name
+        )));
+    }
+    Ok(value)
+}
+
+/// STYLES must be empty (all defaults) or name exactly one style per layer
+/// (WMS 1.3.0 7.3.3.4: "a one-to-one correspondence between the values in the
+/// LAYERS parameter and the values in the STYLES parameter"). `STYLES=,` is a
+/// two-entry list of defaults.
+pub fn check_styles_count(styles: Option<&str>, layer_count: usize) -> Result<(), RequestError> {
+    let Some(styles) = styles.filter(|s| !s.is_empty()) else {
+        return Ok(());
+    };
+    let count = styles.split(',').count();
+    if count != layer_count {
+        return Err(RequestError::invalid_parameter(format!(
+            "STYLES lists {} styles for {} layers; give one style per layer or leave STYLES empty",
+            count, layer_count
+        )));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ------------------------------------------------------------------
+    // WX-039 / WX-040 / WX-041: integer parameters and STYLES
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn map_dimension_distinguishes_missing_from_malformed() {
+        assert_eq!(parse_map_dimension("WIDTH", None, 256), Ok(256));
+        assert_eq!(parse_map_dimension("WIDTH", Some("512"), 256), Ok(512));
+        assert_eq!(parse_map_dimension("WIDTH", Some(" 512 "), 256), Ok(512));
+        for bad in [
+            "abc",
+            "-5",
+            "1e3",
+            "0",
+            "",
+            "+",
+            "4294967296",
+            "12.0",
+            "\u{1F600}",
+        ] {
+            let e = parse_map_dimension("HEIGHT", Some(bad), 256).expect_err(bad);
+            assert_eq!(e.code, "InvalidParameterValue", "{bad:?}");
+            assert!(e.message.starts_with("HEIGHT"), "{}", e.message);
+        }
+    }
+
+    #[test]
+    fn pixel_coordinate_errors_use_the_codes_the_standard_names() {
+        let p = |raw: Option<&str>, size| parse_pixel_coordinate("I", "X", "WIDTH", raw, size);
+        assert_eq!(p(Some("0"), 256), Ok(0));
+        assert_eq!(p(Some("255"), 256), Ok(255));
+        assert_eq!(p(None, 256).unwrap_err().code, "MissingParameterValue");
+        for bad in ["-1", "1e3", "abc", "", "256", "4294967296", "1.5"] {
+            assert_eq!(
+                p(Some(bad), 256).unwrap_err().code,
+                "InvalidPoint",
+                "{bad:?}"
+            );
+        }
+        // no arithmetic underflow in the message when the size is degenerate
+        assert_eq!(p(Some("0"), 0).unwrap_err().code, "InvalidPoint");
+    }
+
+    #[test]
+    fn styles_must_match_layers_one_to_one_or_be_empty() {
+        assert!(check_styles_count(None, 3).is_ok());
+        assert!(check_styles_count(Some(""), 3).is_ok());
+        assert!(check_styles_count(Some("default"), 1).is_ok());
+        assert!(check_styles_count(Some("a,b"), 2).is_ok());
+        assert!(check_styles_count(Some(","), 2).is_ok(), "two defaults");
+        for (styles, layers) in [("a", 2), ("a,b,c", 2), (",", 1), ("a,", 1)] {
+            let e = check_styles_count(Some(styles), layers).unwrap_err();
+            assert_eq!(e.code, "InvalidParameterValue", "{styles:?} / {layers}");
+        }
+    }
 
     // ------------------------------------------------------------------
     // WX-032: BBOX axis order shared by GetMap and GetFeatureInfo

@@ -25,8 +25,9 @@ use crate::model_config::ModelDimensionRegistry;
 use crate::public_url::{fill_base_url, public_base_url, BASE_URL_PLACEHOLDER};
 use crate::state::AppState;
 use crate::wms_checks::{
-    check_layer_count, crs_is_web_mercator, layer_limit, parse_bgcolor, parse_map_bbox,
-    MapSizeLimits, WmsVersion,
+    check_layer_count, check_styles_count, crs_is_web_mercator, layer_limit, parse_bgcolor,
+    parse_map_bbox, parse_map_dimension, parse_pixel_coordinate, MapSizeLimits, RequestError,
+    WmsVersion,
 };
 use storage::ParameterAvailability;
 use wms_protocol::xml_escape;
@@ -291,17 +292,50 @@ pub struct WmsParams {
     pub j: Option<u32>,
     #[serde(alias = "FEATURE_COUNT")]
     pub feature_count: Option<u32>,
+    /// WIDTH exactly as sent (`width` is `None` both when WIDTH is absent and when
+    /// it is malformed; the handlers need to tell the two apart).
+    #[serde(skip)]
+    pub width_raw: Option<String>,
+    /// HEIGHT exactly as sent.
+    #[serde(skip)]
+    pub height_raw: Option<String>,
+    /// I (or X) exactly as sent.
+    #[serde(skip)]
+    pub i_raw: Option<String>,
+    /// J (or Y) exactly as sent.
+    #[serde(skip)]
+    pub j_raw: Option<String>,
 }
 
 impl WmsParams {
     /// Parse WMS parameters from a HashMap with case-insensitive keys.
     /// This complies with OGC WMS 1.3.0 spec section 6.8.1.
+    ///
+    /// If the map holds the same parameter under several spellings (`layers` and
+    /// `LAYERS`), the spelling that sorts first wins (upper case before lower
+    /// case), so the outcome no longer depends on HashMap iteration order. The
+    /// HTTP handler uses [`from_query_pairs`](Self::from_query_pairs), where the
+    /// first occurrence in the URL wins.
     pub fn from_query_map(query: &HashMap<String, String>) -> Self {
-        // Create a case-insensitive lookup map (keys are uppercase)
-        let ci_map: HashMap<String, &String> =
-            query.iter().map(|(k, v)| (k.to_uppercase(), v)).collect();
+        let mut pairs: Vec<(&str, &str)> = query
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        pairs.sort_unstable();
+        Self::from_query_pairs(pairs)
+    }
 
-        let get_str = |key: &str| -> Option<String> { ci_map.get(key).map(|s| (*s).clone()) };
+    /// Parse WMS parameters from query pairs in URL order. Parameter names are
+    /// case-insensitive (6.8.1); when a parameter is repeated, in any spelling,
+    /// the first occurrence is used.
+    pub fn from_query_pairs<'a>(pairs: impl IntoIterator<Item = (&'a str, &'a str)>) -> Self {
+        // Case-insensitive lookup map (keys are uppercase), first occurrence wins
+        let mut ci_map: HashMap<String, &'a str> = HashMap::new();
+        for (k, v) in pairs {
+            ci_map.entry(k.to_uppercase()).or_insert(v);
+        }
+
+        let get_str = |key: &str| -> Option<String> { ci_map.get(key).map(|s| s.to_string()) };
 
         let get_u32 = |key: &str| -> Option<u32> { ci_map.get(key).and_then(|s| s.parse().ok()) };
 
@@ -330,7 +364,20 @@ impl WmsParams {
             i: get_u32("I").or_else(|| get_u32("X")),
             j: get_u32("J").or_else(|| get_u32("Y")),
             feature_count: get_u32("FEATURE_COUNT"),
+            width_raw: get_str("WIDTH"),
+            height_raw: get_str("HEIGHT"),
+            i_raw: get_str("I").or_else(|| get_str("X")),
+            j_raw: get_str("J").or_else(|| get_str("Y")),
         }
+    }
+
+    /// WIDTH and HEIGHT of the requested map: 256 when absent,
+    /// `InvalidParameterValue` when present but not a positive integer.
+    pub fn map_size(&self) -> Result<(u32, u32), RequestError> {
+        Ok((
+            parse_map_dimension("WIDTH", self.width_raw.as_deref(), 256)?,
+            parse_map_dimension("HEIGHT", self.height_raw.as_deref(), 256)?,
+        ))
     }
 }
 
@@ -342,10 +389,12 @@ impl WmsParams {
 pub async fn wms_handler(
     Extension(state): Extension<Arc<AppState>>,
     headers: HeaderMap,
-    Query(query_map): Query<HashMap<String, String>>,
+    Query(query_pairs): Query<Vec<(String, String)>>,
 ) -> Response {
-    // Parse parameters with case-insensitive keys (OGC WMS 1.3.0 spec 6.8.1)
-    let params = WmsParams::from_query_map(&query_map);
+    // Parse parameters with case-insensitive keys (OGC WMS 1.3.0 spec 6.8.1);
+    // a repeated parameter resolves to its first occurrence in the URL
+    let params =
+        WmsParams::from_query_pairs(query_pairs.iter().map(|(k, v)| (k.as_str(), v.as_str())));
 
     // Normalize request parameter to match pattern
     let request = params.request.as_deref().map(|s| s.to_uppercase());
@@ -596,8 +645,11 @@ async fn wms_get_map(state: Arc<AppState>, params: WmsParams) -> Response {
         }
     };
 
-    let width = params.width.unwrap_or(256);
-    let height = params.height.unwrap_or(256);
+    // WIDTH / HEIGHT: a malformed or zero value is an error, not "use 256"
+    let (width, height) = match params.map_size() {
+        Ok(size) => size,
+        Err(e) => return wms_exception(e.code, &e.message, StatusCode::BAD_REQUEST),
+    };
     // Per OGC WMS 1.3.0 spec 7.3.3.4: Empty STYLES parameter means use default style
     let styles_param = params
         .styles
@@ -614,6 +666,16 @@ async fn wms_get_map(state: Arc<AppState>, params: WmsParams) -> Response {
         return wms_exception(
             "MissingParameterValue",
             "VERSION is required",
+            StatusCode::BAD_REQUEST,
+        );
+    }
+
+    // BBOX is mandatory (7.3.3.6). Without it the renderer used to fall back to a
+    // whole-world map through a code path that is not valid for every size.
+    if bbox.is_none() {
+        return wms_exception(
+            "MissingParameterValue",
+            "BBOX is required",
             StatusCode::BAD_REQUEST,
         );
     }
@@ -647,6 +709,11 @@ async fn wms_get_map(state: Arc<AppState>, params: WmsParams) -> Response {
         return wms_exception(e.code, &e.message, StatusCode::BAD_REQUEST);
     }
 
+    // STYLES is empty (defaults) or one style per layer (7.3.3.4)
+    if let Err(e) = check_styles_count(params.styles.as_deref(), layer_names.len()) {
+        return wms_exception(e.code, &e.message, StatusCode::BAD_REQUEST);
+    }
+
     // Dimension parameters from the request (validated per layer below)
     let dimensions = DimensionParams {
         time: params.time.clone(),
@@ -677,16 +744,6 @@ async fn wms_get_map(state: Arc<AppState>, params: WmsParams) -> Response {
                             StatusCode::BAD_REQUEST,
                         );
                     }
-    // BBOX is mandatory (7.3.3.6). Without it the renderer used to fall back to a
-    // whole-world map through a code path that is not valid for every size.
-    if bbox.is_none() {
-        return wms_exception(
-            "MissingParameterValue",
-            "BBOX is required",
-            StatusCode::BAD_REQUEST,
-        );
-    }
-
                 };
                 // Check for required dimensions (dimensions without default values)
                 for dim in &cite_layer.dimensions {
@@ -929,8 +986,11 @@ async fn wms_get_feature_info(state: Arc<AppState>, params: WmsParams) -> Respon
         }
     };
 
-    let width = params.width.unwrap_or(256);
-    let height = params.height.unwrap_or(256);
+    // WIDTH / HEIGHT of the map the click refers to (malformed or zero = error)
+    let (width, height) = match params.map_size() {
+        Ok(size) => size,
+        Err(e) => return wms_exception(e.code, &e.message, StatusCode::BAD_REQUEST),
+    };
     let crs = params.crs.as_deref().unwrap_or("EPSG:4326");
 
     // The map-request part of GetFeatureInfo obeys the same size limits as GetMap
@@ -943,53 +1003,16 @@ async fn wms_get_feature_info(state: Arc<AppState>, params: WmsParams) -> Respon
         return wms_exception(e.code(), &e.message(), e.status_code());
     }
 
-    let i = match params.i {
-        Some(i) => i,
-        None => {
-            return wms_exception(
-                "MissingParameterValue",
-                "I (or X) parameter is required",
-                StatusCode::BAD_REQUEST,
-            )
-        }
+    // I / J: required; anything that is not a pixel of the map is InvalidPoint
+    // (7.4.3.7), including values that are not integers at all
+    let i = match parse_pixel_coordinate("I", "X", "WIDTH", params.i_raw.as_deref(), width) {
+        Ok(i) => i,
+        Err(e) => return wms_exception(e.code, &e.message, StatusCode::BAD_REQUEST),
     };
-
-    let j = match params.j {
-        Some(j) => j,
-        None => {
-            return wms_exception(
-                "MissingParameterValue",
-                "J (or Y) parameter is required",
-                StatusCode::BAD_REQUEST,
-            )
-        }
+    let j = match parse_pixel_coordinate("J", "Y", "HEIGHT", params.j_raw.as_deref(), height) {
+        Ok(j) => j,
+        Err(e) => return wms_exception(e.code, &e.message, StatusCode::BAD_REQUEST),
     };
-
-    // Validate I parameter is within image bounds (0 to WIDTH-1)
-    if i >= width {
-        return wms_exception(
-            "InvalidPoint",
-            &format!(
-                "I parameter value {} is out of range. Must be between 0 and {} (WIDTH-1).",
-                i,
-                width - 1
-            ),
-            StatusCode::BAD_REQUEST,
-        );
-    }
-
-    // Validate J parameter is within image bounds (0 to HEIGHT-1)
-    if j >= height {
-        return wms_exception(
-            "InvalidPoint",
-            &format!(
-                "J parameter value {} is out of range. Must be between 0 and {} (HEIGHT-1).",
-                j,
-                height - 1
-            ),
-            StatusCode::BAD_REQUEST,
-        );
-    }
 
     // Parse INFO_FORMAT
     let info_format = match params.info_format.as_deref() {
@@ -2742,6 +2765,59 @@ mod tests {
         assert_eq!(e.code(), "NoApplicableCode");
         assert_eq!(e.status_code(), StatusCode::INTERNAL_SERVER_ERROR);
         assert!(e.message().contains("gfs_TMP"), "{}", e.message());
+    }
+
+    // ------------------------------------------------------------------
+    // WX-039 / WX-041: GetMap parameter checks
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn bbox_validation_rejects_non_finite_and_malformed_values() {
+        let v = |b: &str| validate_bbox(Some(b), Some("EPSG:4326"), Some("1.3.0"));
+        assert!(v("30,-100,40,-90").is_ok());
+        for bad in [
+            "NaN,-100,40,-90",
+            "30,-100,inf,-90",
+            "-inf,-100,40,-90",
+            "30,-100,40,-90,x",
+            "30,-100,40",
+            "30,-100,40,abc",
+            "40,-100,30,-90", // min > max
+            "30,-100,30,-90", // zero height
+        ] {
+            let e = v(bad).expect_err(bad);
+            assert_eq!(e.code(), "InvalidParameterValue", "{bad}");
+            assert_eq!(e.status_code(), StatusCode::BAD_REQUEST);
+        }
+    }
+
+    #[test]
+    fn only_advertised_formats_are_accepted() {
+        for f in ["image/png", "image/jpeg", "image/webp", "IMAGE/PNG"] {
+            assert!(validate_format(Some(f)).is_ok(), "{f}");
+        }
+        // image/gif was accepted and answered with a PNG
+        for f in ["image/gif", "image/tiff", "text/html", ""] {
+            let e = validate_format(Some(f)).expect_err(f);
+            assert_eq!(e.code(), "InvalidFormat", "{f}");
+        }
+        // every accepted format is advertised in the capabilities, and vice versa
+        let doc = build(None).xml;
+        let getmap = &doc[doc.find("<GetMap>").unwrap()..doc.find("</GetMap>").unwrap()];
+        for f in SUPPORTED_FORMATS {
+            assert!(getmap.contains(&format!("<Format>{f}</Format>")), "{f}");
+        }
+        assert_eq!(getmap.matches("<Format>").count(), SUPPORTED_FORMATS.len());
+    }
+
+    #[test]
+    fn no_data_for_a_dimension_value_is_invalid_dimension_value() {
+        // F-OGC-22: "No data found" used to be MissingDimensionValue
+        let e = WmsError::from_rendering_error(
+            "No data found for gfs/TMP at hour 999 level 2 m above ground".to_string(),
+        );
+        assert_eq!(e.code(), "InvalidDimensionValue");
+        assert_eq!(e.status_code(), StatusCode::NOT_FOUND);
     }
 
     #[test]

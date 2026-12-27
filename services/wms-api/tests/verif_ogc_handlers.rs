@@ -262,10 +262,11 @@ fn ok_wms_parameter_names_are_case_insensitive() {
     assert_eq!(p.query_layers.as_deref(), Some("gfs_TMP"));
 }
 
-/// F-OGC-09. The parser drops what it cannot parse, so the handler cannot tell a malformed
-/// value from a missing one (wms.rs:302 `get_u32`): GetMap then renders 256x256
-/// (wms.rs:589-590), GetFeatureInfo reports "I is required" instead of InvalidPoint
-/// (wms.rs:940-960; WMS 1.3.0 7.4.3.7).
+/// F-OGC-09. The typed fields drop what they cannot parse (`width`, `i`, ... are `None` for
+/// a malformed value exactly as for a missing one). Since WX-040 the handlers no longer use
+/// them for that decision: the raw strings are kept (`width_raw`, `i_raw`, ...) and
+/// `WmsParams::map_size` / `wms_checks::parse_pixel_coordinate` report malformed values —
+/// see `ok_f_ogc_09_malformed_integers_are_errors_not_defaults`.
 #[test]
 fn char_f_ogc_09_malformed_integers_are_indistinguishable_from_missing() {
     let p = WmsParams::from_query_map(&q(&[
@@ -279,6 +280,60 @@ fn char_f_ogc_09_malformed_integers_are_indistinguishable_from_missing() {
         (p.width, p.height, p.i, p.j, p.feature_count),
         (None, None, None, None, None)
     );
+}
+
+/// F-OGC-09 / F-PANIC-06 (WX-040, WX-039). `WIDTH=abc` / `HEIGHT=-5` / `WIDTH=0` are
+/// InvalidParameterValue instead of a 256 px map (or a panic for 0); `I=-1` / `J=1e3` are
+/// InvalidPoint (WMS 1.3.0 7.4.3.7) instead of "I parameter is required".
+#[test]
+fn ok_f_ogc_09_malformed_integers_are_errors_not_defaults() {
+    use wms_api::wms_checks::parse_pixel_coordinate;
+
+    // absent: the historical default
+    let p = WmsParams::from_query_map(&q(&[("LAYERS", "gfs_TMP")]));
+    assert_eq!(p.map_size(), Ok((256, 256)));
+    let p = WmsParams::from_query_map(&q(&[("WIDTH", "800"), ("HEIGHT", "600")]));
+    assert_eq!(p.map_size(), Ok((800, 600)));
+
+    for (w, h) in [
+        ("abc", "256"),
+        ("256", "-5"),
+        ("0", "256"),
+        ("256", "0"),
+        ("", "256"),
+        ("1e3", "256"),
+        ("99999999999", "256"),
+    ] {
+        let p = WmsParams::from_query_map(&q(&[("WIDTH", w), ("HEIGHT", h)]));
+        let e = p.map_size().expect_err("malformed size must be rejected");
+        assert_eq!(e.code, "InvalidParameterValue", "WIDTH={w} HEIGHT={h}");
+    }
+
+    let p = WmsParams::from_query_map(&q(&[("I", "-1"), ("Y", "1e3")]));
+    assert_eq!(
+        (p.i_raw.as_deref(), p.j_raw.as_deref()),
+        (Some("-1"), Some("1e3"))
+    );
+    let i = parse_pixel_coordinate("I", "X", "WIDTH", p.i_raw.as_deref(), 256).unwrap_err();
+    let j = parse_pixel_coordinate("J", "Y", "HEIGHT", p.j_raw.as_deref(), 256).unwrap_err();
+    assert_eq!((i.code, j.code), ("InvalidPoint", "InvalidPoint"));
+    let missing = parse_pixel_coordinate("I", "X", "WIDTH", None, 256).unwrap_err();
+    assert_eq!(missing.code, "MissingParameterValue");
+}
+
+/// F-OGC-22 (WX-041). A parameter repeated under different spellings no longer resolves by
+/// HashMap iteration order: in URL order the first occurrence wins; from a map, the
+/// spelling that sorts first (upper case) wins. Either way it is the same on every request.
+#[test]
+fn ok_f_ogc_22_duplicate_parameters_resolve_deterministically() {
+    for _ in 0..50 {
+        let p = WmsParams::from_query_pairs([("layers", "a"), ("LAYERS", "b"), ("Layers", "c")]);
+        assert_eq!(p.layers.as_deref(), Some("a"));
+        let p = WmsParams::from_query_pairs([("LAYERS", "b"), ("layers", "a")]);
+        assert_eq!(p.layers.as_deref(), Some("b"));
+        let p = WmsParams::from_query_map(&q(&[("layers", "a"), ("LAYERS", "b"), ("Layers", "c")]));
+        assert_eq!(p.layers.as_deref(), Some("b"));
+    }
 }
 
 /// F-OGC-08. The WMS dimension parameters defined by the standard for the dimensions this
