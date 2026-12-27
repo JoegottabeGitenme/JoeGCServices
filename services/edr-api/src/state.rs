@@ -223,6 +223,9 @@ impl AppState {
         self.availability_cache.invalidate_all().await;
         // The cached /collections body was built from the old config.
         self.collections_snapshot.invalidate().await;
+        // Cached /locations responses were rendered from the old config (parameters,
+        // levels, units, location definitions) and would be served for up to their TTL.
+        self.location_cache.clear().await;
 
         Ok(())
     }

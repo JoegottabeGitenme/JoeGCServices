@@ -20,7 +20,7 @@
 //!   the cached body was built from the old config).
 
 use std::future::Future;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -50,6 +50,11 @@ pub struct SnapshotCache {
     build_lock: Mutex<()>,
     /// True while a background refresh is running (single-flight).
     refreshing: AtomicBool,
+    /// Counts [`SnapshotCache::invalidate`] calls. A build remembers the count it started
+    /// under and stores its body only if the count is still the same: a build that was
+    /// running when the cache was invalidated was made from what the invalidation
+    /// declared out of date, and storing it would serve that as fresh for a whole TTL.
+    generation: AtomicU64,
 }
 
 impl SnapshotCache {
@@ -59,7 +64,26 @@ impl SnapshotCache {
             entry: RwLock::new(None),
             build_lock: Mutex::new(()),
             refreshing: AtomicBool::new(false),
+            generation: AtomicU64::new(0),
         }
+    }
+
+    /// Store `body` as the fresh value, unless the cache was invalidated since
+    /// `generation` was read (the body was built from superseded inputs). Returns
+    /// whether it was stored.
+    async fn store_if_current(&self, body: Arc<String>, generation: u64) -> bool {
+        // The count is compared under the write lock `invalidate` clears the entry
+        // under, and `invalidate` bumps it BEFORE taking that lock: either this sees
+        // the new count and stores nothing, or it stores first and is cleared after.
+        let mut entry = self.entry.write().await;
+        if self.generation.load(Ordering::Acquire) != generation {
+            return false;
+        }
+        *entry = Some(Entry {
+            body,
+            built_at: Instant::now(),
+        });
+        true
     }
 
     /// Age of the cached value, if any.
@@ -71,8 +95,10 @@ impl SnapshotCache {
             .map(|e| e.built_at.elapsed())
     }
 
-    /// Drop the cached value; the next request rebuilds.
+    /// Drop the cached value; the next request rebuilds. A build that is running now
+    /// (background refresh, warm-up or a cold request's) does not store its result.
     pub async fn invalidate(&self) {
+        self.generation.fetch_add(1, Ordering::AcqRel);
         *self.entry.write().await = None;
     }
 
@@ -83,12 +109,10 @@ impl SnapshotCache {
         Fut: Future<Output = Option<String>>,
     {
         let _guard = self.build_lock.lock().await;
+        let generation = self.generation.load(Ordering::Acquire);
         match build().await {
             Some(body) => {
-                *self.entry.write().await = Some(Entry {
-                    body: Arc::new(body),
-                    built_at: Instant::now(),
-                });
+                self.store_if_current(Arc::new(body), generation).await;
                 true
             }
             None => false,
@@ -126,12 +150,12 @@ impl SnapshotCache {
             // Someone else finished while we waited.
             return Some((Arc::clone(&e.body), Served::Fresh));
         }
+        let generation = self.generation.load(Ordering::Acquire);
         let body = build().await?;
         let body = Arc::new(body);
-        *self.entry.write().await = Some(Entry {
-            body: Arc::clone(&body),
-            built_at: Instant::now(),
-        });
+        // Invalidated while building: this caller still gets the body it waited for,
+        // but it is not kept; the next request builds from the current inputs.
+        self.store_if_current(Arc::clone(&body), generation).await;
         Some((body, Served::Built))
     }
 
@@ -160,11 +184,9 @@ impl SnapshotCache {
                 }
             }
             let _release = Release(Arc::clone(&this));
+            let generation = this.generation.load(Ordering::Acquire);
             if let Some(body) = build().await {
-                *this.entry.write().await = Some(Entry {
-                    body: Arc::new(body),
-                    built_at: Instant::now(),
-                });
+                this.store_if_current(Arc::new(body), generation).await;
             }
         });
     }
@@ -382,6 +404,66 @@ mod tests {
         assert!(c.age().await.is_none());
         let (b, how) = c.get(counting(&n)).await.unwrap();
         assert_eq!((b.as_str(), how), ("v2", Served::Built));
+    }
+
+    /// WX-142: a background refresh that started before `invalidate()` (a config reload)
+    /// used to store its old-config body afterwards, as fresh for a whole TTL.
+    #[tokio::test]
+    async fn a_refresh_running_when_the_cache_is_invalidated_does_not_store_its_result() {
+        let c = cache(100);
+        c.get(|| std::future::ready(Some("old".to_string())))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(130)).await; // stale
+
+        // Starts the background refresh, which is still building...
+        let (b, how) = c
+            .get(|| async {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                Some("built from the old config".to_string())
+            })
+            .await
+            .unwrap();
+        assert_eq!((b.as_str(), how), ("old", Served::Stale));
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        // ...when the config is reloaded.
+        c.invalidate().await;
+        tokio::time::sleep(Duration::from_millis(250)).await; // the refresh has finished
+
+        assert!(
+            c.age().await.is_none(),
+            "the refresh that predates the invalidation stored its body"
+        );
+        let (b, how) = c
+            .get(|| std::future::ready(Some("new".to_string())))
+            .await
+            .unwrap();
+        assert_eq!((b.as_str(), how), ("new", Served::Built));
+    }
+
+    /// The same for a cold build: the caller that waited gets its body, the cache does not
+    /// keep it.
+    #[tokio::test]
+    async fn a_cold_build_running_when_the_cache_is_invalidated_is_served_but_not_kept() {
+        let c = cache(60_000);
+        let building = {
+            let c = Arc::clone(&c);
+            tokio::spawn(async move {
+                c.get(|| async {
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                    Some("built from the old config".to_string())
+                })
+                .await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        c.invalidate().await;
+        let (b, how) = building.await.unwrap().unwrap();
+        assert_eq!(
+            (b.as_str(), how),
+            ("built from the old config", Served::Built)
+        );
+        assert!(c.age().await.is_none());
     }
 
     #[tokio::test]
