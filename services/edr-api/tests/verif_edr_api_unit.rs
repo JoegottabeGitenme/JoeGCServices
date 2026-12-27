@@ -141,13 +141,18 @@ fn f_edr_17_area_size_estimate_is_within_a_factor_of_two_of_the_body() {
     );
     let body = serde_json::to_string_pretty(&coverage).unwrap().len();
 
-    // area.rs:726-734
-    let estimate = ResponseSizeEstimate::for_area(1, 1, 1, 4.0, 0.05);
+    // WX-075: the check before the read (`for_area` with an assumed 0.05 degree resolution)
+    // cannot know this collection is 0.01 degree; the handlers now check again with the size
+    // of the region they read (`for_grid`, area.rs after `geometry.axes`). That second check is
+    // the one that has to be within a factor of two, so it is what is measured here. (The test
+    // used to call `for_area(.., 0.05)`, which no bytes-per-value figure can make right for a
+    // grid 25 times denser than it assumes.)
+    let estimate = ResponseSizeEstimate::for_grid(1, 1, 1, nx, ny);
 
     // the same ratio at the collection's own limit: 250 sq degrees x 4 parameters
     let per_cell = body as f64 / (nx * ny) as f64;
     let at_limit_cells = 250.0 / (0.01 * 0.01) * 4.0;
-    let at_limit_estimate = ResponseSizeEstimate::for_area(4, 1, 1, 250.0, 0.05);
+    let at_limit_estimate = ResponseSizeEstimate::for_grid(4, 1, 1, 2500, 1000);
     let mrms = LimitsConfig {
         max_parameters_per_request: 4,
         max_response_size_mb: 50,

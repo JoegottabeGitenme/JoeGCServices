@@ -706,6 +706,17 @@ async fn radius_query(
     // Build x and y coordinate arrays: where each cell really is (see `RegionGeometry`)
     let (x_values, y_values) = geometry.axes(&region);
 
+    // The size limit again, now that the grid's real size is known (the check before the read
+    // guessed the cell count from an assumed 0.05 degree resolution)
+    let sized =
+        ResponseSizeEstimate::for_grid(params_to_query.len(), 1, 1, region.width, region.height);
+    if let Err(limit_err) = sized.check_limits(&model_config.limits) {
+        return error_response(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            ExceptionResponse::payload_too_large(limit_err.to_string()),
+        );
+    }
+
     // Build the time axis: the valid time of the dataset that was read (the instant the values
     // are for), not the requested instant and not every instant of a list or interval
     let t_values = query_time.map(|_| vec![super::rfc3339_z(valid_time)]);

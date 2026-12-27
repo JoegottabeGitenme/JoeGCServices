@@ -1113,6 +1113,18 @@ async fn area_query(
     // really is, which depends on how the region was made (see `RegionGeometry`)
     let (x_values, y_values) = geometry.axes(&region);
 
+    // The size limit again, now that the grid's real size is known: the check before the read
+    // had to guess the cell count from an assumed 0.05 degree resolution, which a finer
+    // collection (MRMS: 0.01) exceeds 25 times over. Before the other parameters are read.
+    let sized =
+        ResponseSizeEstimate::for_grid(params_to_query.len(), 1, 1, region.width, region.height);
+    if let Err(limit_err) = sized.check_limits(&model_config.limits) {
+        return error_response(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            ExceptionResponse::payload_too_large(limit_err.to_string()),
+        );
+    }
+
     // Build the time axis: the valid time of the dataset that was read, which is the instant
     // the values are for. Not the requested instant (the catalog answers with the nearest
     // dataset), and not every instant of a list or interval (only this one was read).

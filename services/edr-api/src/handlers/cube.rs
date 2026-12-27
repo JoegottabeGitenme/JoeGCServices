@@ -600,6 +600,22 @@ async fn cube_query(
             cap_cells(grid.width, grid.height, max_grid_cells)
         };
 
+        // The size limit again, with the real output size (the check before the read guessed
+        // the cell count from an assumed 0.05 degree resolution)
+        let sized = ResponseSizeEstimate::for_grid(
+            params_to_query.len(),
+            1,
+            z_values.len(),
+            out_width,
+            out_height,
+        );
+        if let Err(limit_err) = sized.check_limits(&model_config.limits) {
+            return error_response(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                ExceptionResponse::payload_too_large(limit_err.to_string()),
+            );
+        }
+
         // Build domain with Regular axes (start/stop/num format) from the cells themselves:
         // first cell centre, last cell centre, count. `t` is the valid time of the dataset that
         // was read: the instant the values are for, not the requested one (nearest dataset).
