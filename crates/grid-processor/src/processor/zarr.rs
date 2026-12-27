@@ -385,6 +385,14 @@ impl<S: ReadableStorageTraits + Send + Sync + 'static> ZarrGridProcessor<S> {
             }
         };
 
+        // A box that misses the grid has no cells, and so no chunks. `min` is only clamped at 0
+        // and `max` only at the grid size, so a box past the east / south edge gives min > max;
+        // dividing those by the chunk size could still name the last, partial chunk (its nominal
+        // extent reaches past the grid), which was then read for a region of negative size.
+        if min_col >= max_col || min_row >= max_row {
+            return Vec::new();
+        }
+
         // Convert grid indices to chunk indices
         let min_chunk_x = min_col / chunk_w;
         let max_chunk_x = ((max_col + chunk_w - 1) / chunk_w).min(self.metadata.num_chunks.0);
@@ -577,12 +585,13 @@ impl<S: ReadableStorageTraits + Send + Sync + 'static> ZarrGridProcessor<S> {
             }
         };
 
-        let out_width = max_col - min_col;
-        let out_height = max_row - min_row;
-
-        if out_width == 0 || out_height == 0 {
+        // An empty intersection is an empty region (never `max - min` on a box past the edge)
+        if min_col >= max_col || min_row >= max_row {
             return Ok(GridRegion::new(vec![], 0, 0, *bbox, (res_x, res_y)));
         }
+
+        let out_width = max_col - min_col;
+        let out_height = max_row - min_row;
 
         // Allocate output buffer
         let mut output = vec![self.metadata.fill_value; out_width * out_height];
