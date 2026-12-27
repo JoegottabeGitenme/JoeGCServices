@@ -245,20 +245,23 @@ pub fn plan_time_queries(
                     }
                     (None, None) => QueryStrategy::Unavailable,
                 },
-                TemporalInterpolationMethod::Nearest => {
-                    let nearest = if let (Some(before_time), Some(after_time)) = (before, after) {
+                TemporalInterpolationMethod::Nearest => match (before, after) {
+                    (Some(before_time), Some(after_time)) => {
                         let dist_before = (*target_time - before_time).num_seconds().abs();
                         let dist_after = (after_time - *target_time).num_seconds().abs();
-                        if dist_before <= dist_after {
+                        QueryStrategy::Nearest(if dist_before <= dist_after {
                             before_time
                         } else {
                             after_time
-                        }
-                    } else {
-                        before.or(after).unwrap_or(available_times[0])
-                    };
-                    QueryStrategy::Nearest(nearest)
-                }
+                        })
+                    }
+                    (Some(nearest), None) | (None, Some(nearest)) => {
+                        QueryStrategy::Nearest(nearest)
+                    }
+                    // no instants at all: there is no nearest one (this indexed
+                    // `available_times[0]` and panicked on an empty list)
+                    (None, None) => QueryStrategy::Unavailable,
+                },
                 TemporalInterpolationMethod::None => QueryStrategy::Exact(*target_time),
             }
         } else {
@@ -543,14 +546,26 @@ async fn position_query(
         None
     };
 
-    // Fetch available times and temporal extent from catalog
+    // Fetch available times and temporal extent from catalog. A catalog failure is not "this
+    // collection holds no instants": answering from an empty list would turn every requested
+    // instant into a null (or, before WX-082, index the empty list and panic the task).
     let model_name = &model_config.model;
-    let model_run_times = state
+    let model_run_times = match state
         .catalog
         .get_model_run_valid_times(model_name, &params_to_query)
         .await
-        .ok()
-        .unwrap_or_default();
+    {
+        Ok(times) => times,
+        Err(e) => {
+            tracing::error!("Failed to list the valid times of {}: {}", model_name, e);
+            return error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                ExceptionResponse::service_unavailable(
+                    "The catalog could not be queried for this collection's times; try again",
+                ),
+            );
+        }
+    };
 
     // Every instant any run holds: what an explicit instant is checked against and what
     // interpolation brackets with.
@@ -1628,5 +1643,30 @@ mod tests {
         let empty = plan_time_queries(&requested, &[], TemporalInterpolationMethod::Linear);
         assert!(empty.iter().all(|(_, s)| *s == QueryStrategy::Unavailable));
         assert_eq!(empty.len(), requested.len());
+    }
+
+    // ---- WX-082 ----
+
+    #[test]
+    fn interpolation_nearest_with_no_instants_is_nulls_not_a_panic() {
+        let requested = [t(0, 0, 0), t(1, 0, 0)];
+        let plan = plan_time_queries(&requested, &[], TemporalInterpolationMethod::Nearest);
+        assert_eq!(
+            plan,
+            vec![
+                (t(0, 0, 0), QueryStrategy::Unavailable),
+                (t(1, 0, 0), QueryStrategy::Unavailable),
+            ]
+        );
+        // with instants, outside the range on either side: the end instant
+        let available = [t(3, 0, 0), t(4, 0, 0)];
+        let plan = plan_time_queries(
+            &[t(1, 0, 0), t(9, 0, 0), t(3, 20, 0)],
+            &available,
+            TemporalInterpolationMethod::Nearest,
+        );
+        assert_eq!(plan[0].1, QueryStrategy::Nearest(t(3, 0, 0)));
+        assert_eq!(plan[1].1, QueryStrategy::Nearest(t(4, 0, 0)));
+        assert_eq!(plan[2].1, QueryStrategy::Nearest(t(3, 0, 0)));
     }
 }
