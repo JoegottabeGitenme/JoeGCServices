@@ -464,7 +464,7 @@ parameters:
   # ((N-1)-N hours). `time_range` pins the run total, which is what this layer has always
   # served (it used to be picked only because it comes first in the file).
   - name: APCP
-    description: "Total Precipitation"
+    description: "Precipitation accumulated since the start of the run (run total; raw NOAA values)"
     grib2:
       discipline: 0
       category: 1

@@ -384,6 +384,10 @@ pub async fn ingest_grib2(
                     if msg_minute != 0 {
                         annotate_forecast_minute(&mut zarr_metadata, msg_minute);
                     }
+                    if let Some(range) = &message.product_definition.time_range {
+                        // which accumulation / averaging window the raw values cover (WX-111)
+                        annotate_statistical_window(&mut zarr_metadata, range);
+                    }
                     // U/V are stored earth-relative (rotated above when the grid needed it)
                     if crate::wind::vector_component(
                         message.indicator.discipline,
@@ -734,6 +738,59 @@ fn annotate_forecast_minute(zarr_metadata: &mut serde_json::Value, minute: u32) 
         map.insert(
             "forecast_minute".to_string(),
             serde_json::Value::from(minute),
+        );
+    }
+}
+
+/// What a statistically processed field (an accumulation, average, maximum or minimum) covers,
+/// for the dataset's zarr metadata key `statistical_window` (WX-111).
+///
+/// The stored values are NOAA's, untouched; this says which window they belong to, because
+/// one parameter name means different windows per model and per step: GFS `APCP` is the
+/// accumulation since the last 6-hourly reset ("6-9 hour"), HRRR `APCP` the total since the
+/// start of the run ("0-6 hour").
+pub fn statistical_window_json(range: &grib2_parser::StatisticalRange) -> serde_json::Value {
+    let process = match range.process {
+        0 => "average",
+        1 => "accumulation",
+        2 => "maximum",
+        3 => "minimum",
+        4 => "difference",
+        _ => "other",
+    };
+    let hours = |minutes: u32| {
+        if minutes % 60 == 0 {
+            (minutes / 60).to_string()
+        } else {
+            format!("{:.2}", minutes as f64 / 60.0)
+        }
+    };
+    serde_json::json!({
+        "process": process,
+        "process_code": range.process,
+        "start_minutes": range.start_minutes,
+        "end_minutes": range.end_minutes,
+        "length_minutes": range.length_minutes(),
+        // true: the window began at the reference time (a run total at this step)
+        "since_run_start": range.start_minutes == 0,
+        "label": format!(
+            "{}-{} hour {}",
+            hours(range.start_minutes),
+            hours(range.end_minutes),
+            process
+        ),
+    })
+}
+
+/// Add [`statistical_window_json`] to a dataset's zarr metadata.
+fn annotate_statistical_window(
+    zarr_metadata: &mut serde_json::Value,
+    range: &grib2_parser::StatisticalRange,
+) {
+    if let serde_json::Value::Object(map) = zarr_metadata {
+        map.insert(
+            "statistical_window".to_string(),
+            statistical_window_json(range),
         );
     }
 }

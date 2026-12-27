@@ -534,7 +534,7 @@ parameters:
   # clients difference it across the 00/06/12/18Z resets. Use `window: run_total` to serve
   # the run total instead; that changes the meaning of every stored value (see WX-111).
   - name: APCP
-    description: "Total Precipitation"
+    description: "Precipitation accumulated since the last 6-hourly reset of the run (6-hourly bucket, window 1-6 h; raw NOAA values)"
     grib2:
       discipline: 0
       category: 1

@@ -33,7 +33,9 @@ pub mod wind;
 
 // Re-exports
 pub use error::{IngestionError, Result};
-pub use grib2::{damage_error, plan_messages, MessagePlan, PlannedDataset, Unreadable};
+pub use grib2::{
+    damage_error, plan_messages, statistical_window_json, MessagePlan, PlannedDataset, Unreadable,
+};
 pub use ingester::{IngestOptions, Ingester, IngestionResult};
 pub use metadata::{
     detect_file_type, extract_forecast_hour, extract_model_from_filename, extract_mrms_param,
