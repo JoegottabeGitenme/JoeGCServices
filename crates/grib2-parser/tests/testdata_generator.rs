@@ -328,7 +328,13 @@ impl Grib2Builder {
         section.extend_from_slice(&0u16.to_be_bytes()); // Template 5.0
 
         section.extend_from_slice(&reference_value.to_be_bytes()); // Reference value
-        section.extend_from_slice(&binary_scale_factor.to_be_bytes()); // Binary scale factor
+                                                                   // Binary scale factor: sign-magnitude, like every GRIB2 integer (not two's complement)
+        let e_encoded: u16 = if binary_scale_factor < 0 {
+            0x8000 | binary_scale_factor.unsigned_abs()
+        } else {
+            binary_scale_factor as u16
+        };
+        section.extend_from_slice(&e_encoded.to_be_bytes());
         section.extend_from_slice(&0i16.to_be_bytes()); // Decimal scale factor
         section.push(bits_per_value);
         section.push(0); // Original field type (floating point)

@@ -977,13 +977,23 @@ pub fn parse_data_representation(data: &[u8]) -> Result<DataRepresentation, Grib
     } else {
         0.0
     };
+    // E and D are sign-magnitude like every GRIB2 integer (regulation 92.1.5): the top bit
+    // is the sign. Read as two's complement, E = -2 (0x8002) became -32766.
+    let sign_magnitude_i16 = |hi: u8, lo: u8| -> i16 {
+        let magnitude = (u16::from_be_bytes([hi, lo]) & 0x7FFF) as i16;
+        if hi & 0x80 != 0 {
+            -magnitude
+        } else {
+            magnitude
+        }
+    };
     let binary_scale_factor = if template_data.len() >= 6 {
-        i16::from_be_bytes([template_data[4], template_data[5]])
+        sign_magnitude_i16(template_data[4], template_data[5])
     } else {
         0
     };
     let decimal_scale_factor = if template_data.len() >= 8 {
-        i16::from_be_bytes([template_data[6], template_data[7]])
+        sign_magnitude_i16(template_data[6], template_data[7])
     } else {
         0
     };
