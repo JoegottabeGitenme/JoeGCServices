@@ -152,6 +152,32 @@ impl WmsError {
     }
 }
 
+/// The spatial reference system of a GetMap / GetFeatureInfo request: the
+/// `CRS` parameter (WMS 1.3.0 7.3.3.5) or `SRS` (1.1.1 7.2.3.5; either
+/// spelling is read for either version). It is mandatory: a request without
+/// it, or with an empty value, is `MissingParameterValue`.
+///
+/// It used to default to EPSG:4326. With 1.3.0 that silently decided the axis
+/// order of BBOX as well (lat,lon), so a client that forgot CRS and sent a
+/// lon,lat or Web Mercator BBOX got a map of somewhere else with HTTP 200.
+fn require_crs<'a>(crs: Option<&'a str>, version: Option<&str>) -> Result<&'a str, RequestError> {
+    match crs.map(str::trim).filter(|c| !c.is_empty()) {
+        Some(crs) => Ok(crs),
+        None => {
+            // Name the parameter the way the request's version does
+            let name = if version.is_some_and(|v| v.trim().starts_with("1.1")) {
+                "SRS"
+            } else {
+                "CRS"
+            };
+            Err(RequestError::new(
+                "MissingParameterValue",
+                format!("{name} is required"),
+            ))
+        }
+    }
+}
+
 /// Validate that the CRS is supported
 fn validate_crs(crs: Option<&str>) -> Result<(), WmsError> {
     let crs_str = crs.unwrap_or("EPSG:4326");
@@ -712,6 +738,24 @@ async fn wms_get_filtered_capabilities(
 // GetMap
 // ============================================================================
 
+/// GetMap.
+///
+/// Mandatory parameters (WMS 1.3.0 Table 8) and what this server does when one
+/// is absent:
+///
+/// | Parameter | Absent |
+/// |-----------|--------|
+/// | VERSION, LAYERS, BBOX | `MissingParameterValue` |
+/// | CRS (SRS in 1.1.1) | `MissingParameterValue` ([`require_crs`]) |
+/// | STYLES | lenient: every layer's default style |
+/// | WIDTH, HEIGHT | lenient: 256 (a malformed or zero value is an error) |
+/// | FORMAT | lenient: `image/png` (an unsupported value is `InvalidFormat`) |
+///
+/// The leniency for STYLES / WIDTH / HEIGHT / FORMAT is deliberate (owner
+/// decision on WX-041): the standard marks them mandatory, but Leaflet-style
+/// clients and existing scripts omit them and the defaults cannot change what
+/// part of the world is drawn. CRS can (it also decides the BBOX axis order),
+/// so that one is strict.
 async fn wms_get_map(state: Arc<AppState>, params: WmsParams) -> Response {
     use crate::metrics::Timer;
 
@@ -741,7 +785,6 @@ async fn wms_get_map(state: Arc<AppState>, params: WmsParams) -> Response {
         .filter(|s| !s.is_empty())
         .unwrap_or("default");
     let bbox = params.bbox.as_deref();
-    let crs = params.crs.as_deref();
     let format = params.format.as_deref();
     let version = params.version.as_deref();
 
@@ -753,6 +796,12 @@ async fn wms_get_map(state: Arc<AppState>, params: WmsParams) -> Response {
             StatusCode::BAD_REQUEST,
         );
     }
+
+    // CRS (SRS in 1.1.1) is mandatory: no default (see `require_crs`)
+    let crs = match require_crs(params.crs.as_deref(), version) {
+        Ok(crs) => Some(crs),
+        Err(e) => return wms_exception(e.code, &e.message, StatusCode::BAD_REQUEST),
+    };
 
     // BBOX is mandatory (7.3.3.6). Without it the renderer used to fall back to a
     // whole-world map through a code path that is not valid for every size.
@@ -1123,6 +1172,14 @@ fn render_pool_error_response(error: &PoolError) -> Response {
 // GetFeatureInfo
 // ============================================================================
 
+/// GetFeatureInfo.
+///
+/// QUERY_LAYERS, BBOX, I / J and CRS (SRS in 1.1.1) are required
+/// (`MissingParameterValue`; `InvalidPoint` for I / J outside the map). The
+/// rest of the map-request part is lenient, as in [`wms_get_map`] and by the
+/// same owner decision (WX-041): VERSION, LAYERS and STYLES may be absent
+/// (QUERY_LAYERS names what is queried), WIDTH / HEIGHT default to 256,
+/// INFO_FORMAT to `text/html`.
 async fn wms_get_feature_info(state: Arc<AppState>, params: WmsParams) -> Response {
     use wms_protocol::{FeatureInfoResponse, InfoFormat};
 
@@ -1154,7 +1211,11 @@ async fn wms_get_feature_info(state: Arc<AppState>, params: WmsParams) -> Respon
         Ok(size) => size,
         Err(e) => return wms_exception(e.code, &e.message, StatusCode::BAD_REQUEST),
     };
-    let crs = params.crs.as_deref().unwrap_or("EPSG:4326");
+    // CRS (SRS in 1.1.1) is mandatory: no default (see `require_crs`)
+    let crs = match require_crs(params.crs.as_deref(), params.version.as_deref()) {
+        Ok(crs) => crs,
+        Err(e) => return wms_exception(e.code, &e.message, StatusCode::BAD_REQUEST),
+    };
 
     // The map-request part of GetFeatureInfo obeys the same size limits as GetMap
     if let Err(e) = MapSizeLimits::from_env().check(width, height) {
@@ -2438,8 +2499,22 @@ fn build_layer_dimensions_xml(
             .and_then(|l| l.advertised_default_level(&sorted_levels))
             .or(sorted_levels.first().map(|s| s.as_str()))
             .unwrap_or("");
+        // units / unitSymbol (C.2): read from the level strings (hPa for
+        // pressure levels, m for heights, none for mixed or named levels) or
+        // set per layer with `elevation_units`
+        let units = match layer {
+            Some(layer) => layer.elevation_units_for(&sorted_levels).to_string(),
+            None => crate::layer_config::derive_elevation_units(&sorted_levels).to_string(),
+        };
+        let unit_symbol = if units.is_empty() {
+            String::new()
+        } else {
+            format!(r#" unitSymbol="{}""#, xml_escape(&units))
+        };
         dimensions.push_str(&format!(
-            r#"<Dimension name="ELEVATION" units="" default="{}">{}</Dimension>"#,
+            r#"<Dimension name="ELEVATION" units="{}"{} default="{}">{}</Dimension>"#,
+            xml_escape(&units),
+            unit_symbol,
             xml_escape(default_level),
             xml_escape(&level_values)
         ));
@@ -2896,6 +2971,120 @@ mod tests {
         assert!(dims.contains("&lt;500 mb"), "{dims}");
         assert!(dims.contains("a&amp;b &quot;quoted&quot; level"), "{dims}");
         assert!(!dims.contains("<500"), "{dims}");
+    }
+
+    /// WX-041 (owner decision): a GetMap / GetFeatureInfo without CRS (SRS in
+    /// 1.1.1) is MissingParameterValue, not a map in EPSG:4326.
+    #[test]
+    fn a_missing_crs_or_srs_is_missing_parameter_value() {
+        // present, under either name (the parser folds SRS into `crs`)
+        for pairs in [[("CRS", "EPSG:3857")], [("srs", "EPSG:3857")]] {
+            let p = WmsParams::from_query_pairs(pairs);
+            assert_eq!(
+                require_crs(p.crs.as_deref(), Some("1.3.0")),
+                Ok("EPSG:3857")
+            );
+        }
+        assert_eq!(require_crs(Some(" CRS:84 "), None), Ok("CRS:84"));
+
+        // absent or empty: the parameter is named as the request's version names it
+        let getmap = WmsParams::from_query_pairs([
+            ("SERVICE", "WMS"),
+            ("VERSION", "1.3.0"),
+            ("REQUEST", "GetMap"),
+            ("LAYERS", "gfs_TMP"),
+            ("BBOX", "-90,-180,90,180"),
+        ]);
+        let e = require_crs(getmap.crs.as_deref(), getmap.version.as_deref()).unwrap_err();
+        assert_eq!(
+            (e.code, e.message.as_str()),
+            ("MissingParameterValue", "CRS is required")
+        );
+        for (crs, version, name) in [
+            (None, Some("1.1.1"), "SRS"),
+            (None, Some("1.1.0"), "SRS"),
+            (Some(""), Some("1.3.0"), "CRS"),
+            (Some("  "), None, "CRS"),
+            (None, None, "CRS"),
+        ] {
+            let e = require_crs(crs, version).unwrap_err();
+            assert_eq!(e.code, "MissingParameterValue", "{crs:?} {version:?}");
+            assert_eq!(e.message, format!("{name} is required"));
+        }
+
+        // both operations go through it: no EPSG:4326 default is left in them
+        let source = include_str!("wms.rs");
+        let handlers = &source[source.find("async fn wms_get_map(").unwrap()
+            ..source.find("fn feature_info_error(").unwrap()];
+        assert_eq!(
+            handlers
+                .matches("require_crs(params.crs.as_deref()")
+                .count(),
+            2
+        );
+        assert!(!handlers.contains(r#"params.crs.as_deref().unwrap_or("#));
+
+        // the documented leniency is unchanged: WIDTH / HEIGHT default to 256
+        assert_eq!(getmap.map_size().map_err(|e| e.code), Ok((256, 256)));
+        assert!(validate_format(None).is_ok());
+        assert!(check_styles_count(None, 2).is_ok());
+    }
+
+    /// WX-041: the ELEVATION dimension states its unit (C.2) when its values
+    /// have one.
+    #[test]
+    fn the_elevation_dimension_states_units_derived_from_its_levels() {
+        let times = &["2026-10-08T12:00:00Z"];
+        let elevation = |levels: &[&str], layer: Option<&crate::layer_config::LayerConfig>| {
+            let xml = build_layer_dimensions_xml(&avail(times, &[0], levels), false, layer);
+            let at = xml
+                .find(r#"<Dimension name="ELEVATION""#)
+                .expect("ELEVATION");
+            xml[at..xml[at..].find('>').unwrap() + at + 1].to_string()
+        };
+        assert_eq!(
+            elevation(&["500 mb", "850 mb", "1000 mb"], None),
+            r#"<Dimension name="ELEVATION" units="hPa" unitSymbol="hPa" default="1000 mb">"#
+        );
+        assert_eq!(
+            elevation(&["2 m above ground", "10 m above ground"], None),
+            r#"<Dimension name="ELEVATION" units="m" unitSymbol="m" default="2 m above ground">"#
+        );
+        // mixed or named levels: no unit claimed (and no unitSymbol)
+        assert_eq!(
+            elevation(&["2 m above ground", "500 mb"], None),
+            r#"<Dimension name="ELEVATION" units="" default="2 m above ground">"#
+        );
+        // per-layer override, and the default level the layer really serves
+        let layer = crate::layer_config::LayerConfig {
+            elevation_units: Some("cm".to_string()),
+            levels: vec![crate::layer_config::LevelConfig {
+                value: "40 cm depth".to_string(),
+                default: true,
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            elevation(&["10 cm depth", "40 cm depth"], Some(&layer)),
+            r#"<Dimension name="ELEVATION" units="cm" unitSymbol="cm" default="40 cm depth">"#
+        );
+
+        // in the real document, and carried into the 1.1.1 form
+        let (layers, dims) = real_config();
+        let mut availability = HashMap::new();
+        availability.insert(
+            "gfs_HGT".to_string(),
+            avail(times, &[0], &["500 mb", "850 mb"]),
+        );
+        let doc = build_wms_capabilities_xml_v2(&layers, &availability, &dims, None);
+        assert!(is_well_formed(&doc.xml));
+        assert!(
+            doc.xml.contains(r#"<Dimension name="ELEVATION" units="hPa" unitSymbol="hPa" default="500 mb">850 mb,500 mb</Dimension>"#),
+            "{}",
+            doc.xml
+        );
+        let doc_111 = capabilities_111_from_130(&doc.xml).unwrap();
+        assert!(doc_111.contains(r#"units="hPa""#) && doc_111.contains(r#"unitSymbol="hPa""#));
     }
 
     #[test]

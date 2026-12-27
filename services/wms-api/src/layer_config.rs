@@ -328,6 +328,10 @@ pub struct LayerConfig {
     /// `default`) for that level is drawn with it; levels not listed use the
     /// style file's default. See [`LayerConfig::effective_style`].
     pub level_styles: HashMap<String, String>,
+    /// Unit of the ELEVATION dimension (YAML `elevation_units`, optional):
+    /// overrides what [`derive_elevation_units`] reads from the level strings,
+    /// e.g. `cm` for soil-depth levels. An empty string states "no unit".
+    pub elevation_units: Option<String>,
 }
 
 /// Level strings compared the way requests spell them: `850 mb`, `850_mb`
@@ -337,7 +341,43 @@ fn same_level(a: &str, b: &str) -> bool {
     norm(a) == norm(b)
 }
 
+/// Unit of an ELEVATION dimension whose values are `levels`, derived from the
+/// level strings: `hPa` when every level is a pressure level (`500 mb`,
+/// `850 hPa`; 1 mb = 1 hPa), `m` when every level is a height (`2 m above
+/// ground`, `100 m above MSL`), and empty when the levels are mixed or are
+/// named surfaces (`surface`, `cloud base`, `0-10 cm depth`) - there is no one
+/// unit to state then, and a wrong one is worse than none.
+pub fn derive_elevation_units<S: AsRef<str>>(levels: &[S]) -> &'static str {
+    fn unit_of(level: &str) -> Option<&'static str> {
+        let (number, rest) = level.trim().split_once(' ')?;
+        number.parse::<f64>().ok()?;
+        let rest = rest.trim();
+        if rest.eq_ignore_ascii_case("mb") || rest.eq_ignore_ascii_case("hPa") {
+            Some("hPa")
+        } else if rest == "m" || rest.starts_with("m above ") {
+            Some("m")
+        } else {
+            None
+        }
+    }
+    let mut units = levels.iter().map(|l| unit_of(l.as_ref()));
+    match units.next() {
+        Some(Some(first)) if units.all(|u| u == Some(first)) => first,
+        _ => "",
+    }
+}
+
 impl LayerConfig {
+    /// `units` (and `unitSymbol`) of this layer's ELEVATION dimension when it
+    /// advertises `levels`: the layer's `elevation_units` override if the
+    /// config has one, else [`derive_elevation_units`].
+    pub fn elevation_units_for<S: AsRef<str>>(&self, levels: &[S]) -> &str {
+        match self.elevation_units.as_deref() {
+            Some(units) => units.trim(),
+            None => derive_elevation_units(levels),
+        }
+    }
+
     /// The style this layer is drawn with by default at `level` (`None`: the
     /// layer's default level), if the layer config names one (`level_styles`).
     /// `None` means "the default style of the style file".
@@ -537,6 +577,8 @@ struct YamlLayer {
     accumulation: bool,
     #[serde(default)]
     level_styles: HashMap<String, String>,
+    #[serde(default)]
+    elevation_units: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -697,6 +739,7 @@ impl LayerConfigRegistry {
                 requires: l.requires,
                 accumulation: l.accumulation,
                 level_styles: l.level_styles,
+                elevation_units: l.elevation_units,
             })
             .collect();
 
@@ -1475,6 +1518,67 @@ mod tests {
         // hrrr_PRMSL never had data (HRRR has no PRMSL) and was renamed, not kept as a dead twin
         assert!(r.get_layer("hrrr_PRMSL").is_none());
         assert!(r.get_layer_by_param("hrrr", "PRMSL").is_none());
+    }
+
+    // ------------------------------------------------------------------
+    // ELEVATION dimension units (WX-041)
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn elevation_units_come_from_the_level_strings_or_the_layer_override() {
+        // pressure levels, either spelling
+        assert_eq!(
+            derive_elevation_units(&["1000 mb", "500 mb", "10 mb"]),
+            "hPa"
+        );
+        assert_eq!(derive_elevation_units(&["850 hPa", "500 mb"]), "hPa");
+        // heights, above ground or above mean sea level
+        assert_eq!(
+            derive_elevation_units(&["2 m above ground", "10 m above ground"]),
+            "m"
+        );
+        assert_eq!(derive_elevation_units(&["100 m above MSL"]), "m");
+        // mixed, named surfaces, other quantities, nothing: no unit
+        assert_eq!(derive_elevation_units(&["2 m above ground", "500 mb"]), "");
+        assert_eq!(derive_elevation_units(&["surface", "500 mb"]), "");
+        assert_eq!(derive_elevation_units(&["surface", "cloud base"]), "");
+        assert_eq!(
+            derive_elevation_units(&["0-10 cm depth", "10-40 cm depth"]),
+            ""
+        );
+        assert_eq!(derive_elevation_units(&["10 cm depth"]), "");
+        assert_eq!(derive_elevation_units(&["mb", "x mb"]), "");
+        assert_eq!(derive_elevation_units::<&str>(&[]), "");
+
+        // the layer's own levels, and the override key
+        let r = real_layers();
+        let hgt = r.get_layer("gfs_HGT").expect("gfs_HGT");
+        assert_eq!(hgt.elevation_units, None);
+        assert_eq!(hgt.elevation_units_for(&hgt.level_values()), "hPa");
+        let mut soil = LayerConfig {
+            elevation_units: Some("cm".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            soil.elevation_units_for(&["10 cm depth", "40 cm depth"]),
+            "cm"
+        );
+        // an explicit empty override silences a derived unit
+        soil.elevation_units = Some(String::new());
+        assert_eq!(soil.elevation_units_for(&["500 mb", "850 mb"]), "");
+
+        // the key is read from YAML
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("layers")).unwrap();
+        std::fs::write(
+            dir.path().join("layers/x.yaml"),
+            "model: x\ndisplay_name: X\nlayers:\n  - id: x_SOILW\n    parameter: SOILW\n    title: Soil\n    style_file: soil_moisture.json\n    elevation_units: cm\n    levels:\n      - value: \"10 cm depth\"\n      - value: \"40 cm depth\"\n",
+        )
+        .unwrap();
+        let loaded = LayerConfigRegistry::load_from_directory(dir.path());
+        let layer = loaded.get_layer("x_SOILW").expect("x_SOILW");
+        assert_eq!(layer.elevation_units.as_deref(), Some("cm"));
+        assert_eq!(layer.elevation_units_for(&layer.level_values()), "cm");
     }
 
     // ------------------------------------------------------------------

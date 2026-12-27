@@ -49,6 +49,7 @@ layers:
 | `units.conversion` | No | Unit conversion function name |
 | `levels` | No | Available vertical levels |
 | `level_styles` | No | Default style per level: map of a `levels[].value` to a style name of `style_file`. Used when a request has no style (`STYLES=` / `default`) for that level; levels not listed use the style file's default. The style mapped to the default level is advertised as the layer's default style. Example: `gfs_HGT` in `gfs.yaml` |
+| `elevation_units` | No | Unit of the layer's ELEVATION dimension in WMS capabilities (`units` / `unitSymbol`). Normally derived from the level strings: `hPa` when all levels are pressure levels (`500 mb`), `m` when all are heights (`2 m above ground`), none when they are mixed or named surfaces. Set this to override, e.g. `elevation_units: cm` for soil-depth levels, or `""` to state no unit |
 | `composite` | No | True if layer combines multiple parameters |
 | `requires` | No | Required parameters for composite layers |
 | `accumulation` | No | True for accumulated values (precipitation) |
