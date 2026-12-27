@@ -2486,7 +2486,8 @@
             }
 
             // ---- Maps mode ----
-            function wmtsTemplate(l) { return `/wmts/rest/${l.id}/${l.style}/WebMercatorQuad/{z}/{x}/{y}.png`; }
+            // WMTS REST template order is {TileMatrix}/{TileRow}/{TileCol}: z / y / x (not the XYZ order)
+            function wmtsTemplate(l) { return `/wmts/rest/${l.id}/${l.style}/WebMercatorQuad/{z}/{y}/{x}.png`; }
             function mercator(lng, lat) {
                 lat = Math.max(-85.0511, Math.min(85.0511, lat));
                 const R = 6378137;
