@@ -74,6 +74,11 @@ fn stamp_ingest_revision(
     Some(stamped)
 }
 
+/// What `mark_model_expired` would mark: same predicate, counted instead of updated.
+const PREVIEW_MODEL_EXPIRATION_SQL: &str =
+    "SELECT COUNT(*), COALESCE(SUM(file_size), 0)::bigint FROM datasets \
+     WHERE model = $1 AND reference_time < $2 AND status = 'available'";
+
 /// (rows stored at path `$1`, how many of them are not `expired`).
 const PATH_EXPIRY_STATE_SQL: &str = "SELECT COUNT(*), \
      COALESCE(SUM(CASE WHEN status = 'expired' THEN 0 ELSE 1 END), 0)::bigint \
@@ -1105,20 +1110,23 @@ impl Catalog {
 
     /// Preview what datasets would be expired for a specific model based on retention.
     /// Returns count and total size of datasets that would be purged.
+    ///
+    /// Filters on `reference_time`, exactly like the real expiry
+    /// ([`Catalog::mark_model_expired`]); it used to filter on `valid_time`, which counted
+    /// the early hours of runs that are not expiring and missed the late hours of runs that
+    /// are (WX-142). The runs retention protects (`keep_latest_runs`, newest complete run)
+    /// are NOT subtracted here, so the preview is an upper bound.
     pub async fn preview_model_expiration(
         &self,
         model: &str,
         older_than: DateTime<Utc>,
     ) -> WmsResult<PurgePreview> {
-        let row = sqlx::query_as::<_, (i64, Option<i64>)>(
-            "SELECT COUNT(*), COALESCE(SUM(file_size), 0) FROM datasets \
-             WHERE model = $1 AND valid_time < $2 AND status = 'available'",
-        )
-        .bind(model)
-        .bind(older_than)
-        .fetch_one(&self.pool)
-        .await
-        .map_err(|e| WmsError::DatabaseError(format!("Query failed: {}", e)))?;
+        let row = sqlx::query_as::<_, (i64, Option<i64>)>(PREVIEW_MODEL_EXPIRATION_SQL)
+            .bind(model)
+            .bind(older_than)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(|e| WmsError::DatabaseError(format!("Query failed: {}", e)))?;
 
         Ok(PurgePreview {
             dataset_count: row.0 as u64,
@@ -3247,6 +3255,14 @@ mod tests {
         assert_eq!(entry(Some(metadata)).version_token(), "r1798286400f3m0");
         assert_eq!(entry(None).version_token(), "r1798286400f3m0");
         assert_eq!(stamp_ingest_revision(None, first_ingest), None);
+    }
+
+    #[test]
+    fn the_purge_preview_uses_the_predicate_of_the_real_expiry() {
+        // WX-142: mark_model_expired filters on reference_time; the preview said valid_time
+        assert!(PREVIEW_MODEL_EXPIRATION_SQL
+            .contains("WHERE model = $1 AND reference_time < $2 AND status = 'available'"));
+        assert!(!PREVIEW_MODEL_EXPIRATION_SQL.contains("valid_time"));
     }
 
     #[test]
