@@ -11,7 +11,7 @@
 
 use axum::{
     extract::{Extension, Path, Query, RawQuery},
-    http::{header, StatusCode},
+    http::{header, HeaderMap, StatusCode},
     response::Response,
 };
 use std::collections::HashMap;
@@ -28,12 +28,14 @@ use super::common::{
 };
 use crate::layer_config::LayerConfigRegistry;
 use crate::model_config::ModelDimensionRegistry;
+use crate::public_url::{fill_base_url, public_base_url, BASE_URL_PLACEHOLDER};
 use crate::state::AppState;
 use crate::tile_version::{
     resolve_latest_version, tile_cache_keys, wind_barb_components, AvailabilityMemo,
     ResolvedTileDims, TileCacheKeys, TileCachePlan,
 };
 use storage::ParameterAvailability;
+use wms_protocol::xml_escape;
 
 // ============================================================================
 // WMTS Parameters (case-insensitive parsing per OGC spec)
@@ -147,9 +149,10 @@ fn decode_query_component(raw: &str) -> String {
 // ============================================================================
 
 /// WMTS KVP (Key-Value Pair) handler with case-insensitive parameter parsing
-#[instrument(skip(state))]
+#[instrument(skip(state, headers))]
 pub async fn wmts_kvp_handler(
     Extension(state): Extension<Arc<AppState>>,
+    headers: HeaderMap,
     RawQuery(raw_query): RawQuery,
 ) -> Response {
     // Parse query string with case-insensitive parameter names per OGC spec
@@ -193,7 +196,12 @@ pub async fn wmts_kvp_handler(
     };
 
     match request.to_uppercase().as_str() {
-        "GETCAPABILITIES" => wmts_get_capabilities(state, &params).await,
+        "GETCAPABILITIES" => {
+            // The advertised endpoints follow PUBLIC_BASE_URL, else the
+            // request's Forwarded / X-Forwarded-* / Host headers.
+            let base_url = public_base_url(&headers);
+            wmts_get_capabilities(state, &params, &base_url).await
+        }
         "GETTILE" => {
             // Validate required LAYER parameter
             let layer = match params.layer.as_deref() {
@@ -987,7 +995,15 @@ pub async fn xyz_tile_handler(
 // GetCapabilities
 // ============================================================================
 
-async fn wmts_get_capabilities(state: Arc<AppState>, params: &WmtsKvpParams) -> Response {
+///
+/// The document is built and cached with [`BASE_URL_PLACEHOLDER`] where the
+/// service URL goes and filled per request, so one client's `Host` /
+/// `X-Forwarded-*` headers never reach another client through the cache.
+async fn wmts_get_capabilities(
+    state: Arc<AppState>,
+    params: &WmtsKvpParams,
+    base_url: &str,
+) -> Response {
     // Optional layer filter (`layer=` / `layers=`): answer for just those layers.
     // On GetCapabilities `LAYER` is not a standard parameter, so it is read
     // here only, never in GetTile. Filtered documents are cheap to build (one
@@ -995,17 +1011,12 @@ async fn wmts_get_capabilities(state: Arc<AppState>, params: &WmtsKvpParams) -> 
     // reserved for the full document.
     let requested = parse_layer_names(params.layer.as_deref(), params.layers.as_deref());
     if !requested.is_empty() {
-        return wmts_get_filtered_capabilities(state, requested).await;
+        return wmts_get_filtered_capabilities(state, requested, base_url).await;
     }
 
     // Check cache first
     if let Some(cached_xml) = state.capabilities_cache.get_wmts().await {
-        return Response::builder()
-            .status(StatusCode::OK)
-            .header(header::CONTENT_TYPE, "application/xml")
-            .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
-            .body(cached_xml.into())
-            .unwrap();
+        return wmts_capabilities_response(fill_base_url(&cached_xml, base_url));
     }
 
     // Build capabilities from layer configs (config-driven approach)
@@ -1066,10 +1077,10 @@ async fn wmts_get_capabilities(state: Arc<AppState>, params: &WmtsKvpParams) -> 
     )
     .xml;
 
-    // Cache the result
+    // Cache the document with the placeholder, never with a request's URL
     state.capabilities_cache.set_wmts(xml.clone()).await;
 
-    wmts_capabilities_response(xml)
+    wmts_capabilities_response(fill_base_url(&xml, base_url))
 }
 
 fn wmts_capabilities_response(xml: String) -> Response {
@@ -1088,7 +1099,11 @@ fn wmts_capabilities_response(xml: String) -> Response {
 /// layer with no data (omitted by the full document too) also fails. WMTS has
 /// no `LayerNotDefined` code, so both use `InvalidParameterValue` with
 /// `locator="layer"`, matching GetTile's unknown-layer response.
-async fn wmts_get_filtered_capabilities(state: Arc<AppState>, requested: Vec<String>) -> Response {
+async fn wmts_get_filtered_capabilities(
+    state: Arc<AppState>,
+    requested: Vec<String>,
+    base_url: &str,
+) -> Response {
     let layer_not_defined = |msg: String| {
         wmts_exception_with_locator(
             "InvalidParameterValue",
@@ -1146,7 +1161,7 @@ async fn wmts_get_filtered_capabilities(state: Arc<AppState>, requested: Vec<Str
         return layer_not_defined(layers_message(&without_data, "has no data available"));
     }
 
-    wmts_capabilities_response(doc.xml)
+    wmts_capabilities_response(fill_base_url(&doc.xml, base_url))
 }
 
 // ============================================================================
@@ -2032,8 +2047,12 @@ fn build_wmts_capabilities_xml_v2(
                 continue;
             }
 
-            let layer_id = format!("{}_{}", model_id, layer.parameter);
-            let layer_title = format!("{} - {}", model_config.display_name, layer.title);
+            // Config text goes into the document escaped: a title such as
+            // "Wind & Gust" or a level with '<' must not break the XML.
+            let layer_id = xml_escape(&key).into_owned();
+            let layer_title =
+                xml_escape(&format!("{} - {}", model_config.display_name, layer.title))
+                    .into_owned();
 
             // Build dimensions for this specific layer
             let time_dimensions = build_layer_time_dimensions_wmts(availability, is_observational);
@@ -2068,15 +2087,17 @@ fn build_wmts_capabilities_xml_v2(
       <TileMatrixSetLink>
         <TileMatrixSet>WorldCRS84Quad</TileMatrixSet>
       </TileMatrixSetLink>
-      <ResourceURL format="image/png" resourceType="tile" template="http://localhost:8080/wmts/rest/{}/{{Style}}/{{TileMatrixSet}}/{{TileMatrix}}/{{TileRow}}/{{TileCol}}.png"/>
-      <ResourceURL format="image/jpeg" resourceType="tile" template="http://localhost:8080/wmts/rest/{}/{{Style}}/{{TileMatrixSet}}/{{TileMatrix}}/{{TileRow}}/{{TileCol}}.jpg"/>
-      <ResourceURL format="image/webp" resourceType="tile" template="http://localhost:8080/wmts/rest/{}/{{Style}}/{{TileMatrixSet}}/{{TileMatrix}}/{{TileRow}}/{{TileCol}}.webp"/>
+      <ResourceURL format="image/png" resourceType="tile" template="{base}/wmts/rest/{}/{{Style}}/{{TileMatrixSet}}/{{TileMatrix}}/{{TileRow}}/{{TileCol}}.png"/>
+      <ResourceURL format="image/jpeg" resourceType="tile" template="{base}/wmts/rest/{}/{{Style}}/{{TileMatrixSet}}/{{TileMatrix}}/{{TileRow}}/{{TileCol}}.jpg"/>
+      <ResourceURL format="image/webp" resourceType="tile" template="{base}/wmts/rest/{}/{{Style}}/{{TileMatrixSet}}/{{TileMatrix}}/{{TileRow}}/{{TileCol}}.webp"/>
     </Layer>"#,
                 layer_title, layer_id,
                 west, south, east, north,
                 styles,
                 time_dimensions, elevation_dim,
-                layer_id, layer_id, layer_id
+                layer_id, layer_id, layer_id,
+                // Service URL: a placeholder, filled per request (fill_base_url)
+                base = BASE_URL_PLACEHOLDER
             ));
             emitted.push(key);
         }
@@ -2135,7 +2156,7 @@ fn build_wmts_capabilities_xml_v2(
                     bbox: wind1.bbox.clone(),
                 };
 
-                let layer_id = format!("{}_WIND_BARBS", model_id);
+                let layer_id = xml_escape(&wind_barbs_name).into_owned();
                 let time_dimensions =
                     build_layer_time_dimensions_wmts(&wind_availability, is_observational);
                 let elevation_dim = build_layer_elevation_dimension_wmts(&wind_availability.levels);
@@ -2158,14 +2179,15 @@ fn build_wmts_capabilities_xml_v2(
 {}{}
       <TileMatrixSetLink><TileMatrixSet>WebMercatorQuad</TileMatrixSet></TileMatrixSetLink>
       <TileMatrixSetLink><TileMatrixSet>WorldCRS84Quad</TileMatrixSet></TileMatrixSetLink>
-      <ResourceURL format="image/png" resourceType="tile" template="http://localhost:8080/wmts/rest/{}/{{Style}}/{{TileMatrixSet}}/{{TileMatrix}}/{{TileRow}}/{{TileCol}}.png"/>
-      <ResourceURL format="image/jpeg" resourceType="tile" template="http://localhost:8080/wmts/rest/{}/{{Style}}/{{TileMatrixSet}}/{{TileMatrix}}/{{TileRow}}/{{TileCol}}.jpg"/>
-      <ResourceURL format="image/webp" resourceType="tile" template="http://localhost:8080/wmts/rest/{}/{{Style}}/{{TileMatrixSet}}/{{TileMatrix}}/{{TileRow}}/{{TileCol}}.webp"/>
+      <ResourceURL format="image/png" resourceType="tile" template="{base}/wmts/rest/{}/{{Style}}/{{TileMatrixSet}}/{{TileMatrix}}/{{TileRow}}/{{TileCol}}.png"/>
+      <ResourceURL format="image/jpeg" resourceType="tile" template="{base}/wmts/rest/{}/{{Style}}/{{TileMatrixSet}}/{{TileMatrix}}/{{TileRow}}/{{TileCol}}.jpg"/>
+      <ResourceURL format="image/webp" resourceType="tile" template="{base}/wmts/rest/{}/{{Style}}/{{TileMatrixSet}}/{{TileMatrix}}/{{TileRow}}/{{TileCol}}.webp"/>
     </Layer>"#,
-                    model_config.display_name, layer_id,
+                    xml_escape(&model_config.display_name), layer_id,
                     west, south, east, north,
                     time_dimensions, elevation_dim,
-                    layer_id, layer_id, layer_id
+                    layer_id, layer_id, layer_id,
+                    base = BASE_URL_PLACEHOLDER
                 ));
                 emitted.push(wind_barbs_name);
             }
@@ -2195,7 +2217,7 @@ fn build_wmts_capabilities_xml_v2(
   </ows:ServiceProvider>
   <ows:OperationsMetadata>
     <ows:Operation name="GetCapabilities">
-      <ows:DCP><ows:HTTP><ows:Get xlink:href="http://localhost:8080/wmts?"/></ows:HTTP></ows:DCP>
+      <ows:DCP><ows:HTTP><ows:Get xlink:href="{base}/wmts?"/></ows:HTTP></ows:DCP>
       <ows:Constraint name="GetEncoding">
         <ows:AllowedValues>
           <ows:Value>KVP</ows:Value>
@@ -2203,7 +2225,7 @@ fn build_wmts_capabilities_xml_v2(
       </ows:Constraint>
     </ows:Operation>
     <ows:Operation name="GetTile">
-      <ows:DCP><ows:HTTP><ows:Get xlink:href="http://localhost:8080/wmts?"/></ows:HTTP></ows:DCP>
+      <ows:DCP><ows:HTTP><ows:Get xlink:href="{base}/wmts?"/></ows:HTTP></ows:DCP>
       <ows:Constraint name="GetEncoding">
         <ows:AllowedValues>
           <ows:Value>KVP</ows:Value>
@@ -2225,7 +2247,10 @@ fn build_wmts_capabilities_xml_v2(
     </TileMatrixSet>
   </Contents>
 </Capabilities>"#,
-        layers, webmercator_tile_matrices, wgs84_tile_matrices
+        layers,
+        webmercator_tile_matrices,
+        wgs84_tile_matrices,
+        base = BASE_URL_PLACEHOLDER
     );
 
     CapabilitiesDoc {
@@ -2289,7 +2314,7 @@ fn build_layer_time_dimensions_wmts(
             availability
                 .times
                 .iter()
-                .map(|v| format!("        <Value>{}</Value>", v))
+                .map(|v| format!("        <Value>{}</Value>", xml_escape(&v.to_string())))
                 .collect::<Vec<_>>()
                 .join("\n")
         };
@@ -2304,7 +2329,8 @@ fn build_layer_time_dimensions_wmts(
         <Default>{}</Default>
 {}
       </Dimension>"#,
-            default, time_values
+            xml_escape(default),
+            time_values
         )
     } else {
         let run_values = if availability.times.is_empty() {
@@ -2313,7 +2339,7 @@ fn build_layer_time_dimensions_wmts(
             availability
                 .times
                 .iter()
-                .map(|v| format!("        <Value>{}</Value>", v))
+                .map(|v| format!("        <Value>{}</Value>", xml_escape(&v.to_string())))
                 .collect::<Vec<_>>()
                 .join("\n")
         };
@@ -2329,7 +2355,7 @@ fn build_layer_time_dimensions_wmts(
             availability
                 .forecast_hours
                 .iter()
-                .map(|v| format!("        <Value>{}</Value>", v))
+                .map(|v| format!("        <Value>{}</Value>", xml_escape(&v.to_string())))
                 .collect::<Vec<_>>()
                 .join("\n")
         };
@@ -2346,7 +2372,10 @@ fn build_layer_time_dimensions_wmts(
         <Default>{}</Default>
 {}
       </Dimension>"#,
-            run_default, run_values, forecast_default, forecast_values
+            xml_escape(run_default),
+            run_values,
+            forecast_default,
+            forecast_values
         )
     }
 }
@@ -2366,7 +2395,7 @@ fn build_layer_elevation_dimension_wmts(levels: &[String]) -> String {
 
     let values = sorted
         .iter()
-        .map(|v| format!("        <Value>{}</Value>", v))
+        .map(|v| format!("        <Value>{}</Value>", xml_escape(&v.to_string())))
         .collect::<Vec<_>>()
         .join("\n");
     let default = sorted.first().map(|s| s.as_str()).unwrap_or("");
@@ -2378,7 +2407,8 @@ fn build_layer_elevation_dimension_wmts(levels: &[String]) -> String {
         <Default>{}</Default>
 {}
       </Dimension>"#,
-        default, values
+        xml_escape(default),
+        values
     )
 }
 
@@ -2864,7 +2894,7 @@ mod tests {
         ] {
             // the capabilities builder advertises this pair ...
             let advertised = format!(
-                "<ResourceURL format=\"{format}\" resourceType=\"tile\" template=\"http://localhost:8080/wmts/rest/{{}}/{{{{Style}}}}/{{{{TileMatrixSet}}}}/{{{{TileMatrix}}}}/{{{{TileRow}}}}/{{{{TileCol}}}}.{extension}"
+                "<ResourceURL format=\"{format}\" resourceType=\"tile\" template=\"{{base}}/wmts/rest/{{}}/{{{{Style}}}}/{{{{TileMatrixSet}}}}/{{{{TileMatrix}}}}/{{{{TileRow}}}}/{{{{TileCol}}}}.{extension}"
             );
             assert!(source.contains(&advertised), "not advertised: {advertised}");
             // ... and the handlers serve it
@@ -3482,6 +3512,51 @@ mod tests {
         let start = xml[..at].rfind("<Layer>")?;
         let end = xml[at..].find("</Layer>")? + at + "</Layer>".len();
         Some(xml[start..end].to_string())
+    }
+
+    /// WX-027 (F-OGC-11): every endpoint in the document is the public base
+    /// URL of the request, never the listen address, and the cached form
+    /// carries only the placeholder.
+    #[test]
+    fn capabilities_endpoints_use_the_public_base_url_not_localhost() {
+        let raw = build(None, &hrrr_availability()).xml;
+        assert!(!raw.contains("localhost"));
+        // 2 ows:Get + 3 ResourceURL for each of the 5 layers
+        assert_eq!(raw.matches(BASE_URL_PLACEHOLDER).count(), 2 + 3 * 5);
+        let xml = fill_base_url(&raw, "https://weather.example.org/wx");
+        assert!(!xml.contains(BASE_URL_PLACEHOLDER));
+        assert!(is_well_formed(&xml));
+        assert_eq!(
+            xml.matches(r#"<ows:Get xlink:href="https://weather.example.org/wx/wmts?"/>"#)
+                .count(),
+            2
+        );
+        assert!(xml.contains(
+            r#"template="https://weather.example.org/wx/wmts/rest/hrrr_TMP/{Style}/{TileMatrixSet}/{TileMatrix}/{TileRow}/{TileCol}.png""#
+        ));
+        // header-derived URLs of two requests do not leak into each other
+        let other = fill_base_url(&raw, "http://127.0.0.1:8080");
+        assert!(!other.contains("weather.example.org"));
+    }
+
+    /// WX-025: dimension values and defaults from the catalog are escaped.
+    #[test]
+    fn capabilities_text_from_the_catalog_is_escaped() {
+        let levels = ["a<b & c".to_string(), "500 mb".to_string()];
+        let xml = build_layer_elevation_dimension_wmts(&levels);
+        assert!(xml.contains("<Value>a&lt;b &amp; c</Value>"), "{xml}");
+        assert!(xml.contains("<Default>a&lt;b &amp; c</Default>"), "{xml}");
+        let a = ParameterAvailability {
+            times: vec!["2026<&".to_string()],
+            forecast_hours: vec![0],
+            levels: vec![],
+            bbox: wms_common::BoundingBox::new(-1.0, -1.0, 1.0, 1.0),
+        };
+        for observational in [true, false] {
+            let xml = build_layer_time_dimensions_wmts(&a, observational);
+            assert!(!xml.contains("2026<&"), "{xml}");
+            assert!(xml.contains("<Default>2026&lt;&amp;</Default>"), "{xml}");
+        }
     }
 
     #[test]
