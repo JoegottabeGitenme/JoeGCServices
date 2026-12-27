@@ -21,6 +21,39 @@ pub struct MemoryPressureMonitor {
     target: f64,
     /// Check interval
     check_interval: Duration,
+    /// When the chunk cache was last cleared under pressure
+    last_chunk_clear: std::sync::Mutex<Option<std::time::Instant>>,
+}
+
+/// Minimum time between two pressure-triggered clears of the chunk cache.
+///
+/// The chunk cache can only be cleared whole (4 GiB in production). Freed
+/// memory is returned to the allocator, not necessarily to the OS, so RSS need
+/// not fall after a clear; the monitor then found the process still above the
+/// threshold at the next check and cleared the cache again, every 30 s, for as
+/// long as RSS stayed high - every render in between re-read its chunks from
+/// object storage. One clear per cool-down bounds that.
+pub const CHUNK_CACHE_CLEAR_COOLDOWN: Duration = Duration::from_secs(300);
+
+/// Whether a pressure pass should clear the chunk cache.
+///
+/// `bytes_to_free` is how far RSS is above the target, `chunk_cache_bytes`
+/// what the cache holds, `since_last_clear` the time since the previous
+/// pressure clear (`None`: never).
+pub fn should_clear_chunk_cache(
+    bytes_to_free: u64,
+    chunk_cache_bytes: u64,
+    since_last_clear: Option<Duration>,
+    cooldown: Duration,
+) -> bool {
+    if chunk_cache_bytes == 0 || bytes_to_free == 0 {
+        return false;
+    }
+    // Clearing is all or nothing: not worth it for less than a tenth of the cache.
+    if (bytes_to_free as f64 / chunk_cache_bytes as f64) <= 0.1 {
+        return false;
+    }
+    since_last_clear.is_none_or(|elapsed| elapsed >= cooldown)
 }
 
 impl MemoryPressureMonitor {
@@ -46,6 +79,7 @@ impl MemoryPressureMonitor {
             threshold,
             target,
             check_interval: Duration::from_secs(check_interval_secs),
+            last_chunk_clear: std::sync::Mutex::new(None),
         }
     }
 
@@ -137,12 +171,24 @@ impl MemoryPressureMonitor {
 
         // Evict from chunk cache first (largest entries)
         if chunk_stats.memory_bytes > 0 {
-            // Calculate percentage to evict based on how much we need to free
-            // If we need to free more than the chunk cache has, evict all of it
             let evict_ratio = (bytes_to_free as f64 / chunk_stats.memory_bytes as f64).min(0.5);
-            if evict_ratio > 0.1 {
+            let since_last_clear = self
+                .last_chunk_clear
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .map(|at| at.elapsed());
+            if should_clear_chunk_cache(
+                bytes_to_free,
+                chunk_stats.memory_bytes as u64,
+                since_last_clear,
+                CHUNK_CACHE_CLEAR_COOLDOWN,
+            ) {
                 // Clear chunk cache completely (no partial eviction API)
                 let (evicted, _bytes) = self.state.grid_processor_factory.clear_chunk_cache().await;
+                *self
+                    .last_chunk_clear
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
                 total_evicted += evicted;
                 info!(
                     evicted_entries = evicted,
@@ -150,6 +196,12 @@ impl MemoryPressureMonitor {
                     "Cleared chunk cache"
                 );
                 metrics::counter!("memory_pressure_chunk_evictions").increment(evicted as u64);
+            } else if since_last_clear.is_some_and(|elapsed| elapsed < CHUNK_CACHE_CLEAR_COOLDOWN) {
+                debug!(
+                    chunk_cache_mb = chunk_cache_mb,
+                    "Chunk cache was cleared recently; not clearing it again yet"
+                );
+                metrics::counter!("memory_pressure_chunk_clear_skipped").increment(1);
             }
         }
 
@@ -255,4 +307,45 @@ fn get_process_rss() -> u64 {
         }
     }
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const GIB: u64 = 1024 * 1024 * 1024;
+
+    /// WX-142: RSS that stays above the threshold after a clear must not clear
+    /// the (refilling) chunk cache again at every 30 s check.
+    #[test]
+    fn the_chunk_cache_is_not_cleared_again_within_the_cooldown() {
+        let cooldown = CHUNK_CACHE_CLEAR_COOLDOWN;
+        // first time under pressure: clear
+        assert!(should_clear_chunk_cache(2 * GIB, 4 * GIB, None, cooldown));
+        // 30 s later, RSS unchanged, cache partly refilled: leave it
+        assert!(!should_clear_chunk_cache(
+            2 * GIB,
+            GIB,
+            Some(Duration::from_secs(30)),
+            cooldown
+        ));
+        assert!(!should_clear_chunk_cache(
+            2 * GIB,
+            4 * GIB,
+            Some(cooldown - Duration::from_secs(1)),
+            cooldown
+        ));
+        // after the cool-down it may be cleared again
+        assert!(should_clear_chunk_cache(
+            2 * GIB,
+            4 * GIB,
+            Some(cooldown),
+            cooldown
+        ));
+        // nothing to gain: empty cache, nothing to free, or under a tenth of it
+        assert!(!should_clear_chunk_cache(2 * GIB, 0, None, cooldown));
+        assert!(!should_clear_chunk_cache(0, 4 * GIB, None, cooldown));
+        assert!(!should_clear_chunk_cache(GIB / 4, 4 * GIB, None, cooldown));
+        assert!(cooldown >= Duration::from_secs(120));
+    }
 }
