@@ -32,7 +32,7 @@ mod upload;
 
 // Re-exports
 pub use error::{IngestionError, Result};
-pub use grib2::{plan_messages, MessagePlan};
+pub use grib2::{plan_messages, MessagePlan, PlannedDataset};
 pub use ingester::{IngestOptions, Ingester, IngestionResult};
 pub use metadata::{
     detect_file_type, extract_forecast_hour, extract_model_from_filename, extract_mrms_param,

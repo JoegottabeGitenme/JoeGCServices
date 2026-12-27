@@ -17,7 +17,9 @@ use storage::{Catalog, CatalogEntry, ObjectStorage};
 
 use crate::error::{IngestionError, Result};
 use crate::metadata::{get_bbox_from_grid, get_model_bbox};
-use crate::tables::{build_filter_for_model, build_tables_for_model, IngestionFilter, Preference};
+use crate::tables::{
+    build_filter_for_model, build_tables_for_model, IngestionFilter, Preference, ValidRange,
+};
 use crate::upload::upload_zarr_directory;
 use crate::{IngestOptions, IngestionResult};
 
@@ -76,9 +78,10 @@ pub async fn ingest_grib2(
     while let Some(message) = reader.next_message().ok().flatten() {
         let this = ordinal;
         ordinal += 1;
-        let Some(param) = chosen_by_ordinal.get(&this) else {
+        let Some(planned) = chosen_by_ordinal.get(&this) else {
             continue;
         };
+        let param = &planned.param;
 
         let level = &message.product_definition.level_description;
 
@@ -120,8 +123,9 @@ pub async fn ingest_grib2(
             }
         };
 
-        // Get valid_range for this parameter (required - config validation ensures it exists)
-        let valid_range = match filter.get_valid_range(param) {
+        // valid_range of this parameter AT THIS LEVEL: the config block that matched the
+        // message (required - config validation ensures it exists)
+        let valid_range = match planned.valid_range {
             Some(range) => range,
             None => {
                 // This should not happen if config is valid, but handle gracefully
@@ -315,8 +319,8 @@ pub async fn ingest_grib2(
             )
         };
 
-        // Get units from config (defaults to "unknown" if not specified)
-        let units = filter.get_units(param);
+        // Units of the matched config block ("unknown" if not specified)
+        let units = planned.units.as_str();
 
         // Write Zarr and upload
         match write_and_upload_zarr(
@@ -414,12 +418,23 @@ pub async fn ingest_grib2(
     })
 }
 
+/// What one chosen message is ingested as.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlannedDataset {
+    /// Parameter name the dataset is stored under.
+    pub param: String,
+    /// Valid range of that parameter at the message's level (values outside become NaN).
+    pub valid_range: Option<ValidRange>,
+    /// Units recorded with the dataset.
+    pub units: String,
+}
+
 /// Which messages of a GRIB2 file are ingested, and as which parameter.
 #[derive(Debug, Clone, Default)]
 pub struct MessagePlan {
-    /// Ordinal of the message in the file (0-based, in `Grib2Reader` order) -> the parameter
-    /// name its dataset is stored under.
-    pub chosen: HashMap<usize, String>,
+    /// Ordinal of the message in the file (0-based, in `Grib2Reader` order) -> what its
+    /// dataset is stored as.
+    pub chosen: HashMap<usize, PlannedDataset>,
     /// Reference time of the first message.
     pub reference_time: Option<DateTime<Utc>>,
 }
@@ -439,7 +454,7 @@ pub fn plan_messages(
 ) -> MessagePlan {
     struct Candidate {
         ordinal: usize,
-        param: String,
+        dataset: PlannedDataset,
         preference: Preference,
     }
     let lead_from_messages = filter.lead_time_from_messages();
@@ -481,13 +496,17 @@ pub fn plan_messages(
         };
         let candidate = Candidate {
             ordinal: this,
-            param: selection.name.to_string(),
+            dataset: PlannedDataset {
+                param: selection.name.to_string(),
+                valid_range: selection.valid_range,
+                units: selection.units.to_string(),
+            },
             preference: selection.preference,
         };
         match chosen_by_key.get(&key) {
             Some(&i) if chosen[i].preference <= candidate.preference => {
                 debug!(
-                    param = %candidate.param,
+                    param = %candidate.dataset.param,
                     level = %pd.level_description,
                     time_range = ?pd.time_range,
                     "Another message of this file is a better match for the dataset, skipping"
@@ -502,7 +521,7 @@ pub fn plan_messages(
     }
 
     MessagePlan {
-        chosen: chosen.into_iter().map(|c| (c.ordinal, c.param)).collect(),
+        chosen: chosen.into_iter().map(|c| (c.ordinal, c.dataset)).collect(),
         reference_time,
     }
 }

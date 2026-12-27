@@ -21,7 +21,7 @@ use tracing::{debug, error, warn};
 // ============================================================================
 
 /// Valid data range for a parameter. Values outside this range are converted to NaN.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ValidRange {
     /// Minimum valid value (inclusive).
     pub min: f32,
@@ -165,6 +165,22 @@ struct ParameterEntry {
     levels: HashMap<u8, Option<HashSet<u32>>>,
     product: ProductSelector,
     time_range: Option<TimeRangeSelector>,
+    /// `valid_range` of THIS block. The same name can appear in several blocks with different
+    /// levels and ranges (GFS `TMP` at 2 m, on pressure levels and at the surface).
+    valid_range: Option<ValidRange>,
+    /// `units` of this block.
+    units: Option<String>,
+}
+
+impl ParameterEntry {
+    /// Whether this block lists the level (type, and value when the block names values).
+    fn accepts_level(&self, level_type: u8, level_value: u32) -> bool {
+        match self.levels.get(&level_type) {
+            Some(None) => true,
+            Some(Some(values)) => values.contains(&level_value),
+            None => false,
+        }
+    }
 }
 
 /// The parameter a GRIB2 message is ingested as (see [`IngestionFilter::select`]).
@@ -174,6 +190,11 @@ pub struct Selection<'a> {
     pub name: &'a str,
     /// Lower is better among messages competing for the same dataset.
     pub preference: Preference,
+    /// Valid range of the parameter AT THIS LEVEL (the config block that matched), `None`
+    /// when that block has none.
+    pub valid_range: Option<ValidRange>,
+    /// Units of the matched config block ("unknown" when not given).
+    pub units: &'a str,
 }
 
 /// Ingestion filter built from model configuration.
@@ -245,10 +266,8 @@ impl IngestionFilter {
             if !entry.codes.contains(&code) {
                 continue;
             }
-            match entry.levels.get(&level_type) {
-                Some(None) => {}
-                Some(Some(values)) if values.contains(&level_value) => {}
-                _ => continue,
+            if !entry.accepts_level(level_type, level_value) {
+                continue;
             }
             let Some(product_rank) = entry.product.rank(product) else {
                 continue;
@@ -279,21 +298,42 @@ impl IngestionFilter {
                 best = Some(Selection {
                     name: &entry.name,
                     preference,
+                    valid_range: entry.valid_range,
+                    units: entry.units.as_deref().unwrap_or("unknown"),
                 });
             }
         }
         best
     }
 
-    /// Get the valid range for a parameter.
+    /// Get the valid range for a parameter by NAME alone.
     ///
-    /// Returns the configured valid_range for sentinel value conversion.
-    /// Values outside this range should be converted to NaN during ingestion.
+    /// A name can be configured in several blocks with different levels and ranges; this
+    /// returns the range of the LAST block of that name and is only right for parameters
+    /// configured once (the NetCDF models). GRIB2 ingestion uses the range of the block that
+    /// matched the message's level: [`Selection::valid_range`] /
+    /// [`valid_range_at`](Self::valid_range_at).
     ///
     /// Returns `None` if no valid_range is configured (which should be treated as an error
     /// since valid_range is now required for all parameters).
     pub fn get_valid_range(&self, param: &str) -> Option<ValidRange> {
         self.valid_ranges.get(param).copied()
+    }
+
+    /// The valid range of `param` at one level: that of the first config block of that name
+    /// which lists the level. GFS `TMP` is [150, 350] K at 2 m and on pressure levels and
+    /// [220, 330] K at the surface; keyed by name alone, the surface block's range masked
+    /// every stratospheric temperature below 220 K.
+    pub fn valid_range_at(
+        &self,
+        param: &str,
+        level_type: u8,
+        level_value: u32,
+    ) -> Option<ValidRange> {
+        self.entries
+            .iter()
+            .find(|e| e.name == param && e.accepts_level(level_type, level_value))
+            .and_then(|e| e.valid_range)
     }
 
     /// Get the units for a parameter.
@@ -598,11 +638,13 @@ fn load_filter_from_config(
         };
 
         // Parse valid_range: [min, max] - required for sentinel value conversion
+        let mut entry_valid_range = None;
         if let Some(valid_range) = param.get("valid_range").and_then(|v| v.as_sequence()) {
             if valid_range.len() >= 2 {
                 let min = valid_range[0].as_f64().map(|v| v as f32);
                 let max = valid_range[1].as_f64().map(|v| v as f32);
                 if let (Some(min), Some(max)) = (min, max) {
+                    entry_valid_range = Some(ValidRange::new(min, max));
                     filter.set_valid_range(name.clone(), ValidRange::new(min, max));
                 }
             }
@@ -614,8 +656,12 @@ fn load_filter_from_config(
         }
 
         // Parse units string (e.g., "K", "%", "m/s")
-        if let Some(units) = param.get("units").and_then(|u| u.as_str()) {
-            filter.set_units(name.clone(), units.to_string());
+        let entry_units = param
+            .get("units")
+            .and_then(|u| u.as_str())
+            .map(str::to_string);
+        if let Some(units) = &entry_units {
+            filter.set_units(name.clone(), units.clone());
         }
 
         let levels = match param.get("levels").and_then(|l| l.as_sequence()) {
@@ -695,6 +741,8 @@ fn load_filter_from_config(
                 levels: entry_levels,
                 product,
                 time_range,
+                valid_range: entry_valid_range,
+                units: entry_units,
             });
         }
     }
@@ -2063,6 +2111,81 @@ mod integration_tests {
         let d = levels.get(&102).expect("level 102");
         assert_eq!(d.format(0), "0 m above MSL");
         assert_eq!(d.format(500), "500 m above MSL");
+    }
+
+    #[test]
+    fn gfs_temperature_valid_range_follows_the_level() {
+        // WX-109: gfs.yaml has three TMP blocks: 2 m [150, 350], pressure levels [150, 350]
+        // and surface [220, 330]. The range was keyed by name, the last block won, and every
+        // TMP below 220 K (the whole tropical tropopause and winter stratosphere at
+        // 100-10 mb, about 180-219 K) was turned into NaN.
+        let f = real_filter("gfs");
+        let at = |level_type, value| f.valid_range_at("TMP", level_type, value).unwrap();
+        for pa in [10000, 7000, 5000, 3000, 2000, 1000, 50000, 100000] {
+            let r = at(100, pa);
+            assert_eq!((r.min, r.max), (150.0, 350.0), "TMP at {pa} Pa");
+            assert!(r.is_valid(195.0), "195 K at {pa} Pa is a real temperature");
+        }
+        let two_m = at(103, 2);
+        assert_eq!((two_m.min, two_m.max), (150.0, 350.0));
+        assert!(two_m.is_valid(215.0), "-58 C at 2 m happens in Siberia");
+        let surface = at(1, 0);
+        assert_eq!((surface.min, surface.max), (220.0, 330.0));
+        // and what select() hands the ingester for a real identity is the same range
+        let sel = f
+            .select((0, 0, 0), 100, 1000, &ProductKind::Deterministic, None)
+            .unwrap();
+        assert_eq!(sel.name, "TMP");
+        assert_eq!(sel.valid_range, Some(ValidRange::new(150.0, 350.0)));
+        assert_eq!(sel.units, "K");
+        // a level that is not configured has no range
+        assert!(f.valid_range_at("TMP", 100, 12345).is_none());
+        // What ingestion used before: the name-keyed lookup, i.e. the last TMP block (surface)
+        let by_name = f.get_valid_range("TMP").unwrap();
+        assert_eq!((by_name.min, by_name.max), (220.0, 330.0));
+        assert!(!by_name.is_valid(195.0));
+    }
+
+    #[test]
+    fn no_model_gives_one_parameter_name_two_ranges_at_the_same_level() {
+        // The per-level range comes from the first block that lists the level; a second
+        // block of the same name at the same level with another range would be silently
+        // ignored, so the configs must not contain one.
+        for entry in fs::read_dir(real_models_dir()).unwrap().flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|s| s.to_str()) != Some("yaml") {
+                continue;
+            }
+            let mut f = IngestionFilter::new();
+            if load_filter_from_config(&path, &mut f).is_err() {
+                continue; // not a parameter config (no `parameters:` etc.)
+            }
+            for (i, a) in f.entries.iter().enumerate() {
+                for b in &f.entries[i + 1..] {
+                    if a.name != b.name
+                        || a.product != b.product
+                        || a.time_range != b.time_range
+                        || a.valid_range == b.valid_range
+                    {
+                        continue;
+                    }
+                    for (code, values) in &a.levels {
+                        let Some(other) = b.levels.get(code) else {
+                            continue;
+                        };
+                        let overlap = match (values, other) {
+                            (Some(x), Some(y)) => !x.is_disjoint(y),
+                            _ => true,
+                        };
+                        assert!(
+                            !overlap,
+                            "{path:?}: {} has two valid_ranges at level code {code}",
+                            a.name
+                        );
+                    }
+                }
+            }
+        }
     }
 
     // ------------------------------------------------------------------

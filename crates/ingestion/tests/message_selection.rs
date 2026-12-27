@@ -83,8 +83,8 @@ fn stored(model: &str, data: Bytes) -> Vec<(String, String)> {
     let mut out = Vec::new();
     let mut ordinal = 0;
     while let Some(m) = reader.next_message().unwrap() {
-        if let Some(name) = plan.chosen.get(&ordinal) {
-            out.push((name.clone(), describe(&m)));
+        if let Some(planned) = plan.chosen.get(&ordinal) {
+            out.push((planned.param.clone(), describe(&m)));
         }
         ordinal += 1;
     }
@@ -166,6 +166,60 @@ fn nbm_probability_and_spread_fields_are_never_stored_as_the_quantity() {
             "{order} order"
         );
     }
+}
+
+/// WX-109. A stratospheric temperature field (a real-format `TMP:10 mb` message whose values
+/// are 180-200 K, made with wgrib2) keeps every value: the range applied is the one of
+/// gfs.yaml's pressure-level TMP block, not the surface block's [220, 330].
+#[test]
+fn gfs_stratospheric_temperature_is_not_masked_by_the_surface_range() {
+    if std::process::Command::new("wgrib2")
+        .arg("-version")
+        .output()
+        .is_err()
+    {
+        eprintln!("SKIPPED: wgrib2 not found on PATH");
+        return;
+    }
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("message_selection");
+    std::fs::create_dir_all(&dir).unwrap();
+    let out = dir.join("tmp_10mb.grib2");
+    let status = std::process::Command::new("wgrib2")
+        .arg(fixture("gfs_20261226_00z_f006_sel.grib2"))
+        .args(["-d", "2", "-set_var", "TMP", "-set_lev", "10 mb"])
+        // UGRD (a few m/s) -> 190 K + u: 180..200 K
+        .args(["-rpn", "190:+", "-grib_out"])
+        .arg(&out)
+        .output()
+        .unwrap();
+    assert!(status.status.success());
+
+    set_config_dir();
+    let data = Bytes::from(std::fs::read(&out).unwrap());
+    let tables = build_tables_for_model("gfs");
+    let filter = build_filter_for_model("gfs").unwrap();
+    let plan = plan_messages(data.clone(), tables.clone(), &filter);
+    let planned = plan.chosen.get(&0).expect("TMP at 10 mb is configured");
+    assert_eq!(planned.param, "TMP");
+    let range = planned.valid_range.expect("valid_range");
+
+    let m = Grib2Reader::new(data, tables)
+        .next_message()
+        .unwrap()
+        .unwrap();
+    assert_eq!(m.product_definition.level_description, "10 mb");
+    let values = m.unpack_data().unwrap();
+    assert_eq!(values.len(), 120);
+    assert!(
+        values.iter().all(|v| (170.0..220.0).contains(v)),
+        "{values:?}"
+    );
+    let masked = values.iter().filter(|v| !range.is_valid(**v)).count();
+    assert_eq!(
+        masked, 0,
+        "{masked} of 120 stratospheric temperatures fall outside [{}, {}]",
+        range.min, range.max
+    );
 }
 
 /// GFS 10 m wind keeps its own level name (WX-107) on a real message.
