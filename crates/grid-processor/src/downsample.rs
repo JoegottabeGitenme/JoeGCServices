@@ -339,8 +339,11 @@ pub fn generate_pyramid(
         scale: 1,
     });
 
-    // Generate downsampled levels
-    let mut current_data = data.to_vec();
+    // Generate downsampled levels. Each level is made from the one before it, borrowed where it
+    // already lives: level 1 from the caller's native grid, level n+1 from level n in `levels`.
+    // Nothing is copied, so the extra memory is the levels themselves (under 1/3 of the native
+    // grid); a `data.to_vec()` here and a clone per level once made it 1.5 x native (2.9 GB for a
+    // full-disk GOES band-2 grid).
     let mut current_width = width;
     let mut current_height = height;
     let mut current_level = 0u32;
@@ -361,21 +364,24 @@ pub fn generate_pyramid(
         }
 
         // Downsample
+        let source: &[f32] = match levels.last() {
+            Some(previous) if previous.level > 0 => &previous.data,
+            _ => data,
+        };
         let (new_data, new_width, new_height) =
-            downsample_2x(&current_data, current_width, current_height, method);
+            downsample_2x(source, current_width, current_height, method);
 
         current_level += 1;
         current_scale *= 2;
 
         levels.push(PyramidLevelData {
-            data: new_data.clone(),
+            data: new_data,
             width: new_width,
             height: new_height,
             level: current_level,
             scale: current_scale,
         });
 
-        current_data = new_data;
         current_width = new_width;
         current_height = new_height;
     }
