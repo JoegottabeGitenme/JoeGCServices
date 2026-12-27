@@ -3,35 +3,11 @@
 //! Implements OGC WMS 1.3.0 GetFeatureInfo operation for querying
 //! data values at specific map points.
 //!
-// TODO ask claude about if this is duplicate, consider this to be the place to handle custom getFeatureInfo rendering
+//! Response types and pixel maths only: the request is parsed by the service
+//! (`services/wms-api` `handlers::wms`).
 
 use crate::xml::xml_escape;
 use serde::{Deserialize, Serialize};
-
-/// GetFeatureInfo request parameters
-#[derive(Debug, Clone, Deserialize)]
-pub struct GetFeatureInfoRequest {
-    /// Layers to display (same as GetMap)
-    pub layers: Vec<String>,
-    /// Layers to query for information
-    pub query_layers: Vec<String>,
-    /// Coordinate reference system
-    pub crs: String,
-    /// Bounding box [min_lon, min_lat, max_lon, max_lat]
-    pub bbox: [f64; 4],
-    /// Map width in pixels
-    pub width: u32,
-    /// Map height in pixels
-    pub height: u32,
-    /// Pixel column (X coordinate, 0-based from left)
-    pub i: u32,
-    /// Pixel row (Y coordinate, 0-based from top)
-    pub j: u32,
-    /// Response format
-    pub info_format: InfoFormat,
-    /// Maximum number of features to return
-    pub feature_count: Option<u32>,
-}
 
 /// Supported GetFeatureInfo response formats
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
