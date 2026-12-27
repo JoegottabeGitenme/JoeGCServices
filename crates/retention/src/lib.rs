@@ -23,9 +23,12 @@
 //! The cleanup system includes safeguards to prevent data loss during ingestion outages:
 //!
 //! ## Forecast Models (HRRR, GFS)
-//! - Uses `keep_latest_runs` to protect the N most recent complete model runs
-//! - A run is "complete" when all expected forecast hours are ingested
-//! - Only deletes old runs when a newer complete run exists
+//! - `keep_latest_runs` protects the N most recent model runs, complete or not
+//! - A run is "complete" when every forecast hour its config schedules for that cycle has
+//!   at least one dataset (`storage::run_completeness`)
+//! - The newest complete run is never expired: when none of the N most recent runs is
+//!   complete (new cycles have only just begun to arrive after an outage), the newest
+//!   complete run behind them is protected as well
 //!
 //! ## Observation Models (MRMS, GOES)
 //! - Uses `keep_latest_observations` to always keep the N most recent observations
@@ -1011,7 +1014,11 @@ impl CleanupTask {
     }
 
     /// Cleanup logic for forecast models (HRRR, GFS).
-    /// Protects the latest N runs (by reference_time) before deleting old data.
+    ///
+    /// Protected whatever their age: the `keep_latest_runs` newest runs (complete or not),
+    /// and the newest COMPLETE run when none of those is complete (an outage followed by the
+    /// first files of new cycles must not expire the last usable run). "Complete" is
+    /// defined in `storage::run_completeness` from the model's scheduled forecast hours.
     async fn cleanup_forecast_model(
         &self,
         model: &str,
@@ -1019,24 +1026,35 @@ impl CleanupTask {
         cutoff: DateTime<Utc>,
     ) -> Result<u64> {
         // Get all runs for this model, sorted by reference_time DESC
-        let runs = self.ctx.catalog.get_model_runs_with_counts(model).await?;
+        let runs = self
+            .ctx
+            .catalog
+            .get_model_runs_with_hour_counts(model)
+            .await?;
 
         if runs.is_empty() {
             debug!(model = %model, "No runs found, skipping cleanup");
             return Ok(0);
         }
 
-        // Protect the N most recent runs regardless of completeness
-        // The query already returns runs sorted by reference_time DESC
-        let runs_to_protect: Vec<DateTime<Utc>> = runs
-            .iter()
-            .take(config.keep_latest_runs as usize)
-            .map(|(ref_time, _)| *ref_time)
-            .collect();
+        let hour_counts: Vec<(DateTime<Utc>, i64)> =
+            runs.iter().map(|(run, _, hours)| (*run, *hours)).collect();
+        let protected = storage::run_completeness::runs_to_protect(
+            &hour_counts,
+            config.keep_latest_runs as usize,
+            self.ctx.catalog.run_expectation(model),
+        );
+        let runs_to_protect: Vec<DateTime<Utc>> =
+            protected.iter().map(|p| p.reference_time).collect();
 
         info!(
             model = %model,
             protected_runs = ?runs_to_protect.iter().map(|r| r.to_rfc3339()).collect::<Vec<_>>(),
+            kept_as_newest_complete = ?protected
+                .iter()
+                .filter(|p| !p.among_latest)
+                .map(|p| p.reference_time.to_rfc3339())
+                .collect::<Vec<_>>(),
             total_runs = runs.len(),
             keep_latest_runs = config.keep_latest_runs,
             "Protecting most recent runs from cleanup"
@@ -1105,22 +1123,42 @@ impl CleanupTask {
 
         match model_config.model_type {
             ModelType::Forecast => {
-                // Protect the N most recent runs by reference_time
-                let protected: Vec<ProtectedRunInfo> = runs
+                // The same selection the cleanup makes, with each run's real completeness
+                let with_hours = self
+                    .ctx
+                    .catalog
+                    .get_model_runs_with_hour_counts(model)
+                    .await?;
+                let hour_counts: Vec<(DateTime<Utc>, i64)> = with_hours
                     .iter()
-                    .take(model_config.keep_latest_runs as usize)
-                    .enumerate()
-                    .map(|(idx, (ref_time, count))| ProtectedRunInfo {
-                        reference_time: *ref_time,
-                        dataset_count: *count,
-                        is_complete: true,
-                        reason: format!(
+                    .map(|(run, _, hours)| (*run, *hours))
+                    .collect();
+                let protected: Vec<ProtectedRunInfo> = storage::run_completeness::runs_to_protect(
+                    &hour_counts,
+                    model_config.keep_latest_runs as usize,
+                    self.ctx.catalog.run_expectation(model),
+                )
+                .into_iter()
+                .enumerate()
+                .map(|(idx, p)| ProtectedRunInfo {
+                    reference_time: p.reference_time,
+                    dataset_count: with_hours
+                        .iter()
+                        .find(|(run, _, _)| *run == p.reference_time)
+                        .map(|(_, datasets, _)| *datasets)
+                        .unwrap_or(0),
+                    is_complete: p.is_complete,
+                    reason: if p.among_latest {
+                        format!(
                             "Recent run #{}, protected by keep_latest_runs={}",
                             idx + 1,
                             model_config.keep_latest_runs
-                        ),
-                    })
-                    .collect();
+                        )
+                    } else {
+                        "Newest complete run (the more recent runs are still partial)".to_string()
+                    },
+                })
+                .collect();
 
                 Ok(protected)
             }

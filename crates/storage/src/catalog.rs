@@ -3,9 +3,13 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::{postgres::PgPoolOptions, FromRow, PgPool};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use uuid::Uuid;
+
+use crate::run_completeness::RunExpectation;
 
 use wms_common::{BoundingBox, LayerId, WmsError, WmsResult};
 
@@ -21,6 +25,104 @@ pub struct Catalog {
     /// `register_dataset` calls that returned an error, shared by all clones (see
     /// `register_failure_count`).
     register_failures: Arc<AtomicU64>,
+    /// Forecast hours each model schedules per run, from the model configs (WX-133).
+    run_expectations: Arc<HashMap<String, RunExpectation>>,
+    /// model -> (when looked up, the run defaults are answered from); see `default_run`.
+    default_runs: Arc<DefaultRunCache>,
+}
+
+type DefaultRunCache = Mutex<HashMap<String, (Instant, Option<DateTime<Utc>>)>>;
+
+/// How long a model's default run is remembered before the catalog is asked again.
+const DEFAULT_RUN_TTL: Duration = Duration::from_secs(15);
+
+/// Runs of a model with their dataset and distinct-forecast-hour counts, newest first.
+const RUNS_WITH_HOUR_COUNTS_SQL: &str = "SELECT reference_time, COUNT(*) AS datasets, \
+     COUNT(DISTINCT forecast_hour) AS hours \
+     FROM datasets \
+     WHERE model = $1 AND status = 'available' \
+     GROUP BY reference_time \
+     ORDER BY reference_time DESC";
+
+/// The same for the `$2` newest runs only (the default-run lookup, which runs often).
+const NEWEST_RUNS_WITH_HOUR_COUNTS_SQL: &str = "SELECT reference_time, COUNT(*) AS datasets, \
+     COUNT(DISTINCT forecast_hour) AS hours \
+     FROM datasets \
+     WHERE model = $1 AND status = 'available' \
+       AND reference_time IN ( \
+           SELECT DISTINCT reference_time FROM datasets \
+           WHERE model = $1 AND status = 'available' \
+           ORDER BY reference_time DESC LIMIT $2) \
+     GROUP BY reference_time \
+     ORDER BY reference_time DESC";
+
+/// Columns of [`DatasetRow`], for `SELECT`s over `datasets d`.
+const DATASET_COLUMNS_D: &str = "d.model, d.parameter, d.level, d.reference_time, \
+     d.forecast_hour, d.forecast_minute, \
+     d.bbox_min_x, d.bbox_min_y, d.bbox_max_x, d.bbox_max_y, \
+     d.storage_path, d.file_size, d.zarr_metadata";
+
+/// "Latest run, earliest step" (the default tile). `$3` is the default run (NULL: newest run
+/// of the parameter); `level_clause` is empty or ` AND level = $4`. Ties are broken by step
+/// and then level, so the answer does not depend on the order Postgres finds the rows in.
+fn latest_run_earliest_forecast_sql(with_level: bool) -> String {
+    format!(
+        "SELECT model, parameter, level, reference_time, forecast_hour, forecast_minute, \
+         bbox_min_x, bbox_min_y, bbox_max_x, bbox_max_y, \
+         storage_path, file_size, zarr_metadata FROM datasets \
+         WHERE model = $1 AND parameter = $2 AND status = 'available' \
+           AND ($3::timestamptz IS NULL OR reference_time <= $3){} \
+         ORDER BY reference_time DESC, forecast_hour ASC, forecast_minute ASC, \
+                  level ASC, ingested_at DESC LIMIT 1",
+        if with_level { " AND level = $4" } else { "" }
+    )
+}
+
+/// "Step of the default run whose valid time is nearest `$4`", one row. `$3` as above;
+/// with a level it is `$5`. `valid_time` includes the minute of sub-hourly steps.
+fn forecast_closest_to_time_sql(with_level: bool) -> String {
+    let level = if with_level { " AND level = $5" } else { "" };
+    let d_level = if with_level { " AND d.level = $5" } else { "" };
+    format!(
+        "WITH latest_run AS ( \
+             SELECT MAX(reference_time) AS ref_time FROM datasets \
+             WHERE model = $1 AND parameter = $2 AND status = 'available' \
+               AND ($3::timestamptz IS NULL OR reference_time <= $3){level} \
+         ) \
+         SELECT {DATASET_COLUMNS_D} \
+         FROM datasets d, latest_run lr \
+         WHERE d.model = $1 AND d.parameter = $2 AND d.status = 'available' \
+           AND d.reference_time = lr.ref_time{d_level} \
+         ORDER BY ABS(EXTRACT(EPOCH FROM (d.valid_time - $4))) ASC, \
+                  d.valid_time ASC, d.level ASC \
+         LIMIT 1"
+    )
+}
+
+/// Every level of the step of the default run whose valid time is nearest `$4`.
+fn all_levels_forecast_at_time_sql() -> String {
+    format!(
+        "WITH latest_run AS ( \
+             SELECT MAX(reference_time) AS ref_time FROM datasets \
+             WHERE model = $1 AND parameter = $2 AND status = 'available' \
+               AND ($3::timestamptz IS NULL OR reference_time <= $3) \
+         ), \
+         best_forecast AS ( \
+             SELECT d.forecast_hour, d.forecast_minute \
+             FROM datasets d, latest_run lr \
+             WHERE d.model = $1 AND d.parameter = $2 AND d.status = 'available' \
+               AND d.reference_time = lr.ref_time \
+             ORDER BY ABS(EXTRACT(EPOCH FROM (d.valid_time - $4))) ASC, d.valid_time ASC \
+             LIMIT 1 \
+         ) \
+         SELECT {DATASET_COLUMNS_D} \
+         FROM datasets d, latest_run lr, best_forecast bf \
+         WHERE d.model = $1 AND d.parameter = $2 AND d.status = 'available' \
+           AND d.reference_time = lr.ref_time \
+           AND d.forecast_hour = bf.forecast_hour \
+           AND d.forecast_minute = bf.forecast_minute \
+         ORDER BY d.level"
+    )
 }
 
 impl Catalog {
@@ -40,10 +142,83 @@ impl Catalog {
             .await
             .map_err(|e| WmsError::DatabaseError(format!("Connection failed: {}", e)))?;
 
+        let run_expectations = match crate::run_completeness::models_dir_from_env() {
+            Some(dir) => crate::run_completeness::load_run_expectations(&dir),
+            None => HashMap::new(),
+        };
+        tracing::info!(
+            models = run_expectations.len(),
+            "Catalog: forecast models whose default run must be complete"
+        );
+
         Ok(Self {
             pool,
             register_failures: Arc::new(AtomicU64::new(0)),
+            run_expectations: Arc::new(run_expectations),
+            default_runs: Arc::new(Mutex::new(HashMap::new())),
         })
+    }
+
+    /// Replace the per-model run expectations (loaded from the model configs at connect).
+    pub fn with_run_expectations(mut self, expectations: HashMap<String, RunExpectation>) -> Self {
+        self.run_expectations = Arc::new(expectations);
+        self.default_runs = Arc::new(Mutex::new(HashMap::new()));
+        self
+    }
+
+    /// The forecast hours `model` schedules per run, when its config says.
+    pub fn run_expectation(&self, model: &str) -> Option<&RunExpectation> {
+        self.run_expectations.get(model)
+    }
+
+    /// Every run of a model: (reference_time, datasets, distinct forecast hours), newest
+    /// first. The hour count is what run completeness is judged by.
+    pub async fn get_model_runs_with_hour_counts(
+        &self,
+        model: &str,
+    ) -> WmsResult<Vec<(DateTime<Utc>, i64, i64)>> {
+        sqlx::query_as::<_, (DateTime<Utc>, i64, i64)>(RUNS_WITH_HOUR_COUNTS_SQL)
+            .bind(model)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| WmsError::DatabaseError(format!("Query failed: {}", e)))
+    }
+
+    /// The run that requests naming no time are answered from: the newest COMPLETE run of
+    /// the model (see [`crate::run_completeness`]). `None` when the model has no run
+    /// expectation (or no data, or the lookup failed): callers then use the newest run of
+    /// the parameter, as before. Remembered for [`DEFAULT_RUN_TTL`].
+    pub async fn default_run(&self, model: &str) -> Option<DateTime<Utc>> {
+        let expectation = self.run_expectations.get(model)?;
+        if let Ok(cache) = self.default_runs.lock() {
+            if let Some((at, run)) = cache.get(model) {
+                if at.elapsed() < DEFAULT_RUN_TTL {
+                    return *run;
+                }
+            }
+        }
+        let runs = sqlx::query_as::<_, (DateTime<Utc>, i64, i64)>(NEWEST_RUNS_WITH_HOUR_COUNTS_SQL)
+            .bind(model)
+            .bind(crate::run_completeness::DEFAULT_RUN_LOOKBACK as i64)
+            .fetch_all(&self.pool)
+            .await;
+        let run = match runs {
+            Ok(runs) => {
+                let runs: Vec<(DateTime<Utc>, i64)> = runs
+                    .into_iter()
+                    .map(|(run, _, hours)| (run, hours))
+                    .collect();
+                crate::run_completeness::choose_default_run(&runs, Some(expectation))
+            }
+            Err(e) => {
+                tracing::warn!(model = %model, error = %e, "Default-run lookup failed; using the newest run");
+                None
+            }
+        };
+        if let Ok(mut cache) = self.default_runs.lock() {
+            cache.insert(model.to_string(), (Instant::now(), run));
+        }
+        run
     }
 
     /// Number of `register_dataset` calls that have failed on this catalog (all clones).
@@ -447,7 +622,7 @@ impl Catalog {
              bbox_min_x, bbox_min_y, bbox_max_x, bbox_max_y, \
              storage_path, file_size, zarr_metadata FROM datasets \
              WHERE model = $1 AND parameter = $2 AND status = 'available' \
-             ORDER BY valid_time DESC LIMIT 1",
+             ORDER BY valid_time DESC, reference_time DESC, level ASC, ingested_at DESC LIMIT 1",
         )
         .bind(model)
         .bind(parameter)
@@ -471,7 +646,7 @@ impl Catalog {
              storage_path, file_size, zarr_metadata FROM datasets \
              WHERE model = $1 AND parameter = $2 AND status = 'available' \
              ORDER BY ABS(EXTRACT(EPOCH FROM (valid_time - $3))) ASC, \
-                      reference_time DESC, ingested_at DESC LIMIT 1",
+                      reference_time DESC, level ASC, ingested_at DESC LIMIT 1",
         )
         .bind(model)
         .bind(parameter)
@@ -598,7 +773,7 @@ impl Catalog {
              storage_path, file_size, zarr_metadata FROM datasets \
              WHERE model = $1 AND parameter = $2 AND level = $4 AND status = 'available' \
              ORDER BY ABS(EXTRACT(EPOCH FROM (valid_time - $3))) ASC, \
-                      reference_time DESC, ingested_at DESC LIMIT 1",
+                      reference_time DESC, level ASC, ingested_at DESC LIMIT 1",
         )
         .bind(model)
         .bind(parameter)
@@ -623,7 +798,7 @@ impl Catalog {
              bbox_min_x, bbox_min_y, bbox_max_x, bbox_max_y, \
              storage_path, file_size, zarr_metadata FROM datasets \
              WHERE model = $1 AND parameter = $2 AND forecast_hour = $3 AND forecast_minute = 0 AND status = 'available' \
-             ORDER BY reference_time DESC LIMIT 1",
+             ORDER BY reference_time DESC, level ASC, ingested_at DESC LIMIT 1",
         )
         .bind(model)
         .bind(parameter)
@@ -1017,7 +1192,7 @@ impl Catalog {
              bbox_min_x, bbox_min_y, bbox_max_x, bbox_max_y, \
              storage_path, file_size, zarr_metadata FROM datasets \
              WHERE model = $1 AND parameter = $2 AND level = $3 AND status = 'available' \
-             ORDER BY valid_time DESC LIMIT 1",
+             ORDER BY valid_time DESC, reference_time DESC, level ASC, ingested_at DESC LIMIT 1",
         )
         .bind(model)
         .bind(parameter)
@@ -1031,23 +1206,23 @@ impl Catalog {
 
     /// Get dataset from latest run with earliest forecast hour.
     /// This is the preferred default: most recent model run, but showing analysis/F00.
+    ///
+    /// "Latest run" is the newest COMPLETE run of the model when its config schedules
+    /// forecast hours (see [`crate::run_completeness`]): a run that is still arriving does
+    /// not become the default until its last hour is in.
     pub async fn get_latest_run_earliest_forecast(
         &self,
         model: &str,
         parameter: &str,
     ) -> WmsResult<Option<CatalogEntry>> {
-        let row = sqlx::query_as::<_, DatasetRow>(
-            "SELECT model, parameter, level, reference_time, forecast_hour, forecast_minute, \
-             bbox_min_x, bbox_min_y, bbox_max_x, bbox_max_y, \
-             storage_path, file_size, zarr_metadata FROM datasets \
-             WHERE model = $1 AND parameter = $2 AND status = 'available' \
-             ORDER BY reference_time DESC, forecast_hour ASC LIMIT 1",
-        )
-        .bind(model)
-        .bind(parameter)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(|e| WmsError::DatabaseError(format!("Query failed: {}", e)))?;
+        let default_run = self.default_run(model).await;
+        let row = sqlx::query_as::<_, DatasetRow>(&latest_run_earliest_forecast_sql(false))
+            .bind(model)
+            .bind(parameter)
+            .bind(default_run)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| WmsError::DatabaseError(format!("Query failed: {}", e)))?;
 
         Ok(row.map(|r| r.into()))
     }
@@ -1059,19 +1234,15 @@ impl Catalog {
         parameter: &str,
         level: &str,
     ) -> WmsResult<Option<CatalogEntry>> {
-        let row = sqlx::query_as::<_, DatasetRow>(
-            "SELECT model, parameter, level, reference_time, forecast_hour, forecast_minute, \
-             bbox_min_x, bbox_min_y, bbox_max_x, bbox_max_y, \
-             storage_path, file_size, zarr_metadata FROM datasets \
-             WHERE model = $1 AND parameter = $2 AND level = $3 AND status = 'available' \
-             ORDER BY reference_time DESC, forecast_hour ASC LIMIT 1",
-        )
-        .bind(model)
-        .bind(parameter)
-        .bind(level)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(|e| WmsError::DatabaseError(format!("Query failed: {}", e)))?;
+        let default_run = self.default_run(model).await;
+        let row = sqlx::query_as::<_, DatasetRow>(&latest_run_earliest_forecast_sql(true))
+            .bind(model)
+            .bind(parameter)
+            .bind(default_run)
+            .bind(level)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| WmsError::DatabaseError(format!("Query failed: {}", e)))?;
 
         Ok(row.map(|r| r.into()))
     }
@@ -1079,8 +1250,8 @@ impl Catalog {
     /// Get the forecast entry from the latest run with valid_time closest to now.
     ///
     /// For a given model/parameter/level, this finds:
-    /// 1. The latest available model run (reference_time)
-    /// 2. The forecast hour from that run where reference_time + forecast_hour is closest to now
+    /// 1. The latest available COMPLETE model run (see `get_latest_run_earliest_forecast`)
+    /// 2. The step of that run whose valid time is closest to now
     ///
     /// This is useful for getting the most relevant "current" forecast data.
     pub async fn get_forecast_closest_to_now(
@@ -1090,60 +1261,21 @@ impl Catalog {
         level: Option<&str>,
     ) -> WmsResult<Option<CatalogEntry>> {
         let now = Utc::now();
+        let default_run = self.default_run(model).await;
 
-        // Query that:
-        // 1. Filters to latest reference_time
-        // 2. Computes valid_time = reference_time + forecast_hour * interval '1 hour'
-        // 3. Orders by absolute difference from now
-        // 4. Takes the closest one
-        let row = if let Some(lvl) = level {
-            sqlx::query_as::<_, DatasetRow>(
-                "WITH latest_run AS (
-                    SELECT MAX(reference_time) as ref_time
-                    FROM datasets
-                    WHERE model = $1 AND parameter = $2 AND level = $3 AND status = 'available'
-                )
-                SELECT d.model, d.parameter, d.level, d.reference_time, d.forecast_hour,
-                       d.bbox_min_x, d.bbox_min_y, d.bbox_max_x, d.bbox_max_y,
-                       d.storage_path, d.file_size, d.zarr_metadata
-                FROM datasets d, latest_run lr
-                WHERE d.model = $1 AND d.parameter = $2 AND d.level = $3
-                  AND d.status = 'available'
-                  AND d.reference_time = lr.ref_time
-                ORDER BY ABS(EXTRACT(EPOCH FROM (d.reference_time + d.forecast_hour * interval '1 hour' - $4)))
-                LIMIT 1",
-            )
+        let sql = forecast_closest_to_time_sql(level.is_some());
+        let mut query = sqlx::query_as::<_, DatasetRow>(&sql)
             .bind(model)
             .bind(parameter)
-            .bind(lvl)
-            .bind(now)
+            .bind(default_run)
+            .bind(now);
+        if let Some(lvl) = level {
+            query = query.bind(lvl);
+        }
+        let row = query
             .fetch_optional(&self.pool)
             .await
-            .map_err(|e| WmsError::DatabaseError(format!("Query failed: {}", e)))?
-        } else {
-            sqlx::query_as::<_, DatasetRow>(
-                "WITH latest_run AS (
-                    SELECT MAX(reference_time) as ref_time
-                    FROM datasets
-                    WHERE model = $1 AND parameter = $2 AND status = 'available'
-                )
-                SELECT d.model, d.parameter, d.level, d.reference_time, d.forecast_hour,
-                       d.bbox_min_x, d.bbox_min_y, d.bbox_max_x, d.bbox_max_y,
-                       d.storage_path, d.file_size, d.zarr_metadata
-                FROM datasets d, latest_run lr
-                WHERE d.model = $1 AND d.parameter = $2
-                  AND d.status = 'available'
-                  AND d.reference_time = lr.ref_time
-                ORDER BY ABS(EXTRACT(EPOCH FROM (d.reference_time + d.forecast_hour * interval '1 hour' - $3)))
-                LIMIT 1",
-            )
-            .bind(model)
-            .bind(parameter)
-            .bind(now)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(|e| WmsError::DatabaseError(format!("Query failed: {}", e)))?
-        };
+            .map_err(|e| WmsError::DatabaseError(format!("Query failed: {}", e)))?;
 
         Ok(row.map(|r| r.into()))
     }
@@ -1162,8 +1294,8 @@ impl Catalog {
     }
 
     /// Get all levels for forecast data whose valid time is closest to
-    /// `target`. Uses the latest reference_time (model run) and picks the
-    /// forecast hour whose valid time is nearest `target`. Powers point
+    /// `target`. Uses the latest COMPLETE reference_time (model run) and picks the
+    /// step (hour and minute) whose valid time is nearest `target`. Powers point
     /// forecasts "at a particular timestamp".
     pub async fn get_all_levels_forecast_at_time(
         &self,
@@ -1171,43 +1303,15 @@ impl Catalog {
         parameter: &str,
         target: DateTime<Utc>,
     ) -> WmsResult<Vec<CatalogEntry>> {
-        let now = target;
-
-        // Query that:
-        // 1. Finds the latest reference_time
-        // 2. For that run, finds the forecast_hour closest to now
-        // 3. Returns all levels at that reference_time + forecast_hour
-        let rows = sqlx::query_as::<_, DatasetRow>(
-            "WITH latest_run AS (
-                SELECT MAX(reference_time) as ref_time
-                FROM datasets
-                WHERE model = $1 AND parameter = $2 AND status = 'available'
-            ),
-            best_forecast AS (
-                SELECT d.forecast_hour
-                FROM datasets d, latest_run lr
-                WHERE d.model = $1 AND d.parameter = $2
-                  AND d.status = 'available'
-                  AND d.reference_time = lr.ref_time
-                ORDER BY ABS(EXTRACT(EPOCH FROM (d.reference_time + d.forecast_hour * interval '1 hour' - $3)))
-                LIMIT 1
-            )
-            SELECT d.model, d.parameter, d.level, d.reference_time, d.forecast_hour,
-                   d.bbox_min_x, d.bbox_min_y, d.bbox_max_x, d.bbox_max_y,
-                   d.storage_path, d.file_size, d.zarr_metadata
-            FROM datasets d, latest_run lr, best_forecast bf
-            WHERE d.model = $1 AND d.parameter = $2
-              AND d.status = 'available'
-              AND d.reference_time = lr.ref_time
-              AND d.forecast_hour = bf.forecast_hour
-            ORDER BY d.level",
-        )
-        .bind(model)
-        .bind(parameter)
-        .bind(now)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(|e| WmsError::DatabaseError(format!("Query failed: {}", e)))?;
+        let default_run = self.default_run(model).await;
+        let rows = sqlx::query_as::<_, DatasetRow>(&all_levels_forecast_at_time_sql())
+            .bind(model)
+            .bind(parameter)
+            .bind(default_run)
+            .bind(target)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| WmsError::DatabaseError(format!("Query failed: {}", e)))?;
 
         Ok(rows.into_iter().map(|r| r.into()).collect())
     }
@@ -1229,7 +1333,8 @@ impl Catalog {
                  bbox_min_x, bbox_min_y, bbox_max_x, bbox_max_y, \
                  storage_path, file_size, zarr_metadata FROM datasets \
                  WHERE model = $1 AND parameter = $2 AND level = $3 AND status = 'available' \
-                 ORDER BY ABS(EXTRACT(EPOCH FROM (reference_time - $4))) \
+                 ORDER BY ABS(EXTRACT(EPOCH FROM (reference_time - $4))), \
+                          reference_time DESC \
                  LIMIT 1",
             )
             .bind(model)
@@ -1245,7 +1350,8 @@ impl Catalog {
                  bbox_min_x, bbox_min_y, bbox_max_x, bbox_max_y, \
                  storage_path, file_size, zarr_metadata FROM datasets \
                  WHERE model = $1 AND parameter = $2 AND status = 'available' \
-                 ORDER BY ABS(EXTRACT(EPOCH FROM (reference_time - $3))) \
+                 ORDER BY ABS(EXTRACT(EPOCH FROM (reference_time - $3))), \
+                          reference_time DESC, level ASC \
                  LIMIT 1",
             )
             .bind(model)
@@ -3021,6 +3127,61 @@ fn is_open(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Highest `$n` placeholder of a query and whether every one below it occurs.
+    fn placeholders(sql: &str) -> (usize, bool) {
+        let highest = (1..=9)
+            .filter(|n| sql.contains(&format!("${n}")))
+            .max()
+            .unwrap_or(0);
+        (
+            highest,
+            (1..=highest).all(|n| sql.contains(&format!("${n}"))),
+        )
+    }
+
+    #[test]
+    fn default_queries_are_bounded_by_the_default_run_and_break_ties() {
+        // WX-133. NOT run against Postgres here: this pins the shape of the SQL only.
+        for with_level in [false, true] {
+            let sql = latest_run_earliest_forecast_sql(with_level);
+            assert!(sql.contains("($3::timestamptz IS NULL OR reference_time <= $3)"));
+            assert!(sql.contains(
+                "ORDER BY reference_time DESC, forecast_hour ASC, forecast_minute ASC, level ASC"
+            ));
+            assert_eq!(placeholders(&sql), (if with_level { 4 } else { 3 }, true));
+            assert_eq!(sql.contains("level = $4"), with_level);
+
+            let sql = forecast_closest_to_time_sql(with_level);
+            assert!(sql.contains("($3::timestamptz IS NULL OR reference_time <= $3)"));
+            // sub-hourly steps: the minute is selected and the distance is to valid_time
+            assert!(sql.contains("d.forecast_minute"));
+            assert!(sql.contains("ABS(EXTRACT(EPOCH FROM (d.valid_time - $4)))"));
+            assert!(!sql.contains("interval '1 hour'"));
+            assert_eq!(placeholders(&sql), (if with_level { 5 } else { 4 }, true));
+            assert_eq!(
+                sql.matches("level = $5").count(),
+                if with_level { 2 } else { 0 }
+            );
+        }
+        let sql = all_levels_forecast_at_time_sql();
+        assert!(sql.contains("($3::timestamptz IS NULL OR reference_time <= $3)"));
+        assert!(sql.contains("d.forecast_minute = bf.forecast_minute"));
+        assert_eq!(placeholders(&sql), (4, true));
+        // balanced parentheses in every builder
+        for sql in [
+            latest_run_earliest_forecast_sql(true),
+            forecast_closest_to_time_sql(true),
+            all_levels_forecast_at_time_sql(),
+            RUNS_WITH_HOUR_COUNTS_SQL.to_string(),
+            NEWEST_RUNS_WITH_HOUR_COUNTS_SQL.to_string(),
+        ] {
+            assert_eq!(sql.matches('(').count(), sql.matches(')').count(), "{sql}");
+            assert!(!sql.contains("  ,") && !sql.contains("{"), "{sql}");
+        }
+        assert_eq!(placeholders(NEWEST_RUNS_WITH_HOUR_COUNTS_SQL), (2, true));
+        assert!(RUNS_WITH_HOUR_COUNTS_SQL.contains("COUNT(DISTINCT forecast_hour)"));
+    }
     use chrono::TimeZone;
 
     // =========================================================================
