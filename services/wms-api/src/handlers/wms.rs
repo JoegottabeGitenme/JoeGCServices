@@ -1092,6 +1092,23 @@ async fn wms_get_feature_info(state: Arc<AppState>, params: WmsParams) -> Respon
             );
         }
 
+        // The layer itself (model + parameter) must be a configured layer, exactly
+        // as GetMap requires; checking only the model let `gfs_NOPE` through to a
+        // failed query that was then reported as an empty 200.
+        let parameter = &layer[parts[0].len() + 1..];
+        if !state
+            .layer_configs
+            .read()
+            .await
+            .has_layer(parts[0], parameter)
+        {
+            return wms_exception(
+                "LayerNotDefined",
+                &format!("Layer '{}' is not defined", layer),
+                StatusCode::BAD_REQUEST,
+            );
+        }
+
         // Dimension values this layer uses must be valid (C.4.3)
         if let Err(e) = dimensions.validate_for_layer(&model, &state.model_dimensions) {
             return wms_exception(e.code, &e.message, StatusCode::BAD_REQUEST);
@@ -1137,7 +1154,13 @@ async fn wms_get_feature_info(state: Arc<AppState>, params: WmsParams) -> Respon
                 }
                 Ok(_) => {} // No feature at this point
                 Err(e) => {
+                    // A failed query is an error, not "no feature here"
                     error!(layer = %layer, error = %e, "Failed to query CITE layer");
+                    return wms_exception(
+                        "NoApplicableCode",
+                        &format!("Could not query layer '{}': {}", layer, e),
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                    );
                 }
             }
             continue;
@@ -1207,7 +1230,13 @@ async fn wms_get_feature_info(state: Arc<AppState>, params: WmsParams) -> Respon
                 all_features.append(&mut features);
             }
             Err(e) => {
+                // Fail the request with the exception the single-layer GetMap path
+                // gives for the same condition. Answering `200 {"features": []}`
+                // made a missing dataset or a storage error look like "no data at
+                // this point".
                 error!(layer = %layer, error = %e, "Failed to query layer");
+                let e = feature_info_error(layer, e);
+                return wms_exception(e.code(), &e.message(), e.status_code());
             }
         }
     }
@@ -1237,6 +1266,18 @@ async fn wms_get_feature_info(state: Arc<AppState>, params: WmsParams) -> Respon
         .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
         .body(body.into())
         .unwrap()
+}
+
+/// The exception for a query layer whose point query failed: the same
+/// classification GetMap uses (`from_rendering_error`), with the layer named so a
+/// multi-layer request shows which one failed.
+fn feature_info_error(layer: &str, err: String) -> WmsError {
+    match WmsError::from_rendering_error(err) {
+        WmsError::RenderingError(msg) => {
+            WmsError::RenderingError(format!("query of layer '{}' failed: {}", layer, msg))
+        }
+        other => other,
+    }
 }
 
 // ============================================================================
@@ -1538,8 +1579,7 @@ async fn render_multi_layer(
     transparent: bool,
     bgcolor: Option<[u8; 3]>,
 ) -> Result<Vec<u8>, WmsError> {
-    use image::{ImageBuffer, Rgba, RgbaImage};
-    use std::io::Cursor;
+    use image::Rgba;
 
     if layer_names.is_empty() {
         return Err(WmsError::LayerNotDefined("No layers specified".to_string()));
@@ -1552,9 +1592,12 @@ async fn render_multi_layer(
         let [r, g, b] = bgcolor.unwrap_or([255, 255, 255]);
         Rgba([r, g, b, 255])
     };
-    let mut composite: RgbaImage = ImageBuffer::from_pixel(width, height, base_pixel);
+    let mut png_layers: Vec<Vec<u8>> = Vec::with_capacity(layer_names.len());
 
-    // Render each layer and composite
+    // Render each layer. A layer that cannot be rendered fails the whole request
+    // with that layer's exception, exactly as it would if requested alone: a 200
+    // image silently missing a layer (or entirely blank) is indistinguishable
+    // from "no weather there".
     for (i, layer_name) in layer_names.iter().enumerate() {
         // Get the style for this layer (use default if not enough styles provided)
         let style = style_names.get(i).copied().unwrap_or("default");
@@ -1563,33 +1606,46 @@ async fn render_multi_layer(
         info!(layer = %layer_name, style = %style, layer_index = i, "Rendering layer for multi-layer composite");
 
         // Render this layer (always transparent for compositing, final result uses requested transparency)
-        match render_weather_data(
+        let png_bytes = render_weather_data(
             state, layer_name, style, width, height, bbox, crs, version, dimensions, true, None,
         )
         .await
-        {
-            Ok(png_bytes) => {
-                // Decode the PNG
-                let layer_image = match image::load_from_memory(&png_bytes) {
-                    Ok(img) => img.to_rgba8(),
-                    Err(e) => {
-                        error!(layer = %layer_name, error = %e, "Failed to decode layer PNG");
-                        continue; // Skip this layer but continue with others
-                    }
-                };
+        .inspect_err(
+            |e| error!(layer = %layer_name, error = ?e, "Failed to render layer of multi-layer request"),
+        )?;
+        png_layers.push(png_bytes);
+    }
 
-                // Composite this layer on top using alpha blending
-                for (x, y, pixel) in layer_image.enumerate_pixels() {
-                    if x < width && y < height {
-                        let base = composite.get_pixel(x, y);
-                        let blended = alpha_blend(*base, *pixel);
-                        composite.put_pixel(x, y, blended);
-                    }
-                }
-            }
-            Err(e) => {
-                // Log the error but continue with other layers
-                error!(layer = %layer_name, error = ?e, "Failed to render layer, skipping");
+    composite_png_layers(width, height, base_pixel, &png_layers)
+}
+
+/// Alpha-composite already-rendered PNG layers (first = bottom) over a
+/// `width` x `height` canvas filled with `base_pixel`, and encode the result.
+/// A layer that cannot be decoded is an error, not a skipped layer.
+fn composite_png_layers(
+    width: u32,
+    height: u32,
+    base_pixel: image::Rgba<u8>,
+    png_layers: &[Vec<u8>],
+) -> Result<Vec<u8>, WmsError> {
+    use image::{ImageBuffer, RgbaImage};
+    use std::io::Cursor;
+
+    let mut composite: RgbaImage = ImageBuffer::from_pixel(width, height, base_pixel);
+
+    for (index, png_bytes) in png_layers.iter().enumerate() {
+        let layer_image = image::load_from_memory(png_bytes)
+            .map_err(|e| {
+                WmsError::RenderingError(format!("Failed to decode layer {} PNG: {}", index, e))
+            })?
+            .to_rgba8();
+
+        // Composite this layer on top using alpha blending
+        for (x, y, pixel) in layer_image.enumerate_pixels() {
+            if x < width && y < height {
+                let base = composite.get_pixel(x, y);
+                let blended = alpha_blend(*base, *pixel);
+                composite.put_pixel(x, y, blended);
             }
         }
     }
@@ -2618,6 +2674,57 @@ mod tests {
         };
         let xml = fill_base_url(&build(None).xml, "https://weather.example.org");
         std::fs::write(path, xml).unwrap();
+    }
+
+    // ------------------------------------------------------------------
+    // WX-034: per-layer failures fail the request
+    // ------------------------------------------------------------------
+
+    fn solid_png(width: u32, height: u32, rgba: [u8; 4]) -> Vec<u8> {
+        let img: image::RgbaImage =
+            image::ImageBuffer::from_pixel(width, height, image::Rgba(rgba));
+        let mut out = Vec::new();
+        img.write_with_encoder(image::codecs::png::PngEncoder::new(std::io::Cursor::new(
+            &mut out,
+        )))
+        .unwrap();
+        out
+    }
+
+    #[test]
+    fn composite_draws_later_layers_on_top() {
+        let bottom = solid_png(4, 4, [255, 0, 0, 255]);
+        let top = solid_png(4, 4, [0, 0, 255, 255]);
+        let png = composite_png_layers(4, 4, image::Rgba([0, 0, 0, 0]), &[bottom, top]).unwrap();
+        let img = image::load_from_memory(&png).unwrap().to_rgba8();
+        assert_eq!(img.dimensions(), (4, 4));
+        assert_eq!(img.get_pixel(2, 2).0, [0, 0, 255, 255]);
+    }
+
+    #[test]
+    fn composite_fails_when_a_layer_cannot_be_decoded_instead_of_skipping_it() {
+        let good = solid_png(4, 4, [255, 0, 0, 255]);
+        let bad = b"not a png".to_vec();
+        let err = composite_png_layers(4, 4, image::Rgba([255, 255, 255, 255]), &[good, bad])
+            .expect_err("a broken layer must fail the request");
+        assert_eq!(err.code(), "NoApplicableCode");
+        assert_eq!(err.status_code(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    #[test]
+    fn a_failed_feature_info_query_is_an_exception_with_the_getmap_classification() {
+        // the messages query_point_value produces
+        let e = feature_info_error("gfs_TMP", "No data found for gfs/TMP at hour 999".into());
+        assert!(matches!(e, WmsError::MissingData(_)), "{e:?}");
+        let e = feature_info_error(
+            "gfs_WIND_BARBS",
+            "No data found: no UGRD data available for hour 999".into(),
+        );
+        assert!(matches!(e, WmsError::MissingData(_)), "{e:?}");
+        let e = feature_info_error("gfs_TMP", "Catalog query failed: connection refused".into());
+        assert_eq!(e.code(), "NoApplicableCode");
+        assert_eq!(e.status_code(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(e.message().contains("gfs_TMP"), "{}", e.message());
     }
 
     #[test]
