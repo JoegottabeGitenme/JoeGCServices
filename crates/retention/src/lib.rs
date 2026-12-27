@@ -53,7 +53,7 @@ use anyhow::Result;
 use chrono::{DateTime, Duration, Utc};
 use futures::stream::{self, StreamExt};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Display;
 use std::future::Future;
 use std::path::Path;
@@ -589,6 +589,43 @@ pub struct SyncConfig {
     /// ingested while a sync cycle is in flight (bucket listings can take
     /// tens of seconds on large buckets) is wrongly deleted.
     pub grace_secs: u64,
+    /// Ceiling on one pass (`SYNC_MAX_DELETE_FRACTION`, default 0.2): a side whose orphans are
+    /// more than this share of everything on that side is not touched at all. A healthy
+    /// system has a handful of orphans; a large share means one of the two snapshots is wrong
+    /// (restored or truncated database, wrong bucket), not that the data is. See
+    /// [`plan_sync_deletions`].
+    pub max_delete_fraction: f64,
+    /// Models whose rows and objects sync never deletes: static datasets and models whose
+    /// retention config could not be read. Filled by [`SyncConfig::protecting`].
+    pub protected_models: HashSet<String>,
+    /// Set when no model's policy is known (see [`CleanupConfig::hold_all_reason`]): sync then
+    /// deletes nothing.
+    pub hold_all_reason: Option<String>,
+}
+
+/// Default for [`SyncConfig::max_delete_fraction`].
+pub const DEFAULT_SYNC_MAX_DELETE_FRACTION: f64 = 0.2;
+
+/// A pass that deletes at most this many paths on a side is not subject to the fraction, so
+/// that a small (development) catalog can still be reconciled.
+const SYNC_CEILING_MIN_ORPHANS: usize = 20;
+
+/// Parse `SYNC_MAX_DELETE_FRACTION`: a number above 0 and at most 1, else the default.
+fn parse_max_delete_fraction(raw: Option<&str>) -> f64 {
+    match raw {
+        None => DEFAULT_SYNC_MAX_DELETE_FRACTION,
+        Some(v) => match v.trim().parse::<f64>() {
+            Ok(f) if f > 0.0 && f <= 1.0 => f,
+            _ => {
+                warn!(
+                    value = %v,
+                    default = DEFAULT_SYNC_MAX_DELETE_FRACTION,
+                    "Invalid SYNC_MAX_DELETE_FRACTION (want 0 < x <= 1), using default"
+                );
+                DEFAULT_SYNC_MAX_DELETE_FRACTION
+            }
+        },
+    }
 }
 
 impl Default for SyncConfig {
@@ -597,6 +634,9 @@ impl Default for SyncConfig {
             enabled: true,
             interval_secs: 3600, // Reconciliation job - hourly is plenty
             grace_secs: 900,     // 15 minutes
+            max_delete_fraction: DEFAULT_SYNC_MAX_DELETE_FRACTION,
+            protected_models: HashSet::new(),
+            hold_all_reason: None,
         }
     }
 }
@@ -623,8 +663,145 @@ impl SyncConfig {
             enabled,
             interval_secs,
             grace_secs,
+            max_delete_fraction: parse_max_delete_fraction(
+                std::env::var("SYNC_MAX_DELETE_FRACTION").ok().as_deref(),
+            ),
+            protected_models: HashSet::new(),
+            hold_all_reason: None,
         }
     }
+
+    /// Exempt from sync what retention itself never deletes: static models (VIIRS is ingested
+    /// by hand and nothing would bring it back) and models whose config could not be read.
+    pub fn protecting(mut self, cleanup: &CleanupConfig) -> Self {
+        self.protected_models.extend(
+            cleanup
+                .model_configs
+                .iter()
+                .filter(|(_, c)| c.model_type == ModelType::Static)
+                .map(|(model, _)| model.clone()),
+        );
+        self.protected_models
+            .extend(cleanup.held_models.keys().cloned());
+        if self.hold_all_reason.is_none() {
+            self.hold_all_reason = cleanup.hold_all_reason.clone();
+        }
+        self
+    }
+}
+
+/// The model a storage path belongs to: the directory under `grids/`, `shredded/` or `raw/`.
+fn model_of_storage_path(path: &str) -> Option<&str> {
+    let mut parts = path.split('/');
+    match parts.next() {
+        Some("grids" | "shredded" | "raw") => parts.next().filter(|model| !model.is_empty()),
+        _ => None,
+    }
+}
+
+/// What one sync pass may delete.
+#[derive(Debug, Default, Clone, PartialEq)]
+struct SyncPlan {
+    /// Catalog rows (by storage path) to delete
+    delete_db: Vec<String>,
+    /// Storage paths to delete
+    delete_minio: Vec<String>,
+    /// Orphans left alone because their model is protected
+    protected_skipped: u64,
+    /// Why a side (or everything) is left alone this pass
+    refusals: Vec<String>,
+}
+
+/// Apply the safety rules to the orphans a pass found. Sync deletes whatever one side lacks
+/// from the other, so a wrong snapshot of either side would empty the other; these rules
+/// make it stop instead:
+///
+/// 1. nothing at all when no model's retention policy is known;
+/// 2. nothing that belongs to a protected (static or held) model;
+/// 3. an empty side is never authoritative: no rows are deleted against an empty listing and
+///    no objects against an empty table;
+/// 4. a side whose orphans exceed `max_delete_fraction` of what that side holds (and
+///    [`SYNC_CEILING_MIN_ORPHANS`]) is left alone entirely.
+///
+/// `db_paths` / `minio_paths` are how many distinct storage paths the table and the listing
+/// (`grids/` and `shredded/`) hold.
+fn plan_sync_deletions(
+    orphan_db: Vec<String>,
+    orphan_minio: Vec<String>,
+    db_paths: u64,
+    minio_paths: u64,
+    config: &SyncConfig,
+) -> SyncPlan {
+    let mut plan = SyncPlan::default();
+
+    if let Some(reason) = &config.hold_all_reason {
+        if !orphan_db.is_empty() || !orphan_minio.is_empty() {
+            plan.refusals.push(format!(
+                "retention policies are unknown ({reason}): not deleting {} orphan row path(s) \
+                 or {} orphan object path(s)",
+                orphan_db.len(),
+                orphan_minio.len()
+            ));
+        }
+        return plan;
+    }
+
+    let mut unprotected = |paths: Vec<String>| -> Vec<String> {
+        let (keep, skip): (Vec<String>, Vec<String>) = paths.into_iter().partition(|path| {
+            !model_of_storage_path(path).is_some_and(|m| config.protected_models.contains(m))
+        });
+        plan.protected_skipped += skip.len() as u64;
+        keep
+    };
+    let orphan_db = unprotected(orphan_db);
+    let orphan_minio = unprotected(orphan_minio);
+
+    let over_ceiling = |orphans: usize, total: u64| {
+        orphans > SYNC_CEILING_MIN_ORPHANS
+            && orphans as f64 > config.max_delete_fraction * total as f64
+    };
+
+    if !orphan_db.is_empty() {
+        if minio_paths == 0 {
+            plan.refusals.push(format!(
+                "the storage listing is empty: not deleting {} catalog row path(s) on its word \
+                 (wrong bucket or endpoint?)",
+                orphan_db.len()
+            ));
+        } else if over_ceiling(orphan_db.len(), db_paths) {
+            plan.refusals.push(format!(
+                "{} of {} catalog row paths have no objects, more than the {:.0}% a pass may \
+                 delete: not deleting any (is the storage listing complete?)",
+                orphan_db.len(),
+                db_paths,
+                config.max_delete_fraction * 100.0
+            ));
+        } else {
+            plan.delete_db = orphan_db;
+        }
+    }
+
+    if !orphan_minio.is_empty() {
+        if db_paths == 0 {
+            plan.refusals.push(format!(
+                "the datasets table is empty: not deleting {} storage path(s) on its word \
+                 (restored, truncated or fresh database?)",
+                orphan_minio.len()
+            ));
+        } else if over_ceiling(orphan_minio.len(), minio_paths) {
+            plan.refusals.push(format!(
+                "{} of {} storage paths have no catalog row, more than the {:.0}% a pass may \
+                 delete: not deleting any (is the datasets table complete?)",
+                orphan_minio.len(),
+                minio_paths,
+                config.max_delete_fraction * 100.0
+            ));
+        } else {
+            plan.delete_minio = orphan_minio;
+        }
+    }
+
+    plan
 }
 
 /// Information about a protected run (for admin visibility).
@@ -1149,6 +1326,11 @@ pub struct SyncStats {
     pub orphan_minio_deleted: u64,
     /// Errors encountered during sync
     pub errors: Vec<String>,
+    /// Orphans left alone because their model is static or its config could not be read
+    pub protected_skipped: u64,
+    /// Why this pass refused to delete a side (empty snapshot, or more orphans than the
+    /// ceiling allows). Each is also in `errors`.
+    pub refusals: Vec<String>,
 }
 
 /// Detailed preview of what will be synced.
@@ -1176,6 +1358,10 @@ struct SyncAnalysis {
     db_records_checked: u64,
     /// Total MinIO objects checked
     minio_objects_checked: u64,
+    /// Distinct storage paths the catalog holds
+    db_paths: u64,
+    /// Distinct logical paths listed under `grids/` and `shredded/`
+    minio_paths: u64,
 }
 
 /// Run `task` now, then once every `period`, forever.
@@ -1387,6 +1573,11 @@ impl SyncTask {
             orphan_minio_paths,
             db_records_checked,
             minio_objects_checked,
+            db_paths: db_rows.len() as u64,
+            minio_paths: minio_path_ages
+                .keys()
+                .filter(|path| path.starts_with("shredded/") || path.starts_with("grids/"))
+                .count() as u64,
         })
     }
 
@@ -1403,9 +1594,36 @@ impl SyncTask {
         let analysis = self.analyze().await?;
         stats.db_records_checked = analysis.db_records_checked;
         stats.minio_objects_checked = analysis.minio_objects_checked;
+        stats.orphan_db_records = analysis.orphan_db_paths.len() as u64;
+        stats.orphan_minio_objects = analysis.orphan_minio_paths.len() as u64;
 
-        let orphan_db_paths = analysis.orphan_db_paths;
-        stats.orphan_db_records = orphan_db_paths.len() as u64;
+        // What may actually be deleted. Also worked out for a dry run, so that the admin
+        // preview shows a refusal before anyone presses the button.
+        let plan = plan_sync_deletions(
+            analysis.orphan_db_paths,
+            analysis.orphan_minio_paths,
+            analysis.db_paths,
+            analysis.minio_paths,
+            &self.config,
+        );
+        stats.protected_skipped = plan.protected_skipped;
+        if plan.protected_skipped > 0 {
+            info!(
+                count = plan.protected_skipped,
+                "Orphans of static or held models left alone"
+            );
+        }
+        for refusal in &plan.refusals {
+            error!(
+                delete = delete,
+                "SYNC REFUSED TO DELETE: {refusal}. Nothing on that side was touched; \
+                 investigate before the next pass"
+            );
+            stats.errors.push(format!("refused: {refusal}"));
+        }
+        stats.refusals = plan.refusals;
+
+        let orphan_db_paths = plan.delete_db;
 
         if !orphan_db_paths.is_empty() {
             info!(
@@ -1439,8 +1657,7 @@ impl SyncTask {
             }
         }
 
-        let orphan_minio_paths = analysis.orphan_minio_paths;
-        stats.orphan_minio_objects = orphan_minio_paths.len() as u64;
+        let orphan_minio_paths = plan.delete_minio;
 
         if !orphan_minio_paths.is_empty() {
             info!(
@@ -1586,6 +1803,217 @@ mod tests {
         assert_eq!(orphan_db, ["grids/hrrr/gone.zarr"]);
         // Old and unreferenced: orphan. Recently modified, raw/, or referenced: not.
         assert_eq!(orphan_minio, ["grids/old/orphan.zarr"]);
+    }
+
+    // ------------------------------------------------------------------
+    // Sync deletion ceiling (`plan_sync_deletions`)
+    // ------------------------------------------------------------------
+
+    fn orphans(prefix: &str, n: usize) -> Vec<String> {
+        (0..n).map(|i| format!("{prefix}/run/{i}.zarr")).collect()
+    }
+
+    #[test]
+    fn sync_deletes_a_few_orphans_on_both_sides() {
+        let plan = plan_sync_deletions(
+            orphans("grids/hrrr", 3),
+            orphans("grids/gfs", 5),
+            10_000,
+            10_005,
+            &SyncConfig::default(),
+        );
+        assert_eq!(plan.delete_db.len(), 3);
+        assert_eq!(plan.delete_minio.len(), 5);
+        assert!(plan.refusals.is_empty());
+        assert_eq!(plan.protected_skipped, 0);
+    }
+
+    /// A `TRUNCATE datasets`, a restore from an old dump or a fresh database: every object
+    /// older than the grace looks like an orphan.
+    #[test]
+    fn sync_does_not_empty_the_bucket_for_an_empty_or_stale_table() {
+        let config = SyncConfig::default();
+
+        let plan = plan_sync_deletions(vec![], orphans("grids/hrrr", 5), 0, 5, &config);
+        assert!(
+            plan.delete_minio.is_empty(),
+            "an empty table is not authoritative"
+        );
+        assert!(
+            plan.refusals[0].contains("datasets table is empty"),
+            "{:?}",
+            plan.refusals
+        );
+
+        // A new database that has ingested a little since: 9 000 of 9 050 paths unreferenced.
+        let plan = plan_sync_deletions(vec![], orphans("grids/hrrr", 9_000), 50, 9_050, &config);
+        assert!(plan.delete_minio.is_empty());
+        assert!(
+            plan.refusals[0].contains("9000 of 9050"),
+            "{:?}",
+            plan.refusals
+        );
+    }
+
+    /// A wrong bucket or endpoint, or a fresh volume: every row older than the grace looks
+    /// like an orphan.
+    #[test]
+    fn sync_does_not_empty_the_table_for_an_empty_or_partial_listing() {
+        let config = SyncConfig::default();
+
+        let plan = plan_sync_deletions(orphans("grids/hrrr", 5), vec![], 5, 0, &config);
+        assert!(
+            plan.delete_db.is_empty(),
+            "an empty listing is not authoritative"
+        );
+        assert!(
+            plan.refusals[0].contains("storage listing is empty"),
+            "{:?}",
+            plan.refusals
+        );
+
+        let plan =
+            plan_sync_deletions(orphans("grids/hrrr", 4_000), vec![], 10_000, 6_000, &config);
+        assert!(plan.delete_db.is_empty());
+        assert!(
+            plan.refusals[0].contains("4000 of 10000"),
+            "{:?}",
+            plan.refusals
+        );
+    }
+
+    #[test]
+    fn the_sync_ceiling_is_per_side_configurable_and_spares_small_passes() {
+        let config = SyncConfig::default();
+        // One side over the ceiling does not stop the other.
+        let plan = plan_sync_deletions(
+            orphans("grids/hrrr", 4),
+            orphans("grids/gfs", 500),
+            1_000,
+            1_000,
+            &config,
+        );
+        assert_eq!(plan.delete_db.len(), 4);
+        assert!(plan.delete_minio.is_empty());
+        assert_eq!(plan.refusals.len(), 1);
+
+        // Exactly at the fraction is allowed, one more is not (20% of 1000).
+        let at = plan_sync_deletions(orphans("grids/hrrr", 200), vec![], 1_000, 1_000, &config);
+        assert_eq!(at.delete_db.len(), 200);
+        let over = plan_sync_deletions(orphans("grids/hrrr", 201), vec![], 1_000, 1_000, &config);
+        assert!(over.delete_db.is_empty());
+
+        // A handful is always reconciled, whatever share of a small catalog it is.
+        let small = plan_sync_deletions(orphans("grids/hrrr", 20), vec![], 30, 30, &config);
+        assert_eq!(small.delete_db.len(), 20);
+        let not_small = plan_sync_deletions(orphans("grids/hrrr", 21), vec![], 30, 30, &config);
+        assert!(not_small.delete_db.is_empty());
+
+        // The operator can raise the ceiling.
+        let lenient = SyncConfig {
+            max_delete_fraction: 1.0,
+            ..SyncConfig::default()
+        };
+        let plan = plan_sync_deletions(orphans("grids/hrrr", 900), vec![], 1_000, 1_000, &lenient);
+        assert_eq!(plan.delete_db.len(), 900);
+        // ... but never past an empty side.
+        let plan = plan_sync_deletions(vec![], orphans("grids/hrrr", 900), 0, 900, &lenient);
+        assert!(plan.delete_minio.is_empty());
+    }
+
+    #[test]
+    fn sync_never_deletes_what_belongs_to_a_static_or_held_model() {
+        let mut model_configs = HashMap::new();
+        model_configs.insert(
+            "viirs".to_string(),
+            ModelRetentionConfig {
+                model_type: ModelType::Static,
+                ..ModelRetentionConfig::default()
+            },
+        );
+        model_configs.insert("hrrr".to_string(), ModelRetentionConfig::default());
+        let cleanup = CleanupConfig {
+            model_configs,
+            held_models: HashMap::from([("mrms-qpe".to_string(), "typo".to_string())]),
+            ..CleanupConfig::default()
+        };
+        let config = SyncConfig::default().protecting(&cleanup);
+        assert!(config.protected_models.contains("viirs"));
+        assert!(config.protected_models.contains("mrms-qpe"));
+        assert!(!config.protected_models.contains("hrrr"));
+
+        let plan = plan_sync_deletions(
+            vec![
+                "grids/viirs/nightlights.zarr".to_string(),
+                "grids/hrrr/20261226_00z/tmp_2m_f001.zarr".to_string(),
+            ],
+            vec![
+                "grids/viirs/nightlights.zarr".to_string(),
+                "grids/mrms-qpe/20261226_0000z/qpe_f000.zarr".to_string(),
+                "shredded/viirs/old.grib2".to_string(),
+                // a model that merely starts with a protected name is not protected
+                "grids/viirs-test/x.zarr".to_string(),
+            ],
+            1_000,
+            1_000,
+            &config,
+        );
+        assert_eq!(plan.delete_db, ["grids/hrrr/20261226_00z/tmp_2m_f001.zarr"]);
+        assert_eq!(plan.delete_minio, ["grids/viirs-test/x.zarr"]);
+        assert_eq!(plan.protected_skipped, 4);
+        assert!(plan.refusals.is_empty());
+    }
+
+    #[test]
+    fn sync_deletes_nothing_when_no_retention_policy_is_known() {
+        let cleanup = CleanupConfig {
+            hold_all_reason: Some("config directory missing".to_string()),
+            ..CleanupConfig::default()
+        };
+        let config = SyncConfig::default().protecting(&cleanup);
+        let plan = plan_sync_deletions(
+            orphans("grids/hrrr", 2),
+            orphans("grids/gfs", 2),
+            1_000,
+            1_000,
+            &config,
+        );
+        assert!(plan.delete_db.is_empty() && plan.delete_minio.is_empty());
+        assert!(plan.refusals[0].contains("config directory missing"));
+        // Nothing to delete, nothing to complain about.
+        assert!(plan_sync_deletions(vec![], vec![], 1_000, 1_000, &config)
+            .refusals
+            .is_empty());
+    }
+
+    #[test]
+    fn model_of_storage_path_is_the_directory_under_the_data_prefix() {
+        assert_eq!(
+            model_of_storage_path("grids/hrrr/20261226_00z/a.zarr"),
+            Some("hrrr")
+        );
+        assert_eq!(model_of_storage_path("shredded/gfs/x"), Some("gfs"));
+        assert_eq!(model_of_storage_path("raw/goes18/f.nc"), Some("goes18"));
+        assert_eq!(model_of_storage_path("tiles/hrrr/1/2/3.png"), None);
+        assert_eq!(model_of_storage_path("grids"), None);
+        assert_eq!(model_of_storage_path("grids//x"), None);
+    }
+
+    #[test]
+    fn max_delete_fraction_parsing_rejects_values_that_would_disable_the_ceiling_by_accident() {
+        assert_eq!(
+            parse_max_delete_fraction(None),
+            DEFAULT_SYNC_MAX_DELETE_FRACTION
+        );
+        assert_eq!(parse_max_delete_fraction(Some(" 0.5 ")), 0.5);
+        assert_eq!(parse_max_delete_fraction(Some("1")), 1.0);
+        for bad in ["0", "-0.1", "1.5", "20", "20%", "NaN", "inf", ""] {
+            assert_eq!(
+                parse_max_delete_fraction(Some(bad)),
+                DEFAULT_SYNC_MAX_DELETE_FRACTION,
+                "{bad:?}"
+            );
+        }
     }
 
     #[test]
