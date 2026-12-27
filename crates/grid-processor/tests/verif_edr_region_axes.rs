@@ -203,7 +203,44 @@ async fn f_edr_16_cube_axes_put_each_value_at_its_own_grid_point() {
     let (_dir, _processor, region) = read().await;
     let bbox = request();
 
-    // cube.rs:524-547: Regular axes start/stop/num, expanded as CoverageJSON 9.6.1.1 says
+    // WX-064: the handler no longer stretches the request box over whatever was read. It cuts
+    // the region to the grid points inside the box (`edr_api::handlers::cube::crop_to_box`) and
+    // writes Regular axes from the first kept point to the last (`cube_axis_ends`). This crate
+    // cannot call edr-api, so the same selection is repeated here; the handler's own functions
+    // are run against the real reader in services/edr-api/tests/verif_edr_region_axes.rs.
+    let eps = 1e-9;
+    let cols: Vec<usize> = (0..region.width)
+        .filter(|&i| {
+            let lon = region.bbox.min_lon + i as f64 * region.resolution.0;
+            lon >= bbox.min_lon - eps && lon <= bbox.max_lon + eps
+        })
+        .collect();
+    let rows: Vec<usize> = (0..region.height)
+        .filter(|&j| {
+            let lat = region.bbox.max_lat - j as f64 * region.resolution.1;
+            lat >= bbox.min_lat - eps && lat <= bbox.max_lat + eps
+        })
+        .collect();
+    let region = GridRegion::new(
+        rows.iter()
+            .flat_map(|&j| cols.iter().map(move |&i| (i, j)))
+            .map(|(i, j)| region.data[j * region.width + i])
+            .collect(),
+        cols.len(),
+        rows.len(),
+        BoundingBox::new(
+            region.bbox.min_lon + cols[0] as f64 * region.resolution.0,
+            0.0,
+            0.0,
+            region.bbox.max_lat - rows[0] as f64 * region.resolution.1,
+        ),
+        region.resolution,
+    );
+    assert_eq!((region.width, region.height), (5, 5));
+    let x_stop = region.bbox.min_lon + (region.width - 1) as f64 * region.resolution.0;
+    let y_stop = region.bbox.max_lat - (region.height - 1) as f64 * region.resolution.1;
+
+    // Regular axes start/stop/num, expanded as CoverageJSON 9.6.1.1 says
     // (and as edr-protocol's geojson.rs get_axis_float_values does)
     let linspace = |start: f64, stop: f64, num: usize| -> Vec<f64> {
         if num <= 1 {
@@ -212,8 +249,8 @@ async fn f_edr_16_cube_axes_put_each_value_at_its_own_grid_point() {
         let step = (stop - start) / (num - 1) as f64;
         (0..num).map(|i| start + step * i as f64).collect()
     };
-    let x_values = linspace(bbox.min_lon, bbox.max_lon, region.width);
-    let y_values = linspace(bbox.max_lat, bbox.min_lat, region.height);
+    let x_values = linspace(region.bbox.min_lon, x_stop, region.width);
+    let y_values = linspace(region.bbox.max_lat, y_stop, region.height);
 
     let mut worst = (0.0f64, 0.0f64);
     for j in 0..region.height {
