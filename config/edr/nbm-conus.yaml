@@ -55,10 +55,17 @@ collections:
       - name: FZRA06
         levels: [surface]
         valid_range: { min: 0, max: 200 }  # kg/m^2 (mm of flat ice, FICEAC)
-      - name: PSNOW06
+      # Probability of precipitation type at the valid time (instantaneous), percent
+      - name: PTYPE_SNOW
         levels: [surface]
         valid_range: { min: 0, max: 100 }  # percent
-      - name: PFZRA06
+      - name: PTYPE_FZRA
+        levels: [surface]
+        valid_range: { min: 0, max: 100 }  # percent
+      - name: PTYPE_RAIN
+        levels: [surface]
+        valid_range: { min: 0, max: 100 }  # percent
+      - name: PTYPE_ICEP
         levels: [surface]
         valid_range: { min: 0, max: 100 }  # percent
       - name: SNOLEV

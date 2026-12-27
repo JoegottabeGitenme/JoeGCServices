@@ -44,7 +44,17 @@ collections:
       - name: ASNOW06
         levels: [surface]
         valid_range: { min: 0, max: 2 }  # meters
-      - name: PSNOW06
+      # Probability of precipitation type at the valid time (instantaneous), percent
+      - name: PTYPE_SNOW
+        levels: [surface]
+        valid_range: { min: 0, max: 100 }  # percent
+      - name: PTYPE_FZRA
+        levels: [surface]
+        valid_range: { min: 0, max: 100 }  # percent
+      - name: PTYPE_RAIN
+        levels: [surface]
+        valid_range: { min: 0, max: 100 }  # percent
+      - name: PTYPE_ICEP
         levels: [surface]
         valid_range: { min: 0, max: 100 }  # percent
       - name: FZRA06
