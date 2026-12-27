@@ -55,6 +55,7 @@ pub mod tables;
 pub mod unpacking;
 
 pub use ndfd::{strip_wmo_headers, NdfdReader};
+pub use sections::{ProductKind, StatisticalRange};
 pub use tables::{Grib2Tables, LevelDescription};
 pub use unpacking::unpack_simple;
 
@@ -330,12 +331,16 @@ impl Grib2Reader {
                 reason: format!("Failed to parse grid definition: {}", e),
             })?;
 
-        let product_definition =
-            sections::parse_product_definition(message_data, indicator.discipline, &self.tables)
-                .map_err(|e| Grib2Error::ParseError {
-                    offset: message_offset + 16,
-                    reason: format!("Failed to parse product definition: {}", e),
-                })?;
+        let product_definition = sections::parse_product_definition_at(
+            message_data,
+            indicator.discipline,
+            &self.tables,
+            Some(identification.reference_time),
+        )
+        .map_err(|e| Grib2Error::ParseError {
+            offset: message_offset + 16,
+            reason: format!("Failed to parse product definition: {}", e),
+        })?;
 
         let data_representation =
             sections::parse_data_representation(message_data).map_err(|e| {
@@ -517,6 +522,7 @@ mod tests {
                 level_description: "2 m above ground".to_string(),
                 forecast_hour: 6,
                 lead_minutes: 360,
+                ..Default::default()
             },
             data_representation: sections::DataRepresentation {
                 num_data_points: 1038240,

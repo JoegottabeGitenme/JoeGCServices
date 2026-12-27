@@ -77,6 +77,11 @@ fn fixtures() -> Vec<PathBuf> {
         c.join("ingestion/tests/fixtures/hrrr-subh/hrrr-subh_20261011_18z_f001.grib2"),
         c.join("ingestion/tests/fixtures/hrrr-subh/hrrr-subh_20261011_18z_f002.grib2"),
         c.join("ingestion/tests/fixtures/hrrr-subh/hrrr-subh_20261104_12z_f002_sbt124_small.grib2"),
+        // real NOAA messages of 2026-12-26 00Z cut to 12x10 points (fixtures/real/README.md)
+        c.join("ingestion/tests/fixtures/real/gfs_20261226_00z_f006_sel.grib2"),
+        c.join("ingestion/tests/fixtures/real/gfs_20261226_00z_f009_apcp.grib2"),
+        c.join("ingestion/tests/fixtures/real/hrrr_20261226_00z_f06_apcp.grib2"),
+        c.join("ingestion/tests/fixtures/real/nbm_co_20261226_00z_f006_sel.grib2"),
     ];
     v.retain(|f| f.exists());
     assert!(!v.is_empty(), "no fixtures found");
@@ -1107,8 +1112,11 @@ fn finding_layers_are_indistinguishable_from_levels() {
 // product templates other than 4.0
 // ---------------------------------------------------------------------------------------
 
-/// Ensemble member (4.1) and probability (4.5) products parse, but carry NOTHING that
-/// tells them apart from the deterministic field (F-GRIB-02): same parameter, level, time.
+/// Ensemble member (4.1) and probability (4.5) products carry the same parameter, level and
+/// time as the deterministic field (F-GRIB-02); the parser's `product` (from the product
+/// definition template) is what tells them apart, and must be part of any dataset identity.
+/// (The audit's version of this test compared parameter/level/lead only, which by
+/// construction can never differ; the identity now includes `product`.)
 #[test]
 fn finding_ensemble_and_probability_products_are_indistinguishable() {
     if !have_wgrib2() {
@@ -1137,15 +1145,36 @@ fn finding_ensemble_and_probability_products_are_indistinguishable() {
         let m = &read_all(f)[0];
         let pd = &m.product_definition;
         format!(
-            "{}/{}/{} lvl {}:{} lead {}",
+            "{}/{}/{} lvl {}:{} lead {} product {:?}",
             m.indicator.discipline,
             pd.parameter_category,
             pd.parameter_number,
             pd.level_type,
             pd.level_value,
-            pd.lead_minutes
+            pd.lead_minutes,
+            pd.product
         )
     };
+    {
+        use grib2_parser::ProductKind;
+        let kind = |f: &Path| read_all(f)[0].product_definition.product.clone();
+        assert_eq!(kind(&det), ProductKind::Deterministic);
+        assert_eq!(
+            kind(&ens),
+            ProductKind::EnsembleMember {
+                member_type: 3,
+                number: 5
+            }
+        );
+        match kind(&prob) {
+            ProductKind::Probability {
+                probability_type: 1,
+                upper_limit,
+                ..
+            } => assert!((upper_limit - 0.254).abs() < 1e-9, "{upper_limit}"),
+            other => panic!("-set_prob 1 1 1 0.254 0.254 parsed as {other:?}"),
+        }
+    }
     let w = |f: &Path| wg(&[p(f), "-s"]).trim().to_string();
     assert_ne!(w(&det), w(&prob), "wgrib2 tells them apart");
     assert_ne!(w(&det), w(&ens), "wgrib2 tells them apart");
@@ -1165,6 +1194,191 @@ fn finding_ensemble_and_probability_products_are_indistinguishable() {
             w(&det),
             key(&det)
         ));
+    }
+    report(bad);
+}
+
+// ---------------------------------------------------------------------------------------
+// product kind and statistical window (WX-108), real NOAA messages + derived ones
+// ---------------------------------------------------------------------------------------
+
+/// What wgrib2's short inventory says after the level: (window "a-b unit stat" or None,
+/// product words such as "prob >0.254" / "ens std dev" / "10% level").
+fn wgrib2_time_and_product(path: &Path) -> Vec<(String, String)> {
+    wg(&[p(path), "-s"])
+        .lines()
+        .map(|l| {
+            let f: Vec<&str> = l.split(':').collect();
+            (f[5].to_string(), f[6..].join(":"))
+        })
+        .collect()
+}
+
+/// Our rendering of a message's time field in wgrib2's words, for whole-hour/minute leads.
+fn our_ftime(pd: &grib2_parser::sections::ProductDefinition, unit_minutes: u32) -> String {
+    let unit = if unit_minutes == 60 { "hour" } else { "min" };
+    match pd.time_range {
+        None => format!("{} {unit} fcst", pd.lead_minutes / unit_minutes),
+        Some(r) => {
+            let stat = match r.process {
+                0 => "ave",
+                1 => "acc",
+                2 => "max",
+                3 => "min",
+                other => panic!("statistical process {other}"),
+            };
+            format!(
+                "{}-{} {unit} {stat} fcst",
+                r.start_minutes / unit_minutes,
+                r.end_minutes / unit_minutes
+            )
+        }
+    }
+}
+
+/// Our rendering of the product kind in wgrib2's words.
+fn our_product(kind: &grib2_parser::ProductKind) -> String {
+    use grib2_parser::ProductKind::*;
+    match kind {
+        Deterministic => String::new(),
+        DerivedEnsemble { derived_type: 2 } => "ens std dev".into(),
+        DerivedEnsemble { derived_type } => format!("derived {derived_type}"),
+        Percentile { percentile } => format!("{percentile}% level"),
+        Probability {
+            probability_type: 1,
+            upper_limit,
+            ..
+        } => format!("prob >{upper_limit}"),
+        Probability {
+            probability_type: 0,
+            lower_limit,
+            ..
+        } => format!("prob <{lower_limit}"),
+        other => format!("{other:?}"),
+    }
+}
+
+/// Real GFS, HRRR and NBM messages (2026-12-26 00Z): product template number, the
+/// statistical window and the product kind agree with wgrib2 for every message, and the
+/// fields a `param:level` key cannot tell apart all have a distinct (window, product).
+#[test]
+fn real_messages_window_and_product_kind_match_wgrib2() {
+    if !have_wgrib2() {
+        return;
+    }
+    let dir = repo_crates().join("ingestion/tests/fixtures/real");
+    let mut bad = Vec::new();
+    let mut checked = 0;
+    for name in [
+        "gfs_20261226_00z_f006_sel.grib2",
+        "gfs_20261226_00z_f009_apcp.grib2",
+        "hrrr_20261226_00z_f06_apcp.grib2",
+        "nbm_co_20261226_00z_f006_sel.grib2",
+    ] {
+        let f = dir.join(name);
+        let msgs = read_all(&f);
+        let inv = inventory(&f);
+        let words = wgrib2_time_and_product(&f);
+        assert_eq!(msgs.len(), inv.len(), "{name}");
+        let mut seen = std::collections::HashSet::new();
+        for (i, m) in msgs.iter().enumerate() {
+            let pd = &m.product_definition;
+            let l = format!("{name}#{}", i + 1);
+            if pd.template != inv[i].pdt {
+                bad.push(format!("{l}: template {} != {}", pd.template, inv[i].pdt));
+            }
+            let (w_time, w_product) = &words[i];
+            if our_ftime(pd, 60) != *w_time {
+                bad.push(format!("{l}: time '{}' != '{w_time}'", our_ftime(pd, 60)));
+            }
+            // wgrib2 appends "prob fcst 255/255" to a probability and prints "probability
+            // forecast" for Section 1 "type of data"; neither is part of the product kind.
+            let w_product = w_product
+                .split(':')
+                .find(|s| {
+                    !s.is_empty() && !s.starts_with("prob fcst") && *s != "probability forecast"
+                })
+                .unwrap_or("");
+            if our_product(&pd.product) != w_product {
+                bad.push(format!(
+                    "{l}: product '{}' != '{w_product}'",
+                    our_product(&pd.product)
+                ));
+            }
+            let identity = format!(
+                "{}/{}/{} {}:{} {:?} {:?}",
+                m.indicator.discipline,
+                pd.parameter_category,
+                pd.parameter_number,
+                pd.level_type,
+                pd.level_value,
+                pd.time_range,
+                pd.product
+            );
+            if !seen.insert(identity.clone()) {
+                bad.push(format!("{l}: second message with identity {identity}"));
+            }
+            checked += 1;
+        }
+    }
+    assert_eq!(checked, 18);
+    report(bad);
+}
+
+/// Statistical windows written by wgrib2 in hours and in minutes, with and without a
+/// probability / percentile / ensemble block in front of the time range (templates 4.8, 4.9,
+/// 4.10, 4.11, 4.12).
+#[test]
+fn derived_statistical_templates_window_matches_wgrib2() {
+    if !have_wgrib2() {
+        return;
+    }
+    let seed = wave_small();
+    let mut bad = Vec::new();
+    for (name, ftime, unit, extra, pdt) in [
+        ("w_acc0_6.grib2", "0-6 hour acc fcst", 60u32, &[][..], 8u16),
+        ("w_acc5_6.grib2", "5-6 hour acc fcst", 60, &[][..], 8),
+        ("w_ave3_6.grib2", "3-6 hour ave fcst", 60, &[][..], 8),
+        ("w_max0_18.grib2", "0-18 hour max fcst", 60, &[][..], 8),
+        ("w_min6_12.grib2", "6-12 hour min fcst", 60, &[][..], 8),
+        ("w_acc45_60.grib2", "45-60 min acc fcst", 1, &[][..], 8),
+        (
+            "w_prob_acc.grib2",
+            "5-6 hour acc fcst",
+            60,
+            &["-set_prob", "1", "1", "1", "0.254", "0.254"][..],
+            9,
+        ),
+        (
+            "w_ens_acc.grib2",
+            "0-6 hour acc fcst",
+            60,
+            &["-set_ens_num", "3", "5", "30"][..],
+            11,
+        ),
+    ] {
+        let mut args = vec!["-set_ftime", ftime];
+        args.extend_from_slice(extra);
+        let f = derive(name, &seed, &args, true);
+        let w = &inventory(&f)[0];
+        if w.pdt != pdt {
+            eprintln!(
+                "{name}: this wgrib2 wrote PDT 4.{} (wanted 4.{pdt}); skipped",
+                w.pdt
+            );
+            continue;
+        }
+        let pd = &read_all(&f)[0].product_definition;
+        if pd.template != pdt {
+            bad.push(format!("{name}: template {} != {pdt}", pd.template));
+        }
+        if our_ftime(pd, unit) != w.ftime {
+            bad.push(format!(
+                "{name}: time '{}' != wgrib2 '{}'",
+                our_ftime(pd, unit),
+                w.ftime
+            ));
+        }
     }
     report(bad);
 }

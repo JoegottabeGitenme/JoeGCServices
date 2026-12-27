@@ -522,12 +522,24 @@ parameters:
   # ==========================================================================
 
   # Total Precipitation (accumulated)
+  #
+  # Every GFS file carries TWO `APCP:surface` messages (same GRIB2 code and level):
+  #   - the bucket since the last 6-hourly reset: 0-3, 0-6, 6-7, 6-9, 6-12, 12-13 ... hours
+  #   - the run total:                            0-3, 0-6, 0-7, 0-9, 0-12, 0-13 ... hours
+  # `time_range` pins the 6-hourly bucket by its window. That is the message this layer has
+  # always served (it used to be picked only because it comes first in the file), and the
+  # clients difference it across the 00/06/12/18Z resets. Use `window: run_total` to serve
+  # the run total instead; that changes the meaning of every stored value (see WX-111).
   - name: APCP
     description: "Total Precipitation"
     grib2:
       discipline: 0
       category: 1
       number: 8
+    time_range:
+      type: accumulation
+      window: bucket
+      hours: 6
     downsample: mean
     levels:
       - type: surface

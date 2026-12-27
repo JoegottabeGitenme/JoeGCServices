@@ -257,6 +257,48 @@ parameters:
   - Categorical data (precipitation type, cloud type)
   - Discrete values that shouldn't be averaged
 
+**Which message a parameter is (`time_range`, `product_kind`):**
+
+A GRIB2 code and a level do not identify a field. One file can hold, with the same
+discipline/category/number and level: two accumulation windows (GFS and HRRR `APCP`), an
+instantaneous and a time-averaged field (GFS `TCDC`), the probability of exceeding a
+threshold, percentiles and the ensemble standard deviation (NBM). The ingester identifies
+each message by code, level, product kind and time window and keeps ONE message per
+parameter and level:
+
+```yaml
+parameters:
+  - name: APCP06
+    grib2: { discipline: 0, category: 1, number: 8 }
+    time_range:
+      type: accumulation        # accumulation | average | maximum | minimum | instantaneous
+      hours: 6                  # a window exactly 6 h long ending at the forecast time
+  - name: POP06                 # probability of >= 0.254 mm in 6 h, in percent
+    grib2: { discipline: 0, category: 1, number: 8 }
+    time_range: { type: accumulation, hours: 6 }
+    product_kind: { type: probability, above: 0.254 }
+```
+
+- `time_range.hours: N` - a window exactly N hours long.
+- `time_range.window: run_total` - the window that starts at the reference time (`0-N hour`).
+- `time_range.window: bucket` with `hours: N` - the accumulation since the last multiple of
+  N hours of lead time (GFS's first `APCP` message with N = 6: 0-3, 0-6, 6-7, 6-9, 6-12 ...).
+- `time_range.type: instantaneous` - only a field with no statistical processing.
+- `product_kind.type`: `deterministic` (default), `probability` (`above:` or `below:` a
+  threshold in the parameter's units), `percentile` (`value:`), `ensemble_spread`.
+
+Rules, in order:
+
+1. A parameter WITHOUT `product_kind` is the quantity itself. A probability, percentile,
+   ensemble spread or single ensemble member is never stored under it (an ensemble mean is
+   accepted when the file has no deterministic field).
+2. A parameter WITH `time_range` only takes the window it names.
+3. A parameter WITHOUT `time_range` takes, of the messages that are left, the instantaneous
+   one; failing that the one with the longest window; on a tie the first in the file.
+
+Two parameters may share a GRIB2 code when their `time_range` / `product_kind` differ
+(`APCP01` / `APCP06` / `POP06`). An unknown `type` or `window` is a config error, not ignored.
+
 **Sentinel Value Handling (valid_range):**
 
 The `valid_range` field is **required** for every parameter. It defines the bounds for valid data values. During ingestion, values outside this range are automatically converted to NaN:

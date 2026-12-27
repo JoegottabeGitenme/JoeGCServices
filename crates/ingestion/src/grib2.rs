@@ -2,7 +2,7 @@
 
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::sync::Arc;
 use tracing::{debug, info, warn};
@@ -17,7 +17,7 @@ use storage::{Catalog, CatalogEntry, ObjectStorage};
 
 use crate::error::{IngestionError, Result};
 use crate::metadata::{get_bbox_from_grid, get_model_bbox};
-use crate::tables::{build_filter_for_model, build_tables_for_model};
+use crate::tables::{build_filter_for_model, build_tables_for_model, IngestionFilter, Preference};
 use crate::upload::upload_zarr_directory;
 use crate::{IngestOptions, IngestionResult};
 
@@ -57,30 +57,30 @@ pub async fn ingest_grib2(
     let filter = build_filter_for_model(&model)?;
     let lead_from_messages = filter.lead_time_from_messages();
 
-    // Parse GRIB2 data
+    // Pass 1: decide which message becomes which dataset (see `plan_messages`)
+    let plan = plan_messages(data.clone(), tables.clone(), &filter);
+    let grib_reference_time = plan.reference_time;
+    if let Some(reference_time) = grib_reference_time {
+        info!(reference_time = %reference_time, "Extracted reference time");
+    }
+    let chosen_by_ordinal = plan.chosen;
+    // Pass 2: decode and store the chosen messages
     let mut reader = grib2_parser::Grib2Reader::new(data, tables);
 
     // Track registered parameters
-    let mut registered_params: HashSet<String> = HashSet::new();
     let mut datasets_registered = 0usize;
     let mut bytes_written = 0u64;
-    let mut grib_reference_time: Option<DateTime<Utc>> = None;
     let mut registered_param_names: HashSet<String> = HashSet::new();
+    let mut ordinal = 0usize;
 
     while let Some(message) = reader.next_message().ok().flatten() {
-        // Extract reference time from first message
-        if grib_reference_time.is_none() {
-            grib_reference_time = Some(message.identification.reference_time);
-            info!(
-                reference_time = %message.identification.reference_time,
-                "Extracted reference time"
-            );
-        }
+        let this = ordinal;
+        ordinal += 1;
+        let Some(param) = chosen_by_ordinal.get(&this) else {
+            continue;
+        };
 
-        let param = &message.product_definition.parameter_short_name;
         let level = &message.product_definition.level_description;
-        let level_type = message.product_definition.level_type;
-        let level_value = message.product_definition.level_value;
 
         // Lead time of this message. Normally the one forecast hour from the file name; for
         // models that opt in (sub-hourly files hold 15, 30, 45 and 60 minutes of the same
@@ -91,22 +91,6 @@ pub async fn ingest_grib2(
         } else {
             (forecast_hour, 0)
         };
-
-        // One dataset per parameter, level and lead time: without the lead in the key the first
-        // message would win and the rest of a sub-hourly file be dropped.
-        let param_level_key = if lead_from_messages {
-            format!("{}:{}:{}", param, level, msg_hour * 60 + msg_minute)
-        } else {
-            format!("{}:{}", param, level)
-        };
-
-        // Check if we should register this parameter (config-driven filtering)
-        let should_register = !registered_params.contains(&param_level_key)
-            && filter.should_ingest(param, level_type, level_value);
-
-        if !should_register {
-            continue;
-        }
 
         let reference_time = grib_reference_time.unwrap_or_else(Utc::now);
 
@@ -379,7 +363,6 @@ pub async fn ingest_grib2(
                 match catalog.register_dataset(&entry).await {
                     Ok(id) => {
                         debug!(id = %id, param = %param, level = %level, "Registered Zarr dataset");
-                        registered_params.insert(param_level_key);
                         registered_param_names.insert(param.to_string());
                         datasets_registered += 1;
                         bytes_written += zarr_file_size;
@@ -429,6 +412,99 @@ pub async fn ingest_grib2(
         parameters,
         bytes_written,
     })
+}
+
+/// Which messages of a GRIB2 file are ingested, and as which parameter.
+#[derive(Debug, Clone, Default)]
+pub struct MessagePlan {
+    /// Ordinal of the message in the file (0-based, in `Grib2Reader` order) -> the parameter
+    /// name its dataset is stored under.
+    pub chosen: HashMap<usize, String>,
+    /// Reference time of the first message.
+    pub reference_time: Option<DateTime<Utc>>,
+}
+
+/// Decide which message of a file becomes which dataset.
+///
+/// A file can hold several messages for one parameter and level: two accumulation windows of
+/// APCP, an instantaneous and an averaged TCDC, a field and its probability / ensemble spread
+/// twins. [`IngestionFilter::select`] says which parameter (if any) each message is and how
+/// well it matches; the best message per dataset (parameter, level and, for models with
+/// per-message lead times, lead) is ingested, the first in the file on a tie. The choice does
+/// not depend on the order of the messages in the file.
+pub fn plan_messages(
+    data: Bytes,
+    tables: Arc<grib2_parser::Grib2Tables>,
+    filter: &IngestionFilter,
+) -> MessagePlan {
+    struct Candidate {
+        ordinal: usize,
+        param: String,
+        preference: Preference,
+    }
+    let lead_from_messages = filter.lead_time_from_messages();
+    let mut chosen: Vec<Candidate> = Vec::new();
+    let mut chosen_by_key: HashMap<String, usize> = HashMap::new();
+    let mut reference_time = None;
+
+    let mut reader = grib2_parser::Grib2Reader::new(data, tables);
+    let mut ordinal = 0usize;
+    while let Some(message) = reader.next_message().ok().flatten() {
+        let this = ordinal;
+        ordinal += 1;
+        if reference_time.is_none() {
+            reference_time = Some(message.identification.reference_time);
+        }
+
+        let pd = &message.product_definition;
+        let Some(selection) = filter.select(
+            (
+                message.indicator.discipline,
+                pd.parameter_category,
+                pd.parameter_number,
+            ),
+            pd.level_type,
+            pd.level_value,
+            &pd.product,
+            pd.time_range.as_ref(),
+        ) else {
+            continue;
+        };
+
+        let key = if lead_from_messages {
+            format!(
+                "{}:{}:{}",
+                selection.name, pd.level_description, pd.lead_minutes
+            )
+        } else {
+            format!("{}:{}", selection.name, pd.level_description)
+        };
+        let candidate = Candidate {
+            ordinal: this,
+            param: selection.name.to_string(),
+            preference: selection.preference,
+        };
+        match chosen_by_key.get(&key) {
+            Some(&i) if chosen[i].preference <= candidate.preference => {
+                debug!(
+                    param = %candidate.param,
+                    level = %pd.level_description,
+                    time_range = ?pd.time_range,
+                    "Another message of this file is a better match for the dataset, skipping"
+                );
+            }
+            Some(&i) => chosen[i] = candidate,
+            None => {
+                chosen_by_key.insert(key, chosen.len());
+                chosen.push(candidate);
+            }
+        }
+    }
+
+    MessagePlan {
+        chosen: chosen.into_iter().map(|c| (c.ordinal, c.param)).collect(),
+        reference_time,
+    }
 }
 
 /// Add `source_file` (the ingested file's name, without directories) to a dataset's zarr

@@ -83,9 +83,88 @@ pub struct GridDefinition {
     pub scanning_mode: u8,
 }
 
+/// What kind of product a field is, from its product definition template (Code Table 4.0).
+///
+/// A probability of exceeding 0.254 mm, the 10th percentile, the ensemble standard deviation
+/// and the forecast amount itself all carry the SAME discipline/category/number and level;
+/// only this tells them apart.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub enum ProductKind {
+    /// Analysis or forecast of the quantity itself (templates 4.0, 4.8 and their kin).
+    #[default]
+    Deterministic,
+    /// One member of an ensemble (templates 4.1, 4.11). `member_type` is Code Table 4.6
+    /// (0/1 control, 2 negatively and 3 positively perturbed).
+    EnsembleMember { member_type: u8, number: u8 },
+    /// A statistic over an ensemble (templates 4.2, 4.12). `derived_type` is Code Table 4.7:
+    /// 0 unweighted mean, 1 weighted mean, 2 standard deviation w.r.t. the cluster mean,
+    /// 3 normalised standard deviation, 4 spread, ...
+    DerivedEnsemble { derived_type: u8 },
+    /// A probability (templates 4.5, 4.9), usually in percent. `probability_type` is Code
+    /// Table 4.9: 0 below the lower limit, 1 above the upper limit, 2 between the limits,
+    /// 3 above the lower limit, 4 below the upper limit. A limit that is not given is NaN.
+    Probability {
+        probability_type: u8,
+        lower_limit: f64,
+        upper_limit: f64,
+    },
+    /// A percentile of the forecast distribution (templates 4.6, 4.10).
+    Percentile { percentile: u8 },
+    /// A template this parser does not classify.
+    Other { template: u16 },
+}
+
+impl ProductKind {
+    /// The quantity itself: neither a probability, a percentile, an ensemble statistic nor a
+    /// single ensemble member.
+    pub fn is_deterministic(&self) -> bool {
+        matches!(self, ProductKind::Deterministic)
+    }
+
+    /// An ensemble mean (Code Table 4.7 values 0 and 1): the same quantity and units as the
+    /// deterministic field.
+    pub fn is_ensemble_mean(&self) -> bool {
+        matches!(
+            self,
+            ProductKind::DerivedEnsemble {
+                derived_type: 0 | 1
+            }
+        )
+    }
+}
+
+/// The time range of a statistically processed field (templates 4.8 to 4.12): an
+/// accumulation, average, maximum or minimum over `start_minutes..end_minutes` after the
+/// reference time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StatisticalRange {
+    /// Code Table 4.10: 0 average, 1 accumulation, 2 maximum, 3 minimum, 4 difference, ...
+    pub process: u8,
+    /// Start of the overall interval, minutes after the reference time.
+    pub start_minutes: u32,
+    /// End of the overall interval, minutes after the reference time.
+    pub end_minutes: u32,
+    /// Number of time range specifications (octet 42 of 4.8); more than one for e.g. an
+    /// average of accumulations.
+    pub time_ranges: u8,
+}
+
+impl StatisticalRange {
+    /// Length of the interval in minutes.
+    pub fn length_minutes(&self) -> u32 {
+        self.end_minutes.saturating_sub(self.start_minutes)
+    }
+}
+
 /// Section 4: Product Definition Section
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ProductDefinition {
+    /// Product definition template number (octets 8-9, Code Table 4.0).
+    pub template: u16,
+    /// Deterministic, probability, percentile, ensemble member or ensemble statistic.
+    pub product: ProductKind,
+    /// Accumulation / average / max / min interval, `None` for an instantaneous field.
+    pub time_range: Option<StatisticalRange>,
     pub parameter_category: u8,
     pub parameter_number: u8,
     pub parameter_short_name: String,
@@ -518,8 +597,27 @@ pub fn parse_product_definition(
     discipline: u8,
     tables: &Grib2Tables,
 ) -> Result<ProductDefinition, Grib2Error> {
+    parse_product_definition_at(data, discipline, tables, None)
+}
+
+/// [`parse_product_definition`] with the message's reference time, which turns the absolute
+/// end of a statistical interval (octets 35-41 of template 4.8) into minutes of lead time.
+/// Without it the end is the start plus the length of the first time range.
+pub fn parse_product_definition_at(
+    data: &[u8],
+    discipline: u8,
+    tables: &Grib2Tables,
+    reference: Option<DateTime<Utc>>,
+) -> Result<ProductDefinition, Grib2Error> {
     let section_offset = find_section(data, 4)?;
-    let section_data = &data[section_offset..];
+    // `find_section` has checked that the declared length lies inside the message
+    let section_length = u32::from_be_bytes([
+        data[section_offset],
+        data[section_offset + 1],
+        data[section_offset + 2],
+        data[section_offset + 3],
+    ]) as usize;
+    let section_data = &data[section_offset..section_offset + section_length];
 
     if section_data.len() < 34 {
         return Err(Grib2Error::InvalidSection {
@@ -539,6 +637,8 @@ pub fn parse_product_definition(
 
     let parameter_category = section_data[9];
     let parameter_number = section_data[10];
+    let template = u16::from_be_bytes([section_data[7], section_data[8]]);
+    let (product, time_range) = product_kind_and_time_range(section_data, template, reference);
 
     // For template 0 (analysis/forecast at horizontal level):
     // Byte 17: Indicator of unit of time range (Code Table 4.4: 0 minute, 1 hour, ...)
@@ -589,6 +689,9 @@ pub fn parse_product_definition(
     let level_description = tables.get_level_description(level_type, level_value);
 
     Ok(ProductDefinition {
+        template,
+        product,
+        time_range,
         parameter_category,
         parameter_number,
         parameter_short_name,
@@ -598,6 +701,96 @@ pub fn parse_product_definition(
         forecast_hour,
         lead_minutes,
     })
+}
+
+/// A GRIB2 scaled value (1-octet scale factor, 4-octet value, both sign-magnitude): value /
+/// 10^factor. All bits set in either means "missing" and gives NaN.
+fn scaled_value(factor: u8, value: [u8; 4]) -> f64 {
+    if factor == 0xFF || value == [0xFF; 4] {
+        return f64::NAN;
+    }
+    let factor = if factor & 0x80 != 0 {
+        -((factor & 0x7F) as i32)
+    } else {
+        factor as i32
+    };
+    decode_grib2_signed(&value) as f64 / 10f64.powi(factor)
+}
+
+/// Product kind and statistical time range of a product definition section.
+///
+/// Templates 4.0 to 4.12 share their layout up to the second fixed surface (octet 34); what
+/// follows is the ensemble / probability / percentile block, then for 4.8 to 4.12 the end
+/// of the overall interval and the time range specifications.
+fn product_kind_and_time_range(
+    s: &[u8],
+    template: u16,
+    reference: Option<DateTime<Utc>>,
+) -> (ProductKind, Option<StatisticalRange>) {
+    const TAIL: usize = 34;
+    let at = |i: usize| s.get(i).copied();
+    let four = |i: usize| -> Option<[u8; 4]> { s.get(i..i + 4)?.try_into().ok() };
+
+    // (kind, offset of the statistical block if the template has one)
+    let (kind, stat) = match template {
+        0 => (Some(ProductKind::Deterministic), None),
+        8 => (Some(ProductKind::Deterministic), Some(TAIL)),
+        1 | 11 => (
+            at(TAIL)
+                .zip(at(TAIL + 1))
+                .map(|(member_type, number)| ProductKind::EnsembleMember {
+                    member_type,
+                    number,
+                }),
+            (template == 11).then_some(TAIL + 3),
+        ),
+        2 | 12 => (
+            at(TAIL).map(|derived_type| ProductKind::DerivedEnsemble { derived_type }),
+            (template == 12).then_some(TAIL + 2),
+        ),
+        5 | 9 => (
+            (|| {
+                Some(ProductKind::Probability {
+                    probability_type: at(TAIL + 2)?,
+                    lower_limit: scaled_value(at(TAIL + 3)?, four(TAIL + 4)?),
+                    upper_limit: scaled_value(at(TAIL + 8)?, four(TAIL + 9)?),
+                })
+            })(),
+            (template == 9).then_some(TAIL + 13),
+        ),
+        6 | 10 => (
+            at(TAIL).map(|percentile| ProductKind::Percentile { percentile }),
+            (template == 10).then_some(TAIL + 1),
+        ),
+        _ => (None, None),
+    };
+    let kind = kind.unwrap_or(ProductKind::Other { template });
+
+    // Statistical block: end time (7 octets), number of ranges (1), missing (4), then per
+    // range: process (1), type of increment (1), unit (1), length (4), unit (1), increment (4)
+    let time_range = stat.and_then(|o| {
+        let start_minutes = lead_minutes(at(17)?, u32::from_be_bytes(four(18)?));
+        let time_ranges = at(o + 7)?;
+        let process = at(o + 12)?;
+        let length = lead_minutes(at(o + 14)?, u32::from_be_bytes(four(o + 15)?));
+        let end_from_date = reference.and_then(|reference| {
+            let year = u16::from_be_bytes([at(o)?, at(o + 1)?]) as i32;
+            let end = NaiveDate::from_ymd_opt(year, at(o + 2)? as u32, at(o + 3)? as u32)?
+                .and_hms_opt(at(o + 4)? as u32, at(o + 5)? as u32, at(o + 6)? as u32)?;
+            let minutes = (end - reference.naive_utc()).num_minutes();
+            u32::try_from(minutes).ok()
+        });
+        let end_minutes = end_from_date
+            .filter(|end| *end >= start_minutes)
+            .unwrap_or_else(|| start_minutes.saturating_add(length));
+        Some(StatisticalRange {
+            process,
+            start_minutes,
+            end_minutes,
+            time_ranges,
+        })
+    });
+    (kind, time_range)
 }
 
 /// Length in minutes of one unit of GRIB2 Code Table 4.4 (indicator of unit of time range), or
@@ -980,6 +1173,7 @@ mod tests {
             level_description: "2 m above ground".to_string(),
             forecast_hour: 6,
             lead_minutes: 360,
+            ..Default::default()
         };
 
         assert_eq!(pd.parameter_short_name, "TMP");

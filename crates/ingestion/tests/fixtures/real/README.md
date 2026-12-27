@@ -1,0 +1,30 @@
+# Real NOAA messages (tiny cut-outs)
+
+Messages of the 2026-12-26 00Z runs, fetched by HTTP Range from the public NOAA buckets
+(`noaa-gfs-bdp-pds`, `noaa-hrrr-bdp-pds`, `noaa-nbm-grib2-pds`) using the byte offsets of the
+`.idx` files, then cut to a 12 x 10 point window with
+`wgrib2 <msg> -ijsmall_grib <i0:i1> <j0:j1> <out>`. The cut keeps Sections 1 and 4 (product
+definition template, statistical time range, probability / ensemble block) exactly as NOAA
+wrote them; only the grid (Section 3) shrinks and the data are repacked with simple packing.
+Each file keeps its messages in the order of the original file.
+
+| file | source file, message numbers | window (i, j) |
+|------|------------------------------|---------------|
+| `gfs_20261226_00z_f009_apcp.grib2` | `gfs.t00z.pgrb2.0p25.f009` #596 `APCP:surface:6-9 hour acc fcst`, #597 `APCP:surface:0-9 hour acc fcst` | 600:611, 340:349 |
+| `gfs_20261226_00z_f006_sel.grib2` | `gfs.t00z.pgrb2.0p25.f006` #9 `REFC:entire atmosphere`, #588 `UGRD:10 m above ground`, #626 `PWAT:entire atmosphere (considered as a single layer)`, #636 `TCDC:entire atmosphere:6 hour fcst`, #637 `TCDC:entire atmosphere:0-6 hour ave fcst` | 600:611, 340:349 |
+| `hrrr_20261226_00z_f06_apcp.grib2` | `hrrr.t00z.wrfsfcf06.grib2` #84 `APCP:surface:0-6 hour acc fcst`, #90 `APCP:surface:5-6 hour acc fcst` | 200:211, 900:909 |
+| `nbm_co_20261226_00z_f006_sel.grib2` | `blend.t00z.core.f006.co.grib2` #73 `APCP:surface:5-6 hour acc fcst:prob >0.254`, #74 `APCP:surface:0-6 hour acc fcst:prob >0.254`, #80 `TSTM:surface:5-6 hour acc fcst`, #93 `APCP:surface:5-6 hour acc fcst`, #94 `APCP:surface:0-6 hour acc fcst`, #96 `TCDC:surface:6 hour fcst`, #97 `TCDC:surface:6 hour fcst:ens std dev`, #186 `TMP:2 m above ground:6 hour fcst`, #187 `TMP:2 m above ground:6 hour fcst:ens std dev` | 200:211, 1100:1109 |
+
+What they establish (checked against `wgrib2` in
+`crates/grib2-parser/tests/verif_grib2_wgrib2.rs`, and against the model configs in
+`crates/ingestion/tests/message_selection.rs`):
+
+- GFS and HRRR carry two `APCP:surface` accumulations per file, identical in GRIB2 code and
+  level and different only in their time window.
+- GFS `REFC` and `TCDC` "entire atmosphere" are level type 10; GFS `PWAT` is level type 200.
+- NBM lists the probability of precipitation (`APCP`, template 4.9, percent) before the
+  precipitation amount (`APCP`, template 4.8, kg/m^2), and follows `TMP` and `TCDC` with an
+  ensemble standard deviation (template 4.2) of the same code and level.
+
+The `.idx` lines of the same messages are quoted in the unit tests of
+`services/downloader/src/grib_index.rs`.

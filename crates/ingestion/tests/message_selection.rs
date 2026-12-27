@@ -1,0 +1,182 @@
+//! Which message of a GRIB2 file becomes which dataset (WX-108, WX-110, WX-112), proved on
+//! REAL NOAA messages with the REAL `config/models/*.yaml`.
+//!
+//! The fixtures in `tests/fixtures/real/` are messages of the 2026-12-26 00Z GFS, HRRR and
+//! NBM CONUS runs, cut to 12 x 10 grid points with wgrib2 (see the README there). Each file
+//! keeps the messages in the order of the original file. No Docker, no network.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use bytes::Bytes;
+use grib2_parser::{Grib2Reader, Grib2Tables, ProductKind};
+use ingestion::plan_messages;
+use ingestion::tables::{build_filter_for_model, build_tables_for_model};
+
+fn set_config_dir() {
+    // Process-wide and identical in every test of this binary.
+    std::env::set_var(
+        "CONFIG_DIR",
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config"),
+    );
+}
+
+fn fixture(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/real")
+        .join(name)
+}
+
+/// The messages of a fixture, each as its own byte string, in file order.
+fn messages(name: &str) -> Vec<Bytes> {
+    let data = Bytes::from(std::fs::read(fixture(name)).unwrap());
+    let mut reader = Grib2Reader::new(data, Arc::new(Grib2Tables::new()));
+    let mut out = Vec::new();
+    while let Some(m) = reader.next_message().unwrap() {
+        out.push(m.raw_data.clone());
+    }
+    assert!(!out.is_empty(), "{name} has no messages");
+    out
+}
+
+fn concat(parts: &[Bytes]) -> Bytes {
+    let mut v = Vec::new();
+    for p in parts {
+        v.extend_from_slice(p);
+    }
+    Bytes::from(v)
+}
+
+/// wgrib2-style words for a message: `level:time:product`.
+fn describe(m: &grib2_parser::Grib2Message) -> String {
+    let pd = &m.product_definition;
+    let time = match pd.time_range {
+        None => format!("{} hour fcst", pd.lead_minutes / 60),
+        Some(r) => format!(
+            "{}-{} hour {} fcst",
+            r.start_minutes / 60,
+            r.end_minutes / 60,
+            ["ave", "acc", "max", "min"][r.process as usize]
+        ),
+    };
+    let product = match &pd.product {
+        ProductKind::Deterministic => String::new(),
+        ProductKind::DerivedEnsemble { derived_type: 2 } => "ens std dev".to_string(),
+        ProductKind::Probability {
+            probability_type: 1,
+            upper_limit,
+            ..
+        } => format!("prob >{upper_limit}"),
+        other => format!("{other:?}"),
+    };
+    format!("{}:{time}:{product}", pd.level_description)
+}
+
+/// What the ingester would store from `data` for `model`: (parameter name, message words),
+/// sorted by parameter name.
+fn stored(model: &str, data: Bytes) -> Vec<(String, String)> {
+    set_config_dir();
+    let tables = build_tables_for_model(model);
+    let filter = build_filter_for_model(model).unwrap();
+    let plan = plan_messages(data.clone(), tables.clone(), &filter);
+    let mut reader = Grib2Reader::new(data, tables);
+    let mut out = Vec::new();
+    let mut ordinal = 0;
+    while let Some(m) = reader.next_message().unwrap() {
+        if let Some(name) = plan.chosen.get(&ordinal) {
+            out.push((name.clone(), describe(&m)));
+        }
+        ordinal += 1;
+    }
+    out.sort();
+    out
+}
+
+fn pairs(v: &[(&str, &str)]) -> Vec<(String, String)> {
+    v.iter()
+        .map(|(a, b)| (a.to_string(), b.to_string()))
+        .collect()
+}
+
+/// GFS f009 has `APCP:surface:6-9 hour acc` (the 6-hourly bucket) and `APCP:surface:0-9 hour
+/// acc` (the run total). gfs.yaml pins the bucket; the choice is by window, not file order.
+#[test]
+fn gfs_apcp_is_the_six_hourly_bucket_whatever_the_file_order() {
+    let msgs = messages("gfs_20261226_00z_f009_apcp.grib2");
+    assert_eq!(msgs.len(), 2);
+    let want = pairs(&[("APCP", "surface:6-9 hour acc fcst:")]);
+    assert_eq!(stored("gfs", concat(&msgs)), want);
+    let reversed: Vec<Bytes> = msgs.iter().rev().cloned().collect();
+    assert_eq!(
+        stored("gfs", concat(&reversed)),
+        want,
+        "run total first in the file"
+    );
+    // the run total alone is not the configured window: nothing is stored under APCP
+    assert_eq!(stored("gfs", msgs[1].clone()), pairs(&[]));
+}
+
+/// HRRR f06 has `0-6 hour acc` (run total) and `5-6 hour acc`. hrrr.yaml pins the run total.
+#[test]
+fn hrrr_apcp_is_the_run_total_whatever_the_file_order() {
+    let msgs = messages("hrrr_20261226_00z_f06_apcp.grib2");
+    assert_eq!(msgs.len(), 2);
+    let want = pairs(&[("APCP", "surface:0-6 hour acc fcst:")]);
+    assert_eq!(stored("hrrr", concat(&msgs)), want);
+    let reversed: Vec<Bytes> = msgs.iter().rev().cloned().collect();
+    assert_eq!(stored("hrrr", concat(&reversed)), want);
+    assert_eq!(
+        stored("hrrr", msgs[1].clone()),
+        pairs(&[]),
+        "the hourly amount is never stored as the run total"
+    );
+}
+
+/// The NBM core file lists the probability of precipitation (`APCP ... prob >0.254`, percent)
+/// BEFORE the amount, and an `ens std dev` twin after TMP and TCDC. None of those may be
+/// stored under a deterministic parameter's name, in either file order.
+#[test]
+fn nbm_probability_and_spread_fields_are_never_stored_as_the_quantity() {
+    let msgs = messages("nbm_co_20261226_00z_f006_sel.grib2");
+    assert_eq!(msgs.len(), 9);
+    for order in ["file", "reversed"] {
+        let data = if order == "file" {
+            concat(&msgs)
+        } else {
+            concat(&msgs.iter().rev().cloned().collect::<Vec<_>>())
+        };
+        let got = stored("nbm-conus", data);
+        for (name, words) in &got {
+            let deterministic_name =
+                !(name.starts_with("POP") || name.starts_with("PTSTM") || name.ends_with("_SD"));
+            if deterministic_name {
+                assert!(
+                    !words.contains("prob") && !words.contains("std dev"),
+                    "{order} order: {name} would be filled from '{words}'"
+                );
+            }
+        }
+        let tmp: Vec<_> = got.iter().filter(|(n, _)| n == "TMP").collect();
+        assert_eq!(
+            tmp,
+            [&(
+                "TMP".to_string(),
+                "2 m above ground:6 hour fcst:".to_string()
+            )],
+            "{order} order"
+        );
+    }
+}
+
+/// GFS 10 m wind keeps its own level name (WX-107) on a real message.
+#[test]
+fn gfs_ten_metre_wind_is_stored_at_ten_metres() {
+    let got = stored("gfs", concat(&messages("gfs_20261226_00z_f006_sel.grib2")));
+    assert!(
+        got.contains(&(
+            "UGRD".to_string(),
+            "10 m above ground:6 hour fcst:".to_string()
+        )),
+        "{got:?}"
+    );
+}

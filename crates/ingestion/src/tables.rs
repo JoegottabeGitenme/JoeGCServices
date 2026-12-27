@@ -8,7 +8,7 @@
 //! for converting sentinel values to NaN during ingestion.
 
 use crate::error::IngestionError;
-use grib2_parser::{Grib2Tables, LevelDescription};
+use grib2_parser::{Grib2Tables, LevelDescription, ProductKind, StatisticalRange};
 use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
@@ -50,6 +50,132 @@ pub struct LevelFilter {
     pub allowed_values: Option<HashSet<u32>>,
 }
 
+/// Which product of a GRIB2 code a parameter is (`product_kind:` in the model config).
+///
+/// NBM publishes the precipitation amount, the probability of exceeding 0.254 mm, percentiles
+/// and the ensemble standard deviation all as 0/1/8 at the surface. Without `product_kind:` a
+/// parameter is the quantity itself.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ProductSelector {
+    /// The quantity itself: a deterministic field, or failing that the ensemble mean.
+    /// Never a probability, percentile, spread or single ensemble member.
+    Deterministic,
+    /// Probability of exceeding `threshold` (Code Table 4.9 types 1 and 3).
+    ProbabilityAbove(f64),
+    /// Probability of being below `threshold` (types 0 and 4).
+    ProbabilityBelow(f64),
+    /// A percentile of the forecast distribution.
+    Percentile(u8),
+    /// Ensemble standard deviation / spread (Code Table 4.7 types 2, 3, 4).
+    EnsembleSpread,
+}
+
+impl ProductSelector {
+    /// `Some(rank)` when a message of `kind` is this product; lower ranks are preferred.
+    fn rank(&self, kind: &ProductKind) -> Option<u32> {
+        let near = |a: f64, b: f64| (a - b).abs() <= 1e-6 * b.abs().max(1.0);
+        match (self, kind) {
+            (ProductSelector::Deterministic, ProductKind::Deterministic) => Some(0),
+            (ProductSelector::Deterministic, k) if k.is_ensemble_mean() => Some(1),
+            (
+                ProductSelector::ProbabilityAbove(t),
+                ProductKind::Probability {
+                    probability_type,
+                    lower_limit,
+                    upper_limit,
+                },
+            ) => match probability_type {
+                1 if near(*upper_limit, *t) => Some(0),
+                3 if near(*lower_limit, *t) => Some(0),
+                _ => None,
+            },
+            (
+                ProductSelector::ProbabilityBelow(t),
+                ProductKind::Probability {
+                    probability_type,
+                    lower_limit,
+                    upper_limit,
+                },
+            ) => match probability_type {
+                0 if near(*lower_limit, *t) => Some(0),
+                4 if near(*upper_limit, *t) => Some(0),
+                _ => None,
+            },
+            (ProductSelector::Percentile(p), ProductKind::Percentile { percentile }) => {
+                (p == percentile).then_some(0)
+            }
+            (
+                ProductSelector::EnsembleSpread,
+                ProductKind::DerivedEnsemble {
+                    derived_type: 2..=4,
+                },
+            ) => Some(0),
+            _ => None,
+        }
+    }
+}
+
+/// Which time window of a parameter to keep (`time_range:` in the model config).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowSelector {
+    /// `hours: N`: a window exactly N hours long ending at the forecast time.
+    Hours(u32),
+    /// `window: run_total`: a window that starts at the reference time (0-N hours).
+    RunTotal,
+    /// `window: bucket` with `hours: N`: the accumulation since the last multiple of N hours
+    /// of lead time, i.e. the window `[N * floor((end - 1) / N), end]`. This is GFS's first
+    /// APCP message (N = 6): 0-3, 0-6, 6-7, 6-9, 6-12, 12-13 ... It is 1 to N hours long
+    /// depending on the forecast hour, so clients must difference it across the resets.
+    Bucket(u32),
+    /// `type: instantaneous`: no statistical processing at all.
+    Instantaneous,
+}
+
+/// `time_range:` of a parameter: the statistical process (Code Table 4.10: 0 average,
+/// 1 accumulation, 2 maximum, 3 minimum) and the window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TimeRangeSelector {
+    /// `None` accepts any process (only possible for `type: instantaneous`).
+    pub process: Option<u8>,
+    pub window: WindowSelector,
+}
+
+/// How good a match a message is for a parameter; the lowest `Preference` of the messages
+/// competing for one dataset is ingested, and on a tie the first in the file.
+///
+/// Order: product rank (deterministic before ensemble mean), then the time range. With an
+/// explicit `time_range:` only messages of that window match at all. WITHOUT one the documented
+/// default is: an instantaneous field first; otherwise the LONGEST window (for accumulations
+/// that is the run total `0-N`, the same quantity at every forecast hour, unlike GFS's first
+/// APCP message whose 6-hourly bucket is 1 to 6 hours long depending on the hour).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Preference {
+    product: u32,
+    statistical: bool,
+    shorter_by_minutes: u32,
+}
+
+/// One `parameters:` block of a model config: a name, the GRIB2 code(s) it is read from, the
+/// levels it is wanted at and which product / time window of that code it means.
+#[derive(Debug, Clone)]
+struct ParameterEntry {
+    name: String,
+    codes: Vec<(u8, u8, u8)>,
+    /// level code -> allowed values (`None` = any value)
+    levels: HashMap<u8, Option<HashSet<u32>>>,
+    product: ProductSelector,
+    time_range: Option<TimeRangeSelector>,
+}
+
+/// The parameter a GRIB2 message is ingested as (see [`IngestionFilter::select`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Selection<'a> {
+    /// Parameter name the dataset is stored under.
+    pub name: &'a str,
+    /// Lower is better among messages competing for the same dataset.
+    pub preference: Preference,
+}
+
 /// Ingestion filter built from model configuration.
 ///
 /// Determines which parameter/level combinations should be ingested,
@@ -59,6 +185,8 @@ pub struct LevelFilter {
 pub struct IngestionFilter {
     /// Map: (parameter_name, level_code) → LevelFilter
     filters: HashMap<(String, u8), LevelFilter>,
+    /// Every parameter block in config order, for [`select`](Self::select).
+    entries: Vec<ParameterEntry>,
     /// Map: parameter_name → ValidRange for sentinel value conversion.
     /// Values outside valid_range are converted to NaN during ingestion.
     valid_ranges: HashMap<String, ValidRange>,
@@ -92,6 +220,69 @@ impl IngestionFilter {
             },
             None => false, // Not in filter = don't ingest
         }
+    }
+
+    /// Decide which configured parameter, if any, a GRIB2 message is.
+    ///
+    /// A message is identified by its GRIB2 code, its level, its product kind (deterministic,
+    /// probability, percentile, ensemble statistic) and its statistical time range, never by
+    /// code and level alone: a probability is not ingested under a deterministic parameter's
+    /// name, and a parameter with a `time_range:` only takes the window it names.
+    ///
+    /// Several messages of one file can be the same parameter and level (GFS carries two
+    /// `APCP:surface` accumulations, the 6-hourly bucket and the run total). The caller keeps
+    /// the one with the lowest [`Preference`], and on a tie the first in the file.
+    pub fn select(
+        &self,
+        code: (u8, u8, u8),
+        level_type: u8,
+        level_value: u32,
+        product: &ProductKind,
+        time_range: Option<&StatisticalRange>,
+    ) -> Option<Selection<'_>> {
+        let mut best: Option<Selection<'_>> = None;
+        for entry in &self.entries {
+            if !entry.codes.contains(&code) {
+                continue;
+            }
+            match entry.levels.get(&level_type) {
+                Some(None) => {}
+                Some(Some(values)) if values.contains(&level_value) => {}
+                _ => continue,
+            }
+            let Some(product_rank) = entry.product.rank(product) else {
+                continue;
+            };
+            let preference = match (entry.time_range, time_range) {
+                (Some(wanted), got) => {
+                    if !wanted.matches(got) {
+                        continue;
+                    }
+                    Preference {
+                        product: product_rank,
+                        statistical: got.is_some(),
+                        shorter_by_minutes: 0,
+                    }
+                }
+                (None, None) => Preference {
+                    product: product_rank,
+                    statistical: false,
+                    shorter_by_minutes: 0,
+                },
+                (None, Some(range)) => Preference {
+                    product: product_rank,
+                    statistical: true,
+                    shorter_by_minutes: u32::MAX - range.length_minutes(),
+                },
+            };
+            if best.is_none_or(|b| preference < b.preference) {
+                best = Some(Selection {
+                    name: &entry.name,
+                    preference,
+                });
+            }
+        }
+        best
     }
 
     /// Get the valid range for a parameter.
@@ -172,6 +363,128 @@ impl IngestionFilter {
     /// Set the units for a parameter.
     fn set_units(&mut self, param: String, units: String) {
         self.units.insert(param, units);
+    }
+}
+
+impl TimeRangeSelector {
+    /// Whether a message's statistical time range (`None` = instantaneous) is this window.
+    fn matches(&self, range: Option<&StatisticalRange>) -> bool {
+        match (self.window, range) {
+            (WindowSelector::Instantaneous, None) => true,
+            (WindowSelector::Instantaneous, Some(_)) => false,
+            (_, None) => false,
+            (window, Some(r)) => {
+                if self.process.is_some_and(|p| p != r.process) {
+                    return false;
+                }
+                match window {
+                    WindowSelector::Hours(h) => r.length_minutes() == h * 60,
+                    WindowSelector::RunTotal => r.start_minutes == 0,
+                    WindowSelector::Bucket(h) => {
+                        let step = h * 60;
+                        r.end_minutes > r.start_minutes
+                            && r.start_minutes == (r.end_minutes - 1) / step * step
+                    }
+                    WindowSelector::Instantaneous => false,
+                }
+            }
+        }
+    }
+
+    /// Parse `time_range: { type: accumulation, hours: 6 }` /
+    /// `{ type: accumulation, window: run_total }` /
+    /// `{ type: accumulation, window: bucket, hours: 6 }` / `{ type: instantaneous }`.
+    fn from_yaml(value: &serde_yaml::Value) -> Result<Self, String> {
+        let kind = value
+            .get("type")
+            .and_then(|t| t.as_str())
+            .ok_or("time_range needs a 'type'")?;
+        let process = match kind {
+            "instantaneous" => {
+                return Ok(Self {
+                    process: None,
+                    window: WindowSelector::Instantaneous,
+                })
+            }
+            "average" => 0,
+            "accumulation" => 1,
+            "maximum" => 2,
+            "minimum" => 3,
+            other => {
+                return Err(format!(
+                    "unknown time_range type '{other}' (accumulation, average, maximum, \
+                     minimum or instantaneous)"
+                ))
+            }
+        };
+        let hours = value
+            .get("hours")
+            .map(|h| {
+                h.as_u64()
+                    .filter(|h| *h > 0 && *h <= 10_000)
+                    .map(|h| h as u32)
+                    .ok_or("time_range hours must be a positive whole number")
+            })
+            .transpose()?;
+        let window = match (hours, value.get("window").map(|w| w.as_str())) {
+            (Some(h), None) => WindowSelector::Hours(h),
+            (None, Some(Some("run_total"))) => WindowSelector::RunTotal,
+            (Some(h), Some(Some("bucket"))) => WindowSelector::Bucket(h),
+            (None, Some(Some("bucket"))) => {
+                return Err("time_range window 'bucket' needs 'hours'".to_string())
+            }
+            (Some(_), Some(Some("run_total"))) => {
+                return Err("time_range window 'run_total' takes no 'hours'".to_string())
+            }
+            (_, Some(other)) => {
+                return Err(format!(
+                    "unknown time_range window {other:?} (run_total or bucket)"
+                ))
+            }
+            (None, None) => {
+                return Err("time_range needs 'hours' and/or 'window'".to_string());
+            }
+        };
+        Ok(Self {
+            process: Some(process),
+            window,
+        })
+    }
+}
+
+impl ProductSelector {
+    /// Parse `product_kind: { type: probability, above: 0.254 }` / `{ type: probability, below: X }`
+    /// / `{ type: percentile, value: 50 }` / `{ type: ensemble_spread }` /
+    /// `{ type: deterministic }`.
+    fn from_yaml(value: &serde_yaml::Value) -> Result<Self, String> {
+        let kind = value
+            .get("type")
+            .and_then(|t| t.as_str())
+            .ok_or("product_kind needs a 'type'")?;
+        match kind {
+            "deterministic" => Ok(Self::Deterministic),
+            "ensemble_spread" => Ok(Self::EnsembleSpread),
+            "percentile" => value
+                .get("value")
+                .and_then(|v| v.as_u64())
+                .filter(|v| *v <= 100)
+                .map(|v| Self::Percentile(v as u8))
+                .ok_or_else(|| "percentile product needs 'value' (0-100)".to_string()),
+            "probability" => {
+                let num = |key: &str| value.get(key).and_then(|v| v.as_f64());
+                match (num("above"), num("below")) {
+                    (Some(t), None) => Ok(Self::ProbabilityAbove(t)),
+                    (None, Some(t)) => Ok(Self::ProbabilityBelow(t)),
+                    _ => Err(
+                        "probability product needs exactly one of 'above' or 'below'".to_string(),
+                    ),
+                }
+            }
+            other => Err(format!(
+                "unknown product_kind type '{other}' (deterministic, probability, percentile or \
+                 ensemble_spread)"
+            )),
+        }
     }
 }
 
@@ -310,6 +623,33 @@ fn load_filter_from_config(
             None => continue, // Skip parameters without levels defined
         };
 
+        // What `select` needs to tell this parameter from another with the same GRIB2 code
+        let grib_code = |key: &str| {
+            param.get(key).map(|g| {
+                let n = |k: &str| g.get(k).and_then(|v| v.as_u64()).unwrap_or(0) as u8;
+                (n("discipline"), n("category"), n("number"))
+            })
+        };
+        let codes: Vec<(u8, u8, u8)> = [grib_code("grib2"), grib_code("fallback_grib2")]
+            .into_iter()
+            .flatten()
+            .collect();
+        let selector_error = |key: &str, e: String| {
+            IngestionError::InvalidConfig(format!("Parameter {name} in {path:?}: {key}: {e}"))
+        };
+        let time_range = param
+            .get("time_range")
+            .map(TimeRangeSelector::from_yaml)
+            .transpose()
+            .map_err(|e| selector_error("time_range", e))?;
+        let product = param
+            .get("product_kind")
+            .map(ProductSelector::from_yaml)
+            .transpose()
+            .map_err(|e| selector_error("product_kind", e))?
+            .unwrap_or(ProductSelector::Deterministic);
+        let mut entry_levels: HashMap<u8, Option<HashSet<u32>>> = HashMap::new();
+
         for level in levels {
             let level_code = match level.get("level_code").and_then(|v| v.as_u64()) {
                 Some(code) => code as u8,
@@ -336,7 +676,26 @@ fn load_filter_from_config(
                 None
             };
 
+            // Same merge rule as `insert`: a value-less level accepts every value
+            match (entry_levels.get_mut(&level_code), &allowed_values) {
+                (Some(Some(existing)), Some(new)) => existing.extend(new.iter().copied()),
+                (Some(existing), None) => *existing = None,
+                (Some(None), Some(_)) => {}
+                (None, _) => {
+                    entry_levels.insert(level_code, allowed_values.clone());
+                }
+            }
             filter.insert(name.clone(), level_code, LevelFilter { allowed_values });
+        }
+
+        if !codes.is_empty() && !entry_levels.is_empty() {
+            filter.entries.push(ParameterEntry {
+                name: name.clone(),
+                codes,
+                levels: entry_levels,
+                product,
+                time_range,
+            });
         }
     }
 
@@ -1097,6 +1456,237 @@ parameters:
         let err_msg = format!("{}", err);
         assert!(err_msg.contains("TMP"));
         assert!(err_msg.contains("valid_range"));
+    }
+
+    // ------------------------------------------------------------------
+    // select(): product kind and time window are part of a parameter's identity (WX-108)
+    // ------------------------------------------------------------------
+
+    fn filter_from(config: &str) -> Result<IngestionFilter, IngestionError> {
+        let dir = tempdir().unwrap();
+        create_test_config(dir.path(), "m", config);
+        let mut filter = IngestionFilter::new();
+        load_filter_from_config(&dir.path().join("m.yaml"), &mut filter)?;
+        Ok(filter)
+    }
+
+    fn range(process: u8, start_h: u32, end_h: u32) -> StatisticalRange {
+        StatisticalRange {
+            process,
+            start_minutes: start_h * 60,
+            end_minutes: end_h * 60,
+            time_ranges: 1,
+        }
+    }
+
+    const SELECT_CONFIG: &str = r#"
+parameters:
+  - name: TCDC
+    grib2: { discipline: 0, category: 6, number: 1 }
+    levels: [{ level_code: 10, display: "entire atmosphere" }]
+    valid_range: [0, 100]
+  - name: APCP01
+    grib2: { discipline: 0, category: 1, number: 8 }
+    time_range: { type: accumulation, hours: 1 }
+    levels: [{ level_code: 1, display: "surface" }]
+    valid_range: [0, 200]
+  - name: APCP06
+    grib2: { discipline: 0, category: 1, number: 8 }
+    time_range: { type: accumulation, hours: 6 }
+    levels: [{ level_code: 1, display: "surface" }]
+    valid_range: [0, 500]
+  - name: POP06
+    grib2: { discipline: 0, category: 1, number: 8 }
+    time_range: { type: accumulation, hours: 6 }
+    product_kind: { type: probability, above: 0.254 }
+    levels: [{ level_code: 1, display: "surface" }]
+    valid_range: [0, 100]
+  - name: TOTAL
+    grib2: { discipline: 0, category: 1, number: 9 }
+    time_range: { type: accumulation, window: run_total }
+    levels: [{ level_code: 1, display: "surface" }]
+    valid_range: [0, 500]
+  - name: BUCKET
+    grib2: { discipline: 0, category: 1, number: 10 }
+    time_range: { type: accumulation, window: bucket, hours: 6 }
+    levels: [{ level_code: 1, display: "surface" }]
+    valid_range: [0, 500]
+  - name: ANY
+    grib2: { discipline: 0, category: 1, number: 11 }
+    levels: [{ level_code: 1, display: "surface" }]
+    valid_range: [0, 500]
+  - name: TMP_SD
+    grib2: { discipline: 0, category: 0, number: 0 }
+    product_kind: { type: ensemble_spread }
+    levels: [{ level_code: 103, value: 2, display: "2 m above ground" }]
+    valid_range: [0, 50]
+  - name: TMP
+    grib2: { discipline: 0, category: 0, number: 0 }
+    levels: [{ level_code: 103, value: 2, display: "2 m above ground" }]
+    valid_range: [150, 350]
+"#;
+
+    #[test]
+    fn select_tells_parameters_with_one_grib2_code_apart_by_window_and_product() {
+        let f = filter_from(SELECT_CONFIG).unwrap();
+        let det = ProductKind::Deterministic;
+        let prob = ProductKind::Probability {
+            probability_type: 1,
+            lower_limit: f64::NAN,
+            upper_limit: 0.254,
+        };
+        let name = |product: &ProductKind, r: Option<StatisticalRange>| {
+            f.select((0, 1, 8), 1, 0, product, r.as_ref())
+                .map(|s| s.name.to_string())
+        };
+        assert_eq!(name(&det, Some(range(1, 5, 6))).as_deref(), Some("APCP01"));
+        assert_eq!(name(&det, Some(range(1, 0, 6))).as_deref(), Some("APCP06"));
+        assert_eq!(name(&prob, Some(range(1, 0, 6))).as_deref(), Some("POP06"));
+        // a probability is never an amount; no POP01 is configured, so nothing takes it
+        assert_eq!(name(&prob, Some(range(1, 5, 6))), None);
+        // other windows, other statistics, an instantaneous field: not configured
+        assert_eq!(name(&det, Some(range(1, 3, 6))), None);
+        assert_eq!(name(&det, Some(range(0, 5, 6))), None, "an average");
+        assert_eq!(name(&det, None), None);
+        // another threshold is another product
+        let prob_1in = ProductKind::Probability {
+            probability_type: 1,
+            lower_limit: f64::NAN,
+            upper_limit: 25.4,
+        };
+        assert_eq!(name(&prob_1in, Some(range(1, 0, 6))), None);
+        // percentiles and single ensemble members are never the quantity either
+        assert_eq!(
+            name(
+                &ProductKind::Percentile { percentile: 50 },
+                Some(range(1, 0, 6))
+            ),
+            None
+        );
+        assert_eq!(
+            name(
+                &ProductKind::EnsembleMember {
+                    member_type: 3,
+                    number: 5
+                },
+                Some(range(1, 0, 6))
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn select_keeps_the_spread_out_of_the_deterministic_parameter() {
+        let f = filter_from(SELECT_CONFIG).unwrap();
+        let name = |product: &ProductKind| {
+            f.select((0, 0, 0), 103, 2, product, None)
+                .map(|s| s.name.to_string())
+        };
+        assert_eq!(name(&ProductKind::Deterministic).as_deref(), Some("TMP"));
+        assert_eq!(
+            name(&ProductKind::DerivedEnsemble { derived_type: 2 }).as_deref(),
+            Some("TMP_SD")
+        );
+        // The ensemble mean is the quantity itself, but a deterministic field is preferred
+        let mean = f
+            .select(
+                (0, 0, 0),
+                103,
+                2,
+                &ProductKind::DerivedEnsemble { derived_type: 0 },
+                None,
+            )
+            .unwrap();
+        let det = f
+            .select((0, 0, 0), 103, 2, &ProductKind::Deterministic, None)
+            .unwrap();
+        assert_eq!(mean.name, "TMP");
+        assert!(det.preference < mean.preference);
+        // level still matters
+        assert_eq!(
+            f.select((0, 0, 0), 103, 10, &ProductKind::Deterministic, None),
+            None
+        );
+    }
+
+    #[test]
+    fn select_run_total_and_bucket_windows() {
+        let f = filter_from(SELECT_CONFIG).unwrap();
+        let det = ProductKind::Deterministic;
+        let total = |s, e| {
+            f.select((0, 1, 9), 1, 0, &det, Some(&range(1, s, e)))
+                .is_some()
+        };
+        assert!(total(0, 3) && total(0, 9) && total(0, 384));
+        assert!(!total(6, 9) && !total(5, 6));
+        // GFS's first APCP message: the bucket since the last multiple of 6 h
+        let bucket = |s, e| {
+            f.select((0, 1, 10), 1, 0, &det, Some(&range(1, s, e)))
+                .is_some()
+        };
+        for (s, e) in [
+            (0, 1),
+            (0, 3),
+            (0, 6),
+            (6, 7),
+            (6, 9),
+            (6, 12),
+            (12, 13),
+            (120, 123),
+        ] {
+            assert!(bucket(s, e), "{s}-{e} is a 6-hourly bucket");
+        }
+        for (s, e) in [(0, 7), (0, 9), (0, 12), (5, 6), (3, 6), (117, 123)] {
+            assert!(!bucket(s, e), "{s}-{e} is not a 6-hourly bucket");
+        }
+    }
+
+    #[test]
+    fn without_a_time_range_the_default_is_instantaneous_then_the_longest_window() {
+        let f = filter_from(SELECT_CONFIG).unwrap();
+        let det = ProductKind::Deterministic;
+        // TCDC: GFS has an instantaneous message and a 0-6 hour average
+        let pref = |code, lt, r: Option<StatisticalRange>| {
+            f.select(code, lt, 0, &det, r.as_ref()).unwrap().preference
+        };
+        assert!(pref((0, 6, 1), 10, None) < pref((0, 6, 1), 10, Some(range(0, 0, 6))));
+        // no instantaneous message: the longest window wins, whatever the order
+        let long = pref((0, 1, 11), 1, Some(range(1, 0, 9)));
+        let short = pref((0, 1, 11), 1, Some(range(1, 6, 9)));
+        assert!(long < short);
+        // equal windows compare equal: the caller keeps the first in the file
+        assert_eq!(long, pref((0, 1, 11), 1, Some(range(1, 0, 9))));
+    }
+
+    #[test]
+    fn an_unknown_time_range_or_product_is_a_config_error_not_ignored() {
+        let with = |extra: &str| {
+            filter_from(&format!(
+                "parameters:\n  - name: X\n    grib2: {{ discipline: 0, category: 1, number: 8 }}\n    {extra}\n    levels: [{{ level_code: 1, display: surface }}]\n    valid_range: [0, 1]\n"
+            ))
+        };
+        assert!(with("time_range: { type: accumulation, hours: 6 }").is_ok());
+        assert!(with("time_range: { type: accumulation, window: run_total }").is_ok());
+        assert!(with("time_range: { type: accumulation, window: bucket, hours: 6 }").is_ok());
+        assert!(with("time_range: { type: instantaneous }").is_ok());
+        assert!(with("product_kind: { type: probability, above: 0.254 }").is_ok());
+        assert!(with("product_kind: { type: percentile, value: 50 }").is_ok());
+        for bad in [
+            "time_range: { type: accumulated, hours: 6 }",
+            "time_range: { type: accumulation }",
+            "time_range: { type: accumulation, hours: 0 }",
+            "time_range: { type: accumulation, hours: six }",
+            "time_range: { type: accumulation, window: total }",
+            "time_range: { type: accumulation, window: bucket }",
+            "time_range: { hours: 6 }",
+            "product_kind: { type: probability }",
+            "product_kind: { type: probability, above: 1, below: 2 }",
+            "product_kind: { type: prob, above: 1 }",
+            "product_kind: { type: percentile }",
+        ] {
+            let err = with(bad).expect_err(bad).to_string();
+            assert!(err.contains("Parameter X"), "{bad}: {err}");
+        }
     }
 
     #[test]
