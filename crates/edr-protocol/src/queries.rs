@@ -1064,7 +1064,19 @@ impl AreaQuery {
     }
 
     /// Check if a point is inside the polygon using ray casting algorithm.
+    ///
+    /// Longitude is taken modulo 360: the point is inside if it is inside at `lon`, `lon - 360`
+    /// or `lon + 360`. A polygon across the antimeridian must be written in extended notation
+    /// (170..190), while grid cells come at -180..180 or 0..360, so a cell at 185E arrives as
+    /// 185 or as -175 and is the same place either way. (It used to be tested as given only,
+    /// which masked every cell east of 180 out of such a polygon.)
     pub fn contains_point(&self, lon: f64, lat: f64) -> bool {
+        self.contains_point_as_given(lon, lat)
+            || self.contains_point_as_given(lon - 360.0, lat)
+            || self.contains_point_as_given(lon + 360.0, lat)
+    }
+
+    fn contains_point_as_given(&self, lon: f64, lat: f64) -> bool {
         let n = self.polygon.len();
         if n < 3 {
             return false;
@@ -1260,10 +1272,27 @@ impl RadiusQuery {
         let delta_lat = radius_km * deg_per_km_lat;
         let delta_lon = radius_km * deg_per_km_lon;
 
+        // Longitude is NOT clamped to +-180: a circle at 179.9E reaches the cells at 180..-179,
+        // which `contains_point` accepts, and a box cut at 180 never read them. Across the
+        // antimeridian the box is in extended notation (west <= 180 < east, e.g. 179..180.8),
+        // which is what the grid readers and the area handler take. A circle wider than the
+        // globe (near a pole) is the whole globe.
+        let (west, east) = if 2.0 * delta_lon >= 360.0 {
+            (-180.0, 180.0)
+        } else {
+            let west = self.center_lon - delta_lon;
+            let east = self.center_lon + delta_lon;
+            if west < -180.0 {
+                (west + 360.0, east + 360.0)
+            } else {
+                (west, east)
+            }
+        };
+
         BboxQuery {
-            west: (self.center_lon - delta_lon).max(-180.0),
+            west,
             south: (self.center_lat - delta_lat).max(-90.0),
-            east: (self.center_lon + delta_lon).min(180.0),
+            east,
             north: (self.center_lat + delta_lat).min(90.0),
         }
     }
