@@ -59,7 +59,7 @@ pub async fn query_point_value(
     valid_time: Option<chrono::DateTime<chrono::Utc>>,
     level: Option<&str>,
 ) -> Result<Vec<wms_protocol::FeatureInfo>, String> {
-    use wms_protocol::{mercator_to_wgs84, pixel_to_geographic, FeatureInfo, Location};
+    use wms_protocol::{pixel_to_lonlat, FeatureInfo, Location};
 
     // Parse layer name (format: "model_parameter")
     let parts: Vec<&str> = layer.split('_').collect();
@@ -75,19 +75,12 @@ pub async fn query_point_value(
         parameter = lc.parameter.clone();
     }
 
-    // Convert pixel coordinates to geographic coordinates
-    // Note: bbox is already in [min_lon, min_lat, max_lon, max_lat] format
-    // (the handler has already converted from WMS 1.3.0 axis order if needed)
-    let (lon, lat) = if crs.contains("3857") {
-        // Web Mercator - convert bbox from meters to degrees
-        let [min_x, min_y, max_x, max_y] = bbox;
-        let (min_lon, min_lat) = mercator_to_wgs84(min_x, min_y);
-        let (max_lon, max_lat) = mercator_to_wgs84(max_x, max_y);
-        pixel_to_geographic(i, j, width, height, [min_lon, min_lat, max_lon, max_lat])
-    } else {
-        // EPSG:4326 - bbox is already [min_lon, min_lat, max_lon, max_lat]
-        pixel_to_geographic(i, j, width, height, bbox)
-    };
+    // Convert pixel coordinates to geographic coordinates.
+    // `bbox` is [min_x, min_y, max_x, max_y] in map-CRS units with x = lon/easting
+    // (the handler has already undone the WMS 1.3.0 EPSG:4326 axis order). For
+    // EPSG:3857 the pixel is located in metres and unprojected afterwards, which
+    // is where GetMap draws it; interpolating between corner latitudes is wrong.
+    let (lon, lat) = pixel_to_lonlat(i, j, width, height, bbox, crs.contains("3857"));
 
     info!(
         layer = layer,

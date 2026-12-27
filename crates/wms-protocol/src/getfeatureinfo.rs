@@ -256,6 +256,33 @@ pub fn pixel_to_geographic(i: u32, j: u32, width: u32, height: u32, bbox: [f64; 
     (lon, lat)
 }
 
+/// Convert a map pixel to (longitude, latitude) for GetFeatureInfo.
+///
+/// `bbox` is `[min_x, min_y, max_x, max_y]` in the units of the map CRS with
+/// x = easting/longitude: degrees for a geographic CRS, metres when
+/// `web_mercator` is true (EPSG:3857).
+///
+/// The pixel centre is interpolated IN THE MAP CRS and only then unprojected.
+/// Mercator y is not linear in latitude, so converting the bbox corners to
+/// degrees first and interpolating between them names a different place than the
+/// one GetMap draws at (I, J) — by ~24 degrees on a whole-world map
+/// (WMS 1.3.0 7.4.3.7: I,J address a pixel of the map GetMap would return).
+pub fn pixel_to_lonlat(
+    i: u32,
+    j: u32,
+    width: u32,
+    height: u32,
+    bbox: [f64; 4],
+    web_mercator: bool,
+) -> (f64, f64) {
+    let (x, y) = pixel_to_geographic(i, j, width, height, bbox);
+    if web_mercator {
+        mercator_to_wgs84(x, y)
+    } else {
+        (x, y)
+    }
+}
+
 /// Convert Web Mercator (EPSG:3857) coordinates to WGS84 (EPSG:4326)
 pub fn mercator_to_wgs84(x: f64, y: f64) -> (f64, f64) {
     let lon = (x / 20037508.34) * 180.0;

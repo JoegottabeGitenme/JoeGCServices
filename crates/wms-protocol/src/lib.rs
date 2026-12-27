@@ -11,7 +11,7 @@ pub mod wmts;
 
 // Re-export GetFeatureInfo types
 pub use getfeatureinfo::{
-    mercator_to_wgs84, pixel_to_geographic, FeatureInfo, FeatureInfoResponse,
+    mercator_to_wgs84, pixel_to_geographic, pixel_to_lonlat, FeatureInfo, FeatureInfoResponse,
     GetFeatureInfoRequest, InfoFormat, Location,
 };
 

@@ -8,7 +8,8 @@
 //! Run: `cargo test -p wms-protocol -j 3 --test verif_ogc_protocol -- --test-threads=4`
 
 use wms_protocol::{
-    mercator_to_wgs84, pixel_to_geographic, FeatureInfo, FeatureInfoResponse, InfoFormat, Location,
+    mercator_to_wgs84, pixel_to_geographic, pixel_to_lonlat, FeatureInfo, FeatureInfoResponse,
+    InfoFormat, Location,
 };
 
 const R: f64 = 6378137.0;
@@ -22,14 +23,14 @@ fn inv_merc(x: f64, y: f64) -> (f64, f64) {
     )
 }
 
-/// What `rendering::sampling::query_point_value` does for `CRS=EPSG:3857`
-/// (services/wms-api/src/rendering/sampling.rs:82-88): project the two bbox corners to
-/// degrees, then interpolate the pixel LINEARLY IN DEGREES.
+/// What `rendering::sampling::query_point_value` does for `CRS=EPSG:3857`: it calls
+/// `wms_protocol::pixel_to_lonlat(.., web_mercator = true)`.
+///
+/// (Before WX-023 this helper re-implemented the handler's old logic -- project the two
+/// bbox corners to degrees, then interpolate the pixel LINEARLY IN DEGREES -- because that
+/// logic lived inline in wms-api. It now calls the shared function the handler uses.)
 fn gfi_point_as_implemented(i: u32, j: u32, w: u32, h: u32, bbox_3857: [f64; 4]) -> (f64, f64) {
-    let [min_x, min_y, max_x, max_y] = bbox_3857;
-    let (min_lon, min_lat) = mercator_to_wgs84(min_x, min_y);
-    let (max_lon, max_lat) = mercator_to_wgs84(max_x, max_y);
-    pixel_to_geographic(i, j, w, h, [min_lon, min_lat, max_lon, max_lat])
+    pixel_to_lonlat(i, j, w, h, bbox_3857, true)
 }
 
 /// Where that pixel really is: interpolate in the map CRS (metres), then unproject.
