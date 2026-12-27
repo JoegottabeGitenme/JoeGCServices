@@ -907,8 +907,13 @@ async fn read_cube_cells(
 /// The cells of `region` whose centres are inside `bbox` (edges included), as a region with the
 /// same registration and row order. Empty (0 x 0) when none is.
 ///
-/// A region of a 0-360 grid is matched to a -180..180 box (and the other way round) by whole
-/// turns; the result's longitudes are in the box's convention.
+/// Each column is matched to the box by its own whole turn (0 or +-360 degrees), and the
+/// result's longitudes are in the box's convention. So a region of a 0-360 grid answers a
+/// -180..180 box and the other way round, and a box across the antimeridian (in extended
+/// notation, e.g. 170..190) over a -180..180 grid takes the columns of BOTH sides, the eastern
+/// ones first (one turn for the whole region kept one side only). Columns that do not join up
+/// (a regional grid that does not go round the globe) are not stitched: the longest contiguous
+/// run is kept.
 pub fn crop_to_box(
     region: &GridRegion,
     geometry: RegionGeometry,
@@ -919,36 +924,42 @@ pub fn crop_to_box(
         return empty();
     }
     let (res_x, res_y) = region.resolution;
-    // whole turns between the region's longitudes and the box's
-    let mid = (geometry.lon_of(region, 0) + geometry.lon_of(region, region.width - 1)) / 2.0;
-    let turn = (((bbox.min_lon + bbox.max_lon) / 2.0 - mid) / 360.0).round() * 360.0;
     // a hair of slack so a cell exactly on the edge of the box is in whatever the rounding
     let (eps_x, eps_y) = (res_x * 1e-6, res_y * 1e-6);
 
-    let cols: Vec<usize> = (0..region.width)
-        .filter(|&i| {
-            let lon = geometry.lon_of(region, i) + turn;
-            lon >= bbox.min_lon - eps_x && lon <= bbox.max_lon + eps_x
+    // (longitude in the box's convention, source column) of every column inside the box
+    let mut cols: Vec<(f64, usize)> = (0..region.width)
+        .filter_map(|i| {
+            let lon = geometry.lon_of(region, i);
+            [0.0, 360.0, -360.0]
+                .into_iter()
+                .map(|turn| lon + turn)
+                .find(|lon| *lon >= bbox.min_lon - eps_x && *lon <= bbox.max_lon + eps_x)
+                .map(|lon| (lon, i))
         })
         .collect();
+    cols.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let cols = longest_contiguous_run(cols, res_x);
+
     let rows: Vec<usize> = (0..region.height)
         .filter(|&j| {
             let lat = geometry.lat_of(region, j);
             lat >= bbox.min_lat - eps_y && lat <= bbox.max_lat + eps_y
         })
         .collect();
-    let (Some(&col0), Some(&row0)) = (cols.first(), rows.first()) else {
+    let (Some(&(lon0, col0)), Some(&row0)) = (cols.first(), rows.first()) else {
         return empty();
     };
     let (width, height) = (cols.len(), rows.len());
 
     let mut data = Vec::with_capacity(width * height);
     for row in row0..row0 + height {
-        let start = row * region.width + col0;
-        data.extend_from_slice(&region.data[start..start + width]);
+        let start = row * region.width;
+        data.extend(cols.iter().map(|(_, col)| region.data[start + col]));
     }
 
-    // the same registration, moved to the first kept column / row
+    // the same registration, moved to the first kept column / row (and by that column's turn)
+    let turn = lon0 - geometry.lon_of(region, col0);
     let min_lon = region.bbox.min_lon + col0 as f64 * res_x + turn;
     let (min_lat, max_lat) = match geometry.row_origin {
         RowOrigin::North => {
@@ -967,6 +978,32 @@ pub fn crop_to_box(
         BoundingBox::new(min_lon, min_lat, min_lon + width as f64 * res_x, max_lat),
         region.resolution,
     )
+}
+
+/// Of columns sorted by longitude, the longest run in which each is one grid step after the
+/// one before (the first such run of several equally long). A column at the same longitude as
+/// the one before (the repeated +-180 column of a grid that holds both) is dropped.
+fn longest_contiguous_run(cols: Vec<(f64, usize)>, step: f64) -> Vec<(f64, usize)> {
+    let mut best: Vec<(f64, usize)> = Vec::new();
+    let mut run: Vec<(f64, usize)> = Vec::new();
+    for col in cols {
+        match run.last() {
+            Some(last) if col.0 - last.0 < step * 0.5 => continue,
+            Some(last) if col.0 - last.0 > step * 1.5 => {
+                if run.len() > best.len() {
+                    best = std::mem::take(&mut run);
+                } else {
+                    run.clear();
+                }
+            }
+            _ => {}
+        }
+        run.push(col);
+    }
+    if run.len() > best.len() {
+        best = run;
+    }
+    best
 }
 
 /// The ends of the Regular x and y axes (`start`, `stop`) of a cube made of `region`'s cells

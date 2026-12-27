@@ -283,3 +283,56 @@ fn f_edr_16_crop_matches_a_0_360_region_to_a_west_longitude_box() {
     // one output sample: a degenerate axis, not start != stop with num = 1
     assert_eq!(cube_axis_ends(&cut, edge, 1, 1), ((1.5, 1.5), (0.5, 0.5)));
 }
+
+/// WX-073 (wave 2). A /cube box across the antimeridian arrives in extended notation
+/// (170..190). Over a -180..180 grid the columns it wants are at both ends of the region; one
+/// whole turn for the whole region kept one side only.
+#[test]
+fn a_box_across_the_antimeridian_takes_both_sides_of_a_minus180_180_grid() {
+    // a global 1-degree grid, points at -179.5 .. 179.5 (360) x 2 rows; the value is the column
+    let (w, h) = (360usize, 2usize);
+    let data: Vec<f32> = (0..h).flat_map(|_| (0..w).map(|col| col as f32)).collect();
+    let region = GridRegion::new(
+        data,
+        w,
+        h,
+        BoundingBox::new(-180.0, 50.0, 180.0, 52.0),
+        (1.0, 1.0),
+    );
+    let geometry = RegionGeometry::resampled(); // cell centres at -179.5, -178.5, ...
+    let cut = crop_to_box(
+        &region,
+        geometry,
+        &BoundingBox::new(177.0, 50.0, 183.0, 52.0),
+    );
+
+    // 177.5, 178.5, 179.5 (columns 357..359) then 180.5, 181.5, 182.5 (columns 0..2)
+    assert_eq!((cut.width, cut.height), (6, 2));
+    assert_eq!(&cut.data[..6], &[357.0, 358.0, 359.0, 0.0, 1.0, 2.0]);
+    assert_eq!(&cut.data[6..], &[357.0, 358.0, 359.0, 0.0, 1.0, 2.0]);
+    // in the box's convention, east side first
+    assert!((cut.bbox.min_lon - 177.0).abs() < 1e-9, "{:?}", cut.bbox);
+    assert!((cut.bbox.max_lon - 183.0).abs() < 1e-9, "{:?}", cut.bbox);
+    let ((x0, x1), _) = cube_axis_ends(&cut, geometry, 6, 2);
+    assert!(
+        (x0 - 177.5).abs() < 1e-9 && (x1 - 182.5).abs() < 1e-9,
+        "{x0} {x1}"
+    );
+
+    // a regional grid does not go round: the two sides are not stitched, the longer one is kept
+    let regional = GridRegion::new(
+        (0..20).map(|c| c as f32).collect(),
+        20,
+        1,
+        BoundingBox::new(-180.0, 50.0, -160.0, 51.0),
+        (1.0, 1.0),
+    );
+    let cut = crop_to_box(
+        &regional,
+        geometry,
+        &BoundingBox::new(170.0, 50.0, 185.0, 51.0),
+    );
+    assert_eq!(cut.width, 5);
+    assert_eq!(cut.data, vec![0.0, 1.0, 2.0, 3.0, 4.0]);
+    assert!((cut.bbox.min_lon - 180.0).abs() < 1e-9, "{:?}", cut.bbox);
+}
