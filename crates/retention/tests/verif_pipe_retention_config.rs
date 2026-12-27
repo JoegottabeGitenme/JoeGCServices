@@ -154,9 +154,9 @@ fn verif_a_model_whose_yaml_is_broken_is_not_purged_with_guessed_settings() {
     assert!(cfg.hold_reason("viirs").is_some());
 }
 
-/// F-PIPE-10. Values that stop or crash retention are accepted without complaint.
+/// F-PIPE-10 (fixed, WX-136). Values that stop or crash retention are no longer accepted
+/// without complaint: a zero interval and an unrecognised boolean fall back to the default.
 #[test]
-#[ignore = "F-PIPE-10: fails today - zero interval / unrecognised boolean accepted silently"]
 fn verif_retention_env_values_that_disable_it_are_rejected() {
     let _g = ENV.lock().unwrap_or_else(|e| e.into_inner());
     clear_env();

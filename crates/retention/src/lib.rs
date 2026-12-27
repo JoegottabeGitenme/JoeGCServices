@@ -357,18 +357,65 @@ fn purge_if_disabled(
     }
 }
 
+/// Parse an on/off setting such as `ENABLE_CLEANUP`.
+///
+/// `true/1/yes/on/enabled` and `false/0/no/off/disabled` in any case, with surrounding
+/// spaces. Anything else is not a decision to switch a deletion task off (it used to be:
+/// `ENABLE_CLEANUP=yes` stopped retention with one info line), so it keeps `default` and warns.
+fn parse_enabled(name: &str, raw: Option<&str>, default: bool) -> bool {
+    let Some(raw) = raw else {
+        return default;
+    };
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "on" | "enabled" => true,
+        "false" | "0" | "no" | "off" | "disabled" => false,
+        _ => {
+            warn!(
+                name,
+                value = %raw,
+                default,
+                "Not a recognised on/off value, using the default"
+            );
+            default
+        }
+    }
+}
+
+/// Parse a task period in seconds such as `CLEANUP_INTERVAL_SECS`. Unparsable or zero keeps
+/// `default` and warns: a zero period panics the tokio interval inside the spawned task, which
+/// stops the task while the service stays up and healthy.
+fn parse_interval_secs(name: &str, raw: Option<&str>, default: u64) -> u64 {
+    let Some(raw) = raw else {
+        return default;
+    };
+    match raw.trim().parse::<u64>() {
+        Ok(secs) if secs > 0 => secs,
+        _ => {
+            warn!(
+                name,
+                value = %raw,
+                default,
+                "Not a positive number of seconds, using the default"
+            );
+            default
+        }
+    }
+}
+
 impl CleanupConfig {
     /// Load cleanup configuration from environment and model config files.
     pub fn from_env_and_configs(config_dir: &str) -> Self {
-        let enabled = std::env::var("ENABLE_CLEANUP")
-            .ok()
-            .map(|v| v.to_lowercase() == "true" || v == "1")
-            .unwrap_or(true); // Enabled by default
+        let enabled = parse_enabled(
+            "ENABLE_CLEANUP",
+            std::env::var("ENABLE_CLEANUP").ok().as_deref(),
+            true, // Enabled by default
+        );
 
-        let interval_secs = std::env::var("CLEANUP_INTERVAL_SECS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(3600); // 1 hour default
+        let interval_secs = parse_interval_secs(
+            "CLEANUP_INTERVAL_SECS",
+            std::env::var("CLEANUP_INTERVAL_SECS").ok().as_deref(),
+            3600, // 1 hour default
+        );
 
         let default_retention_hours = std::env::var("DEFAULT_RETENTION_HOURS")
             .ok()
@@ -644,15 +691,17 @@ impl Default for SyncConfig {
 impl SyncConfig {
     /// Load sync configuration from environment.
     pub fn from_env() -> Self {
-        let enabled = std::env::var("ENABLE_SYNC")
-            .ok()
-            .map(|v| v.to_lowercase() == "true" || v == "1")
-            .unwrap_or(true); // Enabled by default
+        let enabled = parse_enabled(
+            "ENABLE_SYNC",
+            std::env::var("ENABLE_SYNC").ok().as_deref(),
+            true, // Enabled by default
+        );
 
-        let interval_secs = std::env::var("SYNC_INTERVAL_SECS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(3600); // 1 hour default
+        let interval_secs = parse_interval_secs(
+            "SYNC_INTERVAL_SECS",
+            std::env::var("SYNC_INTERVAL_SECS").ok().as_deref(),
+            3600, // 1 hour default
+        );
 
         let grace_secs = std::env::var("SYNC_GRACE_SECS")
             .ok()
@@ -1376,6 +1425,9 @@ where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = ()>,
 {
+    // `interval_at` panics on a zero period. The env parsing rejects zero, but the configs
+    // are plain structs anyone can build.
+    let period = period.max(TokioDuration::from_secs(1));
     let mut ticker = interval_at(Instant::now() + period, period);
     ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
     task().await;
@@ -2014,6 +2066,49 @@ mod tests {
                 "{bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn on_off_settings_accept_the_usual_spellings_and_keep_the_default_otherwise() {
+        for on in ["true", "TRUE ", "1", "yes", "On", " enabled"] {
+            assert!(parse_enabled("X", Some(on), false), "{on:?}");
+        }
+        for off in ["false", "False", "0", "no", "OFF", "disabled "] {
+            assert!(!parse_enabled("X", Some(off), true), "{off:?}");
+        }
+        for unknown in ["", "flase", "2", "y es"] {
+            assert!(parse_enabled("X", Some(unknown), true), "{unknown:?}");
+            assert!(!parse_enabled("X", Some(unknown), false), "{unknown:?}");
+        }
+        assert!(parse_enabled("X", None, true));
+        assert!(!parse_enabled("X", None, false));
+    }
+
+    #[test]
+    fn a_task_period_of_zero_or_garbage_falls_back_to_the_default() {
+        assert_eq!(parse_interval_secs("X", None, 3600), 3600);
+        assert_eq!(parse_interval_secs("X", Some(" 600 "), 3600), 600);
+        for bad in ["0", "-1", "1h", "", "3.5"] {
+            assert_eq!(parse_interval_secs("X", Some(bad), 3600), 3600, "{bad:?}");
+        }
+    }
+
+    /// A config built in code with a zero period must not panic the loop either.
+    #[tokio::test(start_paused = true)]
+    async fn a_zero_period_does_not_panic_the_periodic_task() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        let runs = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&runs);
+        let task = tokio::spawn(run_now_then_every(TokioDuration::ZERO, move || {
+            let counter = Arc::clone(&counter);
+            async move {
+                counter.fetch_add(1, SeqCst);
+            }
+        }));
+        tokio::time::sleep(TokioDuration::from_millis(3500)).await;
+        assert!(!task.is_finished(), "the task died");
+        assert_eq!(runs.load(SeqCst), 4, "once at start, then once a second");
+        task.abort();
     }
 
     #[test]
