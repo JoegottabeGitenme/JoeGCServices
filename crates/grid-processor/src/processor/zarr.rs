@@ -10,7 +10,7 @@ use zarrs::array::Array;
 use zarrs::array_subset::ArraySubset;
 use zarrs::storage::{ReadableStorageTraits, StoreKey};
 
-use crate::cache::{dataset_cache_key, dataset_version, CachedChunk, ChunkCache};
+use crate::cache::{dataset_cache_key, dataset_version, CachedChunk, ChunkCache, OpenedArray};
 use crate::config::GridProcessorConfig;
 use crate::error::{GridProcessorError, Result};
 use crate::projection::NativeGrid;
@@ -58,6 +58,20 @@ fn single_data_object<S: ReadableStorageTraits + ?Sized + 'static>(
         .chunk_grid_shape()
         .is_some_and(|shape| shape.iter().all(|n| *n == 1));
     (promised && one_object).then(|| array.chunk_key(&vec![0; array.dimensionality()]))
+}
+
+/// How long a remembered metadata document is trusted before it is read from the store again
+/// (see [`ZarrGridProcessor::with_catalog_metadata`]).
+pub const REVALIDATE_OPENED_AFTER: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// The catalog's revision of a dataset, from the `zarr_metadata` document of its catalog entry:
+/// the `ingested_at` stamp `storage::Catalog::register_dataset` writes into it on every
+/// registration. `None` for an entry registered before the stamp existed.
+pub fn catalog_revision(zarr_metadata: &serde_json::Value) -> Option<String> {
+    zarr_metadata
+        .get("ingested_at")
+        .filter(|v| !v.is_null())
+        .map(|v| v.to_string())
 }
 
 /// Reads that were answered from a finer pyramid level because the level asked for had no
@@ -167,11 +181,87 @@ impl<S: ReadableStorageTraits + Send + Sync + 'static> ZarrGridProcessor<S> {
 
     /// Create a processor with pre-populated metadata (for use with catalog-cached metadata).
     ///
-    /// This avoids reading metadata from MinIO by using metadata stored in PostgreSQL.
+    /// This reads the array's `zarr.json` from the store (one round trip per call): the version
+    /// of the stored array, which the chunk cache keys on, comes from that document. A caller
+    /// that has the catalog's revision of the dataset uses [`Self::with_catalog_metadata`],
+    /// which reads it once per revision.
     ///
     /// For multiscale (pyramid) stores, this will automatically open level 0 (native resolution).
     pub fn with_metadata(
         storage: S,
+        path: &str,
+        metadata: GridMetadata,
+        chunk_cache: Arc<RwLock<ChunkCache>>,
+        config: GridProcessorConfig,
+    ) -> Result<Self> {
+        Self::open_from_store(Arc::new(storage), path, metadata, chunk_cache, config)
+    }
+
+    /// [`Self::with_metadata`] for a caller that knows which revision of the dataset the
+    /// catalog holds (`revision`: the `ingested_at` stamp the catalog puts into a dataset's
+    /// `zarr_metadata` every time it is registered, see [`catalog_revision`]).
+    ///
+    /// The array's metadata document is read from the store the first time a (path, revision)
+    /// pair is seen and remembered in the shared [`ChunkCache`]; later requests for the same
+    /// pair build the array from the remembered document, so a request answered from cached
+    /// chunks does not touch the store at all. A re-ingested dataset gets a new revision when it
+    /// is registered, which reads the new document (and, through its `write_id`, gives the
+    /// chunks new cache keys). A remembered document is read again after
+    /// [`REVALIDATE_OPENED_AFTER`], which bounds how long a replacement that did not change the
+    /// revision (two registrations within the stamp's one-second resolution) can go unnoticed.
+    ///
+    /// `revision: None` (an entry registered before the stamp existed) is `with_metadata`.
+    pub async fn with_catalog_metadata(
+        storage: S,
+        path: &str,
+        metadata: GridMetadata,
+        revision: Option<&str>,
+        chunk_cache: Arc<RwLock<ChunkCache>>,
+        config: GridProcessorConfig,
+    ) -> Result<Self> {
+        let store = Arc::new(storage);
+        let Some(revision) = revision else {
+            return Self::open_from_store(store, path, metadata, chunk_cache, config);
+        };
+
+        let remembered = chunk_cache
+            .write()
+            .await
+            .opened_array(path, revision)
+            .filter(|opened| opened.opened_at.elapsed() < REVALIDATE_OPENED_AFTER);
+        if let Some(opened) = remembered {
+            if let Ok(array) = Array::new_with_metadata(
+                store.clone(),
+                &opened.array_path,
+                (*opened.metadata).clone(),
+            ) {
+                return Ok(Self::from_array(
+                    array,
+                    store,
+                    path,
+                    metadata,
+                    chunk_cache,
+                    config,
+                ));
+            }
+        }
+
+        let processor = Self::open_from_store(store, path, metadata, chunk_cache.clone(), config)?;
+        chunk_cache.write().await.remember_opened_array(
+            path,
+            revision,
+            OpenedArray {
+                metadata: Arc::new(processor.array.metadata().clone()),
+                array_path: processor.array.path().as_str().to_string(),
+                opened_at: std::time::Instant::now(),
+            },
+        );
+        Ok(processor)
+    }
+
+    /// Open the array at `path` (or its level 0) from the store and wrap it.
+    fn open_from_store(
+        store: Arc<S>,
         path: &str,
         metadata: GridMetadata,
         chunk_cache: Arc<RwLock<ChunkCache>>,
@@ -185,8 +275,6 @@ impl<S: ReadableStorageTraits + Send + Sync + 'static> ZarrGridProcessor<S> {
             chunk_shape = ?metadata.chunk_shape,
             "Opening Zarr array with pre-populated metadata"
         );
-
-        let store = Arc::new(storage);
 
         // Try to open as an array first
         let array = match Array::open(store.clone(), path) {
@@ -215,8 +303,6 @@ impl<S: ReadableStorageTraits + Send + Sync + 'static> ZarrGridProcessor<S> {
             }
         };
 
-        let path_hash = dataset_cache_key(path, dataset_version(array.metadata()));
-
         debug!(
             path = %path,
             model = %metadata.model,
@@ -224,8 +310,29 @@ impl<S: ReadableStorageTraits + Send + Sync + 'static> ZarrGridProcessor<S> {
             "Successfully opened Zarr array"
         );
 
+        Ok(Self::from_array(
+            array,
+            store,
+            path,
+            metadata,
+            chunk_cache,
+            config,
+        ))
+    }
+
+    /// A processor over an array that is already built (opened, or made from its remembered
+    /// metadata document).
+    fn from_array(
+        array: Array<S>,
+        store: Arc<S>,
+        path: &str,
+        metadata: GridMetadata,
+        chunk_cache: Arc<RwLock<ChunkCache>>,
+        config: GridProcessorConfig,
+    ) -> Self {
+        let path_hash = dataset_cache_key(path, dataset_version(array.metadata()));
         let native = NativeGrid::for_model(&metadata.model, metadata.projection);
-        Ok(Self {
+        Self {
             data_object: single_data_object(&array),
             store,
             array: Arc::new(array),
@@ -235,7 +342,7 @@ impl<S: ReadableStorageTraits + Send + Sync + 'static> ZarrGridProcessor<S> {
             native,
             chunk_cache,
             config,
-        })
+        }
     }
 
     /// Classify an open error as either DataUnavailable (missing metadata = missing data)
@@ -1285,6 +1392,9 @@ pub struct MultiscaleGridProcessorFactory<S: ReadableStorageTraits + Clone> {
     /// The dataset's own metadata (native level), if the caller has it. A level's metadata is
     /// built from this when present; see [`Self::metadata_for_level`].
     dataset: Option<GridMetadata>,
+    /// The catalog's revision of the dataset, if the caller has it (see
+    /// [`ZarrGridProcessor::with_catalog_metadata`]).
+    revision: Option<String>,
 }
 
 impl<S: ReadableStorageTraits + Clone + Send + Sync + 'static> MultiscaleGridProcessorFactory<S> {
@@ -1305,7 +1415,32 @@ impl<S: ReadableStorageTraits + Clone + Send + Sync + 'static> MultiscaleGridPro
             chunk_cache,
             config,
             dataset: None,
+            revision: None,
         }
+    }
+
+    /// Give the factory the catalog's revision of the dataset ([`catalog_revision`]), so that
+    /// the levels it opens for a read are built from their remembered metadata documents
+    /// instead of reading `zarr.json` for every request.
+    pub fn with_revision(mut self, revision: Option<String>) -> Self {
+        self.revision = revision;
+        self
+    }
+
+    /// Open the processor for one pyramid level, for a read: as [`Self::processor_for_level`],
+    /// without the store round trip when the factory knows the dataset's revision and the level
+    /// was opened at that revision before.
+    pub async fn open_level(&self, level: u32) -> Result<ZarrGridProcessor<S>> {
+        let (level_path, level_metadata) = self.level_path_and_metadata(level)?;
+        ZarrGridProcessor::with_catalog_metadata(
+            self.storage.clone(),
+            &level_path,
+            level_metadata,
+            self.revision.as_deref(),
+            self.chunk_cache.clone(),
+            self.config.clone(),
+        )
+        .await
     }
 
     /// Give the factory the dataset's own metadata, so the processors it opens for a level carry
@@ -1347,7 +1482,7 @@ impl<S: ReadableStorageTraits + Clone + Send + Sync + 'static> MultiscaleGridPro
     /// data is not there is the `DataUnavailable` error. A caller that can work with whatever
     /// level has the data uses [`Self::read_region_at_or_below_level`].
     pub async fn read_region_at_level(&self, level: u32, bbox: &BoundingBox) -> Result<GridRegion> {
-        let processor = self.processor_for_level(level)?;
+        let processor = self.open_level(level).await?;
         processor.read_region(bbox).await
     }
 
@@ -1365,7 +1500,7 @@ impl<S: ReadableStorageTraits + Clone + Send + Sync + 'static> MultiscaleGridPro
     ) -> Result<(GridRegion, u32)> {
         let mut current = level;
         loop {
-            let attempt = match self.processor_for_level(current) {
+            let attempt = match self.open_level(current).await {
                 Ok(processor) => processor.read_region(bbox).await,
                 Err(e) => Err(e),
             };
@@ -1381,6 +1516,18 @@ impl<S: ReadableStorageTraits + Clone + Send + Sync + 'static> MultiscaleGridPro
 
     /// Open the processor for one pyramid level.
     pub fn processor_for_level(&self, level: u32) -> Result<ZarrGridProcessor<S>> {
+        let (level_path, level_metadata) = self.level_path_and_metadata(level)?;
+        ZarrGridProcessor::with_metadata(
+            self.storage.clone(),
+            &level_path,
+            level_metadata,
+            self.chunk_cache.clone(),
+            self.config.clone(),
+        )
+    }
+
+    /// Storage path and grid metadata of one pyramid level.
+    fn level_path_and_metadata(&self, level: u32) -> Result<(String, GridMetadata)> {
         let level_info = self.multiscale.get_level(level).ok_or_else(|| {
             GridProcessorError::invalid_metadata(format!("Pyramid level {} not found", level))
         })?;
@@ -1404,14 +1551,7 @@ impl<S: ReadableStorageTraits + Clone + Send + Sync + 'static> MultiscaleGridPro
             "Opening pyramid level"
         );
 
-        // Create processor for this level
-        ZarrGridProcessor::with_metadata(
-            self.storage.clone(),
-            &level_path,
-            level_metadata,
-            self.chunk_cache.clone(),
-            self.config.clone(),
-        )
+        Ok((level_path, level_metadata))
     }
 
     /// Create GridMetadata for a specific pyramid level.

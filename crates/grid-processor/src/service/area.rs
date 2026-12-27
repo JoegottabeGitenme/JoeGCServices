@@ -115,6 +115,7 @@ impl GridDataService {
             &normalize_path(&entry.storage_path),
             &metadata,
             parse_multiscale_metadata(zarr_json),
+            crate::processor::catalog_revision(zarr_json).as_deref(),
             self.factory.chunk_cache(),
             self.factory.config().clone(),
             bbox,
@@ -181,6 +182,7 @@ pub(crate) async fn read_area_from<S>(
     zarr_path: &str,
     metadata: &GridMetadata,
     multiscale: Option<MultiscaleMetadata>,
+    revision: Option<&str>,
     chunk_cache: Arc<RwLock<ChunkCache>>,
     config: GridProcessorConfig,
     bbox: &BoundingBox,
@@ -202,11 +204,13 @@ where
     // A dataset with only its native level has nothing to choose from
     let multiscale = multiscale.filter(|m| m.num_levels() > 1);
 
+    let native_path = append_level_path(zarr_path, 0);
     let native_level = || {
-        ZarrGridProcessor::with_metadata(
+        ZarrGridProcessor::with_catalog_metadata(
             store.clone(),
-            &append_level_path(zarr_path, 0),
+            &native_path,
             metadata.clone(),
+            revision,
             chunk_cache.clone(),
             config.clone(),
         )
@@ -253,10 +257,12 @@ where
                             config.clone(),
                         )
                         .with_dataset_metadata(metadata.clone())
-                        .processor_for_level(level)
+                        .with_revision(revision.map(str::to_string))
+                        .open_level(level)
+                        .await
                         .map(|processor| (processor, scale))
                     }
-                    _ => native_level().map(|processor| (processor, 1.0)),
+                    _ => native_level().await.map(|processor| (processor, 1.0)),
                 };
                 let read = match opened {
                     Ok((processor, scale)) => processor.read_native_window(&footprint, scale).await,
@@ -277,7 +283,7 @@ where
 
     // Everything else at native resolution: a lat/lon grid for the box, a projected grid whole.
     Ok((
-        AreaData::Region(native_level()?.read_region(bbox).await?),
+        AreaData::Region(native_level().await?.read_region(bbox).await?),
         0,
     ))
 }
@@ -320,6 +326,7 @@ mod tests {
                 "/grid.zarr",
                 &self.metadata,
                 Some(self.multiscale.clone()),
+                None,
                 Arc::new(RwLock::new(ChunkCache::new(256 << 20))),
                 GridProcessorConfig::default(),
                 bbox,

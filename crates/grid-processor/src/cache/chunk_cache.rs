@@ -20,11 +20,28 @@ pub type CachedChunk = Arc<[f32]>;
 /// (see [`ChunkCache::join_flight`]).
 pub type ChunkFlight = Arc<OnceCell<CachedChunk>>;
 
+/// An array as it was last opened from the store: what is needed to build it again without
+/// reading its `zarr.json` (see [`ChunkCache::opened_array`]).
+#[derive(Debug, Clone)]
+pub struct OpenedArray {
+    /// The array's metadata document.
+    pub metadata: Arc<zarrs::metadata::ArrayMetadata>,
+    /// Node path the array was found at (the path asked for, or its `/0` for a pyramid group).
+    pub array_path: String,
+    /// When the document was read from the store.
+    pub opened_at: std::time::Instant,
+}
+
+/// Most arrays whose metadata document is remembered (a few hundred bytes to a few KiB each).
+const OPENED_ARRAYS: usize = 8192;
+
 /// LRU cache for decompressed chunks with memory-bounded eviction.
 pub struct ChunkCache {
     cache: LruCache<ChunkKey, CachedChunk>,
     /// Chunks being fetched right now, by key.
     in_flight: HashMap<ChunkKey, ChunkFlight>,
+    /// Metadata documents of arrays opened before, by (storage path, catalog revision).
+    opened: LruCache<(String, String), OpenedArray>,
     memory_limit: usize,
     current_memory: usize,
     hits: AtomicU64,
@@ -41,6 +58,9 @@ impl ChunkCache {
             // accounting's back.
             cache: LruCache::unbounded(),
             in_flight: HashMap::new(),
+            opened: LruCache::new(
+                std::num::NonZeroUsize::new(OPENED_ARRAYS).expect("a non-zero constant"),
+            ),
             memory_limit,
             current_memory: 0,
             hits: AtomicU64::new(0),
@@ -86,6 +106,22 @@ impl ChunkCache {
     /// Number of chunk fetches under way.
     pub fn flights(&self) -> usize {
         self.in_flight.len()
+    }
+
+    /// The metadata document of the array at `path`, as read from the store when the catalog
+    /// entry of that dataset had `revision`. The catalog gives a dataset a new revision every
+    /// time it is (re-)registered, so the pair names one stored version of the array, and a
+    /// request that finds it need not read `zarr.json` again.
+    pub fn opened_array(&mut self, path: &str, revision: &str) -> Option<OpenedArray> {
+        self.opened
+            .get(&(path.to_string(), revision.to_string()))
+            .cloned()
+    }
+
+    /// Remember the metadata document read for `path` at catalog `revision`.
+    pub fn remember_opened_array(&mut self, path: &str, revision: &str, opened: OpenedArray) {
+        self.opened
+            .put((path.to_string(), revision.to_string()), opened);
     }
 
     /// Check if a key exists in the cache without updating LRU order.
@@ -145,6 +181,7 @@ impl ChunkCache {
     /// Clear all entries from the cache.
     pub fn clear(&mut self) {
         self.cache.clear();
+        self.opened.clear();
         self.current_memory = 0;
     }
 

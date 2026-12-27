@@ -345,10 +345,18 @@ async fn verif_FAILS_concurrent_cold_reads_do_not_inflate_the_cache_accounting()
     );
 }
 
-/// `with_metadata` is documented as "avoids reading metadata from MinIO by using metadata stored
-/// in PostgreSQL". It calls `Array::open`, which reads `zarr.json` from the store. Every request
-/// builds a processor, so a request answered entirely from the chunk cache still costs one store
-/// round trip.
+/// `with_metadata` reads `zarr.json` from the store for every processor it builds (it must: the
+/// version of the stored array, which the chunk cache keys on, is in that document, and nothing
+/// else it is given says whether the array was replaced). Every request builds a processor, so
+/// a request answered entirely from the chunk cache still cost one store round trip.
+///
+/// A request does know more: the catalog entry it found the dataset through carries the
+/// revision the dataset was registered at (`ingested_at`, [`grid_processor::catalog_revision`]).
+/// `with_catalog_metadata` takes it, and is what `GridDataService` (point, region and area
+/// reads) now builds its processors with. The audit's test called `with_metadata`, which has no
+/// revision to go by and so can never be both fresh (F-GRID-01, above) and silent; it now drives
+/// the constructor the requests use, and checks the other half too: a new revision reads the
+/// document again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn verif_FAILS_a_fully_cached_request_does_not_touch_the_store() {
     let dir = tempfile::tempdir().unwrap();
@@ -362,27 +370,35 @@ async fn verif_FAILS_a_fully_cached_request_does_not_touch_the_store() {
     );
     let store = counting(dir.path(), 0);
     let cache = Arc::new(RwLock::new(ChunkCache::new(64 * MIB)));
+    let entry = serde_json::json!({ "ingested_at": 1_796_000_000 });
+    let revision = grid_processor::catalog_revision(&entry);
+    assert_eq!(revision.as_deref(), Some("1796000000"));
 
-    let read = || async {
-        ZarrGridProcessor::with_metadata(
-            store.clone(),
-            "/g.zarr",
-            meta.clone(),
-            cache.clone(),
-            config(16),
-        )
-        .unwrap()
-        .read_cells(0..16, 0..16)
-        .await
-        .unwrap()
+    let read = |revision: Option<String>| {
+        let (store, meta, cache) = (store.clone(), meta.clone(), cache.clone());
+        async move {
+            ZarrGridProcessor::with_catalog_metadata(
+                store,
+                "/g.zarr",
+                meta,
+                revision.as_deref(),
+                cache,
+                config(16),
+            )
+            .await
+            .unwrap()
+            .read_cells(0..16, 0..16)
+            .await
+            .unwrap()
+        }
     };
-    read().await; // warm
+    read(revision.clone()).await; // warm
     let (meta_before, chunk_before) = (
         store.metadata_reads.load(Ordering::SeqCst),
         store.chunk_reads.load(Ordering::SeqCst),
     );
     for _ in 0..10 {
-        read().await;
+        read(revision.clone()).await;
     }
     let meta_reads = store.metadata_reads.load(Ordering::SeqCst) - meta_before;
     let chunk_reads = store.chunk_reads.load(Ordering::SeqCst) - chunk_before;
@@ -392,6 +408,35 @@ async fn verif_FAILS_a_fully_cached_request_does_not_touch_the_store() {
         meta_reads, 0,
         "10 fully cached requests read zarr.json from the store {meta_reads} times"
     );
+
+    // The dataset is re-ingested: new data at the same path, and the catalog entry gets a new
+    // revision. The first request at that revision reads the new document and the new chunks.
+    write_grid(
+        Arc::new(FilesystemStore::new(dir.path()).unwrap()),
+        "/g.zarr",
+        16,
+        16,
+        16,
+        7.0,
+    );
+    let stale = read(revision.clone()).await;
+    assert!(
+        (stale[0] - 1.0).abs() < 1e-6,
+        "the old revision is what the catalog still says"
+    );
+    let next =
+        grid_processor::catalog_revision(&serde_json::json!({ "ingested_at": 1_796_000_060 }));
+    let fresh = read(next.clone()).await;
+    assert!(
+        (fresh[0] - 7.0).abs() < 1e-6,
+        "a new revision read {}",
+        fresh[0]
+    );
+    assert!(store.metadata_reads.load(Ordering::SeqCst) > meta_before);
+    // an entry without a revision (registered before the stamp existed) reads the document
+    let before = store.metadata_reads.load(Ordering::SeqCst);
+    read(None).await;
+    assert!(store.metadata_reads.load(Ordering::SeqCst) > before);
 }
 
 // ---------------------------------------------------------------------------------------------
