@@ -209,22 +209,29 @@ fn bug_a_list_with_an_unavailable_instant_shifts_the_values_under_the_wrong_time
     let available = [t(0, 0), t(1, 0), t(2, 0)];
     let requested = [t(0, 0), t(0, 30), t(2, 0)]; // 00:30 is not a step
 
-    // position.rs:705-750 with interpolation "none"
-    let plan: Vec<DateTime<Utc>> = requested
-        .iter()
-        .filter(|target| available.contains(target))
-        .copied()
-        .collect();
-    // position.rs:753 and 953
+    // The handler's own plan (WX-062): this test used to re-implement the old, buggy plan by
+    // hand (a filter that dropped the instant), which no fix of the handler could turn green.
+    let plan = edr_api::handlers::position::plan_time_queries(
+        &requested,
+        &available,
+        edr_protocol::queries::TemporalInterpolationMethod::None,
+    );
+    // the t axis: all requested instants
     let time_strings: Vec<String> = requested
         .iter()
         .map(|t| t.format("%Y-%m-%dT%H:%M:%SZ").to_string())
         .collect();
-    // position.rs:1087-1277: one value per plan entry (here: the hour as the value)
+    // one value per plan entry (here: the hour as the value), null for an unavailable instant
     let values: Vec<Option<f32>> = plan
         .iter()
-        .map(|t| Some(chrono::Timelike::hour(t) as f32))
+        .map(|(_, strategy)| match strategy {
+            edr_api::handlers::position::QueryStrategy::Exact(t) => {
+                Some(chrono::Timelike::hour(t) as f32)
+            }
+            _ => None,
+        })
         .collect();
+    assert_eq!(values, vec![Some(0.0), None, Some(2.0)]);
 
     let coverage = CoverageJson::point_series(-105.0, 40.0, time_strings, None).with_time_series(
         "TMP",
