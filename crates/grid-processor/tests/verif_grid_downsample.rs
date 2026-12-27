@@ -225,13 +225,23 @@ fn configured_methods() -> Vec<(String, String, String)> {
     out
 }
 
-/// The model configs declare a method per parameter (`downsample: mean|max|min|nearest|sum`,
-/// 220+ entries). No code reads that key: GRIB ingestion calls
-/// `DownsampleMethod::for_parameter(name)`, a name heuristic that knows "REFL", "PRECIP_RATE",
-/// "DBZ", "REFC", "MESH" (max) and five categorical names (nearest), and answers `Mean` for the
-/// rest. `Min` and `Sum` do not exist as methods at all.
+/// The model configs declare a method per parameter (`downsample: mean|max|min|nearest`, 200+
+/// entries). The audit found that no code read the key and that `min` did not exist as a method.
+///
+/// What GRIB ingestion does now (`ingestion::grib2`): `configured_downsample` parses the config
+/// word with `DownsampleMethod`'s serde names; a word that is not a method, or a categorical
+/// parameter, falls back to `DownsampleMethod::for_parameter(name)`; and
+/// `ZarrWriter::write_multiscale` builds the levels with `DownsampleMethod::for_dataset`. This
+/// test follows the same three steps for every configured block (it cannot call the ingestion
+/// crate, which depends on this one) and compares the outcome with the config. The original
+/// compared the config with `for_parameter(name)`, which ingestion no longer uses when the
+/// config names a method, so it could not turn green.
+///
+/// The one deliberate difference: a direction (`WDIR`, `WVDIR`, `DIRPW`) configured `mean` is
+/// reduced on the circle (WX-101).
 #[test]
 fn verif_FAILS_the_configured_downsample_method_is_the_one_used() {
+    use grid_processor::downsample::{is_categorical_parameter, is_direction_parameter};
     let configured = configured_methods();
     assert!(
         configured.len() > 150,
@@ -241,8 +251,17 @@ fn verif_FAILS_the_configured_downsample_method_is_the_one_used() {
     let mut mismatches: std::collections::BTreeMap<(String, String, String), Vec<String>> =
         Default::default();
     for (model, name, method) in &configured {
-        let used = format!("{:?}", DownsampleMethod::for_parameter(name)).to_lowercase();
-        if &used != method {
+        let parsed: Option<DownsampleMethod> = serde_json::from_value(serde_json::Value::String(
+            method.trim().to_ascii_lowercase(),
+        ))
+        .ok();
+        let requested = match parsed {
+            Some(configured) if !is_categorical_parameter(name) => configured,
+            _ => DownsampleMethod::for_parameter(name),
+        };
+        let used = format!("{:?}", DownsampleMethod::for_dataset(name, requested)).to_lowercase();
+        let on_the_circle = is_direction_parameter(name) && used == "circular" && method == "mean";
+        if &used != method && !on_the_circle {
             mismatches
                 .entry((name.clone(), method.clone(), used))
                 .or_default()
@@ -334,16 +353,24 @@ fn verif_lat_lon_level_selection_never_goes_coarser_than_the_output() {
     }
 }
 
-/// How `wms-api` asks for a projected model's tile (`rendering/loaders.rs:126-143,159-168`):
-/// `read_bbox` is the WHOLE grid's bbox whenever `requires_full_grid` (the grid cannot be cropped
-/// by a lat/lon box) and `output_size` is the tile's pixel size. `optimal_level_for` then compares
-/// the whole grid's cell count with one tile's pixel count, which says nothing about the zoom: the
-/// answer is the same for a z3 tile of North America and a z12 tile of one valley.
+/// How `wms-api` asked for a projected model's tile when the audit ran: `read_bbox` was the WHOLE
+/// grid's bbox whenever `requires_full_grid` and `output_size` the tile's pixel size, so
+/// `optimal_level_for` compared the whole grid's cell count with one tile's pixel count, which
+/// says nothing about the zoom: HRRR (3 km, 1799 x 1059) and NBM CONUS (2.5 km, 2345 x 1597) were
+/// read from level 2 at every zoom.
 ///
-/// HRRR (3 km, 1799 x 1059; levels 899 x 529 and 449 x 264): every 256 px tile is read from
-/// level 2, 12 km cells. NBM CONUS (2.5 km, 2345 x 1597): level 2, 10 km cells.
+/// The loader no longer does that (WX-056, `wms_api::rendering::loaders::pyramid_level_for_request`):
+/// it takes the tile's footprint on the native grid and asks for the coarsest level that still
+/// has a cell per pixel. The original test called `optimal_level_for` with the whole-grid box,
+/// i.e. the abandoned call, and stayed red by construction; it now drives the two grid-processor
+/// primitives the loader's selection is made of, `Footprint::of` and `coarsest_level_for`, with a
+/// tile's own box. (`optimal_level_for` with a whole-grid box still answers level 2: that is the
+/// right answer to "the whole grid in 256 px".)
 #[test]
 fn verif_FAILS_a_zoomed_in_tile_of_a_projected_model_is_read_at_native_resolution() {
+    use grid_processor::projection::NativeGrid;
+    use grid_processor::Footprint;
+
     let hrrr = multiscale(
         BoundingBox::new(-134.09548, 21.138123, -60.917193, 47.842195),
         &[(1799, 1059), (899, 529), (449, 264)],
@@ -356,16 +383,26 @@ fn verif_FAILS_a_zoomed_in_tile_of_a_projected_model_is_read_at_native_resolutio
         ProjectionType::LambertConformal,
         RowOrigin::South,
     );
+    // A z10 tile is ~0.35 degrees = ~30 km wide at 40N: 256 px over ~10 native cells. It needs
+    // level 0; anything coarser is visibly blocky / smoothed.
+    let z10 = BoundingBox::new(-105.1171875, 39.90973623, -104.765625, 40.17887331);
+    // A z4 tile is 22.5 degrees wide: several hundred native cells for 256 px.
+    let z4 = BoundingBox::new(-112.5, 21.94304553, -90.0, 40.97989807);
     for (name, ms, native_km) in [("hrrr", &hrrr, 3.0), ("nbm-conus", &nbm, 2.5)] {
-        // exactly the arguments the WMS loader passes for ANY tile of this model
-        let level = ms.optimal_level_for(&ms.bbox, (256, 256));
+        let native = NativeGrid::for_model(name, ms.projection).expect("a known projected grid");
+        let level_for = |tile: &BoundingBox| {
+            Footprint::of(&native, tile)
+                .expect("the tile is on the grid")
+                .coarsest_level_for(&ms.levels, (256, 256))
+        };
+        let level = level_for(&z10);
         let scale = ms.get_level(level).unwrap().scale;
-        // A z10 tile is ~0.35 degrees = ~30 km wide at 40N: 256 px over ~10 native cells. It
-        // needs level 0; anything coarser is visibly blocky / smoothed.
         assert_eq!(
             level, 0,
-            "{name}: every 256 px tile, whatever its zoom, is read from level {level} ({} km cells instead of {native_km} km)",
+            "{name}: a z10 256 px tile is read from level {level} ({} km cells instead of {native_km} km)",
             native_km * scale
         );
+        // ... and zoomed out, an overview level is still used
+        assert!(level_for(&z4) >= 1, "{name}: a z4 tile reads level 0");
     }
 }

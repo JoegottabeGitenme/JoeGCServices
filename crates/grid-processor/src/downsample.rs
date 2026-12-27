@@ -23,6 +23,10 @@ pub enum DownsampleMethod {
     Mean,
     /// Maximum of 2x2 block - preserves peaks (reflectivity, precipitation)
     Max,
+    /// Minimum of 2x2 block - preserves troughs: visibility, ceiling, minimum temperature /
+    /// humidity, lifted index (a fog patch or a low ceiling must not be averaged away with its
+    /// clear neighbours)
+    Min,
     /// Top-left value of 2x2 block - fast, preserves exact values
     Nearest,
     /// Circular mean of the 2x2 block, for directions in degrees (wind / wave direction): the
@@ -189,6 +193,7 @@ pub fn downsample_2x(
             let result = match method {
                 DownsampleMethod::Mean => mean_of_block(v00, v10, v01, v11),
                 DownsampleMethod::Max => max_of_block(v00, v10, v01, v11),
+                DownsampleMethod::Min => min_of_block(v00, v10, v01, v11),
                 DownsampleMethod::Nearest => v00, // Top-left value
                 DownsampleMethod::Circular => circular_mean(&[v00, v10, v01, v11]),
             };
@@ -248,6 +253,16 @@ fn max_of_block(v00: f32, v10: f32, v01: f32, v11: f32) -> f32 {
     } else {
         f32::NAN
     }
+}
+
+/// Calculate minimum of a 2x2 block, handling NaN values.
+///
+/// If all values are NaN, returns NaN.
+/// Otherwise, returns the minimum of valid (non-NaN) values.
+#[inline]
+fn min_of_block(v00: f32, v10: f32, v01: f32, v11: f32) -> f32 {
+    // f32::min returns the other operand when one is NaN, so NaN survives only if all four are
+    v00.min(v10).min(v01).min(v11)
 }
 
 /// Circular mean of directions in degrees, ignoring NaN: the direction of the sum of their unit
@@ -540,6 +555,22 @@ mod tests {
             DownsampleMethod::for_parameter("PRATE"),
             DownsampleMethod::Mean
         );
+    }
+
+    #[test]
+    fn min_keeps_the_lowest_valid_cell_and_has_the_configs_name() {
+        let n = f32::NAN;
+        let block = |v: [f32; 4]| downsample_2x(&v, 2, 2, DownsampleMethod::Min).0[0];
+        assert_eq!(block([10_000.0, 200.0, 8_000.0, 9_000.0]), 200.0); // a fog patch survives
+        assert_eq!(block([n, 3.0, n, 5.0]), 3.0);
+        assert_eq!(block([-2.0, n, n, n]), -2.0);
+        assert!(block([n; 4]).is_nan());
+        // the word the model configs use (`downsample: min`) names it
+        assert_eq!(
+            serde_json::from_value::<DownsampleMethod>(serde_json::json!("min")).unwrap(),
+            DownsampleMethod::Min
+        );
+        assert_eq!(format!("{:?}", DownsampleMethod::Min).to_lowercase(), "min");
     }
 
     #[test]
