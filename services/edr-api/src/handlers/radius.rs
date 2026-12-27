@@ -540,6 +540,14 @@ async fn radius_query(
         Vec::new()
     };
 
+    // A `datetime` that selects no instant at all is not "no datetime" (latest data)
+    if datetime_query.is_some() && time_strings.is_empty() {
+        return super::no_data_for_datetime(
+            &collection_id,
+            params.datetime.as_deref().unwrap_or_default(),
+        );
+    }
+
     // Check response size limits
     let num_levels = z_values.as_ref().map(|v| v.len()).unwrap_or(1);
     let num_times = if time_strings.is_empty() {
@@ -657,7 +665,7 @@ async fn radius_query(
         union_bbox.north,
     );
 
-    let (region, geometry) =
+    let (region, geometry, valid_time) =
         match read_circle_region(&state.grid_data_service, &query, &grid_bbox).await {
             Ok(r) => r,
             Err(e) => {
@@ -665,15 +673,32 @@ async fn radius_query(
             }
         };
 
+    // A datetime resolves to the NEAREST dataset with no bound: an instant the collection has
+    // nothing near is a 404, not its first or last grid (and the `t` below is the dataset's own
+    // valid time, not the requested instant).
+    if let (Some(requested), None) = (query_time, reference_time) {
+        if !super::datetime_is_answerable(
+            &state.catalog,
+            &model_config.model,
+            &params_to_query,
+            requested,
+            valid_time,
+        )
+        .await
+        {
+            return super::no_data_for_datetime(
+                &collection_id,
+                params.datetime.as_deref().unwrap_or_default(),
+            );
+        }
+    }
+
     // Build x and y coordinate arrays: where each cell really is (see `RegionGeometry`)
     let (x_values, y_values) = geometry.axes(&region);
 
-    // Build the time axis
-    let t_values = if !time_strings.is_empty() {
-        Some(time_strings.clone())
-    } else {
-        None
-    };
+    // Build the time axis: the valid time of the dataset that was read (the instant the values
+    // are for), not the requested instant and not every instant of a list or interval
+    let t_values = query_time.map(|_| vec![super::rfc3339_z(valid_time)]);
 
     // Build z axis - include all requested z values
     let z_axis = if is_multi_z {
@@ -719,7 +744,7 @@ async fn radius_query(
 
         // Read the region for this parameter
         match read_circle_region(&state.grid_data_service, &query, &grid_bbox).await {
-            Ok((param_region, param_geometry)) => {
+            Ok((param_region, param_geometry, _)) => {
                 // Apply radius mask - set values outside all circles to null
                 // Uses Haversine distance for accurate distance calculation
                 let values = mask_to_circles(&param_region, param_geometry, &radius_queries);
@@ -843,7 +868,7 @@ async fn read_circle_region(
     service: &GridDataService,
     query: &DatasetQuery,
     bbox: &BoundingBox,
-) -> Result<(GridRegion, RegionGeometry), GridProcessorError> {
+) -> Result<(GridRegion, RegionGeometry, DateTime<Utc>), GridProcessorError> {
     let read = service
         .read_area(
             query,
@@ -854,7 +879,8 @@ async fn read_circle_region(
             },
         )
         .await?;
-    Ok(match read.data {
+    let valid_time = read.valid_time;
+    let (region, geometry) = match read.data {
         // A lat/lon grid as stored. (A projected grid that could not be windowed comes back
         // whole and has no regular lon/lat spacing at all; it keeps the old cell-edge reading.)
         AreaData::Region(region) if !read.metadata.projection.requires_projection_transform() => (
@@ -866,7 +892,8 @@ async fn read_circle_region(
         ),
         AreaData::Region(region) => (region, RegionGeometry::resampled()),
         AreaData::Window(window) => (lattice_over(&window, bbox), RegionGeometry::resampled()),
-    })
+    };
+    Ok((region, geometry, valid_time))
 }
 
 /// The cells of `region` inside any of the circles (`None` elsewhere, and where there is no

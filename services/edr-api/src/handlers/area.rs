@@ -819,6 +819,15 @@ async fn area_query(
         _ => time_strings,
     };
 
+    // A `datetime` that selects no instant at all (an interval with nothing in it) is not "no
+    // datetime": answering it with the newest dataset would be wrong-time weather under 200.
+    if datetime_query.is_some() && time_strings.is_empty() {
+        return super::no_data_for_datetime(
+            &collection_id,
+            params.datetime.as_deref().unwrap_or_default(),
+        );
+    }
+
     // For multi-z queries, we include all z values in the domain
     // TODO: Full multi-z support would return a 3D grid (z, y, x) with data for each level
     let is_multi_z = z_values.as_ref().map(|v| v.len() > 1).unwrap_or(false);
@@ -890,6 +899,30 @@ async fn area_query(
         }
     };
     let projection_type = read.metadata.projection;
+
+    // A datetime resolves to the NEAREST dataset with no bound. A CoverageJSON / GeoJSON body
+    // carries the dataset's own valid time as its `t` (below), and a request for an instant the
+    // collection has nothing near is a 404 rather than its first or last grid. (A PNG keeps
+    // answering with the nearest dataset: it says which in `X-EDR-Valid-Time`, and the map
+    // client steps its time slider through instants between the data's.)
+    if output_format != OutputFormat::Png && reference_time.is_none() {
+        if let Some(requested) = query_time {
+            if !super::datetime_is_answerable(
+                &state.catalog,
+                &model_config.model,
+                &params_to_query,
+                requested,
+                read.valid_time,
+            )
+            .await
+            {
+                return super::no_data_for_datetime(
+                    &collection_id,
+                    params.datetime.as_deref().unwrap_or_default(),
+                );
+            }
+        }
+    }
 
     // A datetime resolves to the NEAREST dataset, so the response is that instant's (and may be
     // cached as such) only if the dataset matched is valid at it. A datetime that named no
@@ -1053,12 +1086,10 @@ async fn area_query(
     // really is, which depends on how the region was made (see `RegionGeometry`)
     let (x_values, y_values) = geometry.axes(&region);
 
-    // Build the time axis
-    let t_values = if !time_strings.is_empty() {
-        Some(time_strings.clone())
-    } else {
-        None
-    };
+    // Build the time axis: the valid time of the dataset that was read, which is the instant
+    // the values are for. Not the requested instant (the catalog answers with the nearest
+    // dataset), and not every instant of a list or interval (only this one was read).
+    let t_values = query_time.map(|_| vec![rfc3339_utc(read.valid_time)]);
 
     // Build z axis - include all requested z values
     let z_axis = if is_multi_z {

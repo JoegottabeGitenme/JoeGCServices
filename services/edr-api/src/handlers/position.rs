@@ -779,6 +779,15 @@ async fn position_query(
         }
     } // End of !use_forecast_hours block
 
+    // A `datetime` that selects no instant at all (an interval with nothing in it) is not "no
+    // datetime": answering it with the latest data would be wrong-time weather under HTTP 200.
+    if !use_forecast_hours && datetime_query.is_some() && target_times.is_empty() {
+        return super::no_data_for_datetime(
+            &collection_id,
+            params.datetime.as_deref().unwrap_or_default(),
+        );
+    }
+
     // One plan entry per requested instant, in request order: the response's `t` axis is
     // `target_times`, and every parameter gets exactly one value per entry.
     let query_plan = plan_time_queries(&target_times, &available_times, interpolation_method);
@@ -861,6 +870,27 @@ async fn position_query(
         .filter_map(|s| DateTime::parse_from_rfc3339(s).ok())
         .map(|dt| dt.with_timezone(&Utc))
         .collect();
+
+    // A single requested instant is answered by the NEAREST instant the collection holds
+    // (`at_valid_time` has no tolerance). Resolve it here, so that the query is for that instant
+    // and the response's `t` IS that instant, not the one asked for; an instant outside the
+    // data is a 404 instead of the first or last grid on disk under the requested time.
+    // Not for an instance (read at exactly the requested time or not at all) nor for
+    // run + forecast-hour (the times come from the run itself).
+    let (time_strings, parsed_times) = match (is_multi_time, reference_time, parsed_times.first()) {
+        (false, None, Some(requested)) if !use_forecast_hours => {
+            match super::nearest_valid_time(*requested, &available_times) {
+                Some(actual) => (vec![super::rfc3339_z(actual)], vec![actual]),
+                None => {
+                    return super::no_data_for_datetime(
+                        &collection_id,
+                        params.datetime.as_deref().unwrap_or_default(),
+                    );
+                }
+            }
+        }
+        _ => (time_strings, parsed_times),
+    };
 
     // Handle MULTIPOINT - return CoverageCollection with one Coverage per point
     if is_multipoint {
@@ -1329,7 +1359,16 @@ async fn position_query(
                     let unit = Unit::from_symbol(&point_value.units);
                     let cov_param = CovJsonParameter::new(param_name).with_unit(unit);
 
-                    if let Some(val) = point_value.value {
+                    // An observation grid of another instant (this parameter has none at the
+                    // resolved one) is not this instant's value
+                    let value = match parsed_times.first() {
+                        Some(instant) => {
+                            value_at_instant(&point_value, *instant, is_observation_model)
+                        }
+                        None => point_value.value,
+                    };
+
+                    if let Some(val) = value {
                         coverage = coverage.with_parameter(param_name, cov_param, val);
                     } else {
                         // No data at this point (outside grid or fill value)

@@ -358,6 +358,14 @@ async fn cube_query(
         Vec::new()
     };
 
+    // A `datetime` that selects no instant at all is not "no datetime" (latest data)
+    if datetime_query.is_some() && time_strings.is_empty() {
+        return super::no_data_for_datetime(
+            &collection_id,
+            params.datetime.as_deref().unwrap_or_default(),
+        );
+    }
+
     // Check response size limits
     let num_times = if time_strings.is_empty() {
         1
@@ -497,7 +505,7 @@ async fn cube_query(
         // return the box: a lat/lon grid comes back with a 2-cell buffer, a projected grid or a
         // 0-360 grid crossed at the prime meridian comes back WHOLE. `read_cube_cells` reads as
         // /area does and keeps only the cells inside the box, with their real coordinates.
-        let mut reads: Vec<(String, Option<(GridRegion, RegionGeometry)>)> = Vec::new();
+        let mut reads: Vec<(String, Option<CubeCells>)> = Vec::new();
         for param_name in &params_at_level {
             let param_def = collection_def
                 .parameters
@@ -515,7 +523,7 @@ async fn cube_query(
             query = query.in_run_at(reference_time, query_time);
 
             match read_cube_cells(&state, &query, &grid_bbox, &model_config.model).await {
-                Ok((units_str, region, geometry)) => {
+                Ok((units_str, region, geometry, valid_time)) => {
                     // Update shared parameter with units if we have them
                     if !units_str.is_empty() {
                         if let Some(shared_param) = shared_params.get_mut(param_name) {
@@ -526,7 +534,7 @@ async fn cube_query(
                             }
                         }
                     }
-                    reads.push((param_name.clone(), Some((region, geometry))));
+                    reads.push((param_name.clone(), Some((region, geometry, valid_time))));
                 }
                 Err(e) => {
                     tracing::warn!(
@@ -542,14 +550,33 @@ async fn cube_query(
         }
 
         // The grid of this level: the first parameter that has cells inside the box
-        let Some((grid, geometry)) = reads
+        let Some((grid, geometry, valid_time)) = reads
             .iter()
             .filter_map(|(_, read)| read.as_ref())
-            .find(|(region, _)| region.width > 0 && region.height > 0)
+            .find(|(region, _, _)| region.width > 0 && region.height > 0)
         else {
             tracing::warn!("No data inside the bbox at z={}, skipping coverage", z_val);
             continue;
         };
+
+        // A datetime resolves to the NEAREST dataset with no bound: an instant the collection
+        // has nothing near is a 404, not its first or last grid.
+        if let (Some(requested), None) = (query_time, reference_time) {
+            if !super::datetime_is_answerable(
+                &state.catalog,
+                &model_config.model,
+                &params_to_query,
+                requested,
+                *valid_time,
+            )
+            .await
+            {
+                return super::no_data_for_datetime(
+                    &collection_id,
+                    params.datetime.as_deref().unwrap_or_default(),
+                );
+            }
+        }
 
         // Output grid: what was asked for, else the grid's own cells (never more than the cap)
         let (out_width, out_height) = if res_x > 0 && res_y > 0 {
@@ -559,12 +586,10 @@ async fn cube_query(
         };
 
         // Build domain with Regular axes (start/stop/num format) from the cells themselves:
-        // first cell centre, last cell centre, count
-        let t_value = if !time_strings.is_empty() {
-            Some(time_strings[0].clone())
-        } else {
-            None
-        };
+        // first cell centre, last cell centre, count. `t` is the valid time of the dataset that
+        // was read: the instant the values are for, not the requested one (nearest dataset) and
+        // not merely the first instant of a list or interval.
+        let t_value = query_time.map(|_| super::rfc3339_z(*valid_time));
         let ((x_start, x_stop), (y_start, y_stop)) =
             cube_axis_ends(grid, *geometry, out_width, out_height);
 
@@ -592,7 +617,7 @@ async fn cube_query(
                 "z".to_string(),
             ];
             let values = match read {
-                Some((param_region, _)) if param_region.width > 0 && param_region.height > 0 => {
+                Some((param_region, _, _)) if param_region.width > 0 && param_region.height > 0 => {
                     resample_grid(
                         &param_region.data,
                         param_region.width,
@@ -771,6 +796,10 @@ fn calculate_resolution(
     }
 }
 
+/// The cells of one parameter at one level, where they are, and the valid time of the dataset
+/// they were read from.
+type CubeCells = (GridRegion, RegionGeometry, DateTime<Utc>);
+
 /// One parameter's cells for a cube, cut to the request box: its units, the cells and where
 /// they are.
 ///
@@ -784,7 +813,7 @@ async fn read_cube_cells(
     query: &DatasetQuery,
     bbox: &BoundingBox,
     model: &str,
-) -> Result<(String, GridRegion, RegionGeometry), GridProcessorError> {
+) -> Result<(String, GridRegion, RegionGeometry, DateTime<Utc>), GridProcessorError> {
     let read = state
         .grid_data_service
         .read_area(
@@ -820,6 +849,7 @@ async fn read_cube_cells(
         read.metadata.units,
         crop_to_box(&region, geometry, bbox),
         geometry,
+        read.valid_time,
     ))
 }
 

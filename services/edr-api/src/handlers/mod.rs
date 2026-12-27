@@ -158,3 +158,157 @@ impl RegionGeometry {
         ]
     }
 }
+
+/// How far before the first / after the last instant a collection holds a requested instant
+/// may be and still be answered by that end instant, when the collection's own step there is
+/// shorter than this.
+const END_SLACK: chrono::Duration = chrono::Duration::hours(1);
+
+/// The instant of `available` (sorted ascending) that answers a request for `requested`, or
+/// `None` when the collection has nothing to say about that instant.
+///
+/// A requested instant resolves to the NEAREST instant the collection holds, which is what
+/// clients that step a time slider between model steps rely on. That is only an answer when
+/// the request is inside the data: between two held instants, or beyond the first / last one by
+/// no more than the step there (at least [`END_SLACK`], so "now" still finds a radar scan a
+/// few minutes old). `datetime=1999-01-01T00:00:00Z` used to be answered with the oldest grid
+/// on disk, labelled 1999 (WX-066). Whatever comes back, the response must carry THIS instant
+/// as its `t`, not the requested one.
+pub fn nearest_valid_time(
+    requested: chrono::DateTime<chrono::Utc>,
+    available: &[chrono::DateTime<chrono::Utc>],
+) -> Option<chrono::DateTime<chrono::Utc>> {
+    let (first, last) = (*available.first()?, *available.last()?);
+    let step_at = |a: usize, b: usize| match (available.get(a), available.get(b)) {
+        (Some(a), Some(b)) => (*b - *a).abs().max(END_SLACK),
+        _ => END_SLACK,
+    };
+    if requested < first {
+        return (first - requested <= step_at(0, 1)).then_some(first);
+    }
+    if requested > last {
+        let n = available.len();
+        let step = if n >= 2 {
+            step_at(n - 2, n - 1)
+        } else {
+            END_SLACK
+        };
+        return (requested - last <= step).then_some(last);
+    }
+    // inside: the nearer neighbour, the earlier one on a tie
+    let after = available.partition_point(|t| *t < requested);
+    let later = available[after];
+    if later == requested || after == 0 {
+        return Some(later);
+    }
+    let earlier = available[after - 1];
+    Some(if requested - earlier <= later - requested {
+        earlier
+    } else {
+        later
+    })
+}
+
+/// Whether a dataset valid at `matched` is an answer to a request for `requested`.
+///
+/// The grid service resolves a time to the NEAREST dataset with no bound. Within
+/// `MATCH_TOLERANCE` it is the instant asked for; otherwise it is an answer only if
+/// [`nearest_valid_time`] says the request is inside what the collection's parameters hold
+/// (one catalog query, made only in this mismatch case). A catalog failure does not turn data
+/// into a 404: the answer stands, labelled with its real time.
+pub(crate) async fn datetime_is_answerable(
+    catalog: &storage::Catalog,
+    model: &str,
+    parameters: &[String],
+    requested: chrono::DateTime<chrono::Utc>,
+    matched: chrono::DateTime<chrono::Utc>,
+) -> bool {
+    if (matched - requested).abs() <= grid_processor::service::MATCH_TOLERANCE {
+        return true;
+    }
+    let Ok(run_times) = catalog.get_model_run_valid_times(model, parameters).await else {
+        return true;
+    };
+    let mut times: Vec<_> = run_times.into_iter().map(|(_, valid)| valid).collect();
+    times.sort_unstable();
+    times.dedup();
+    nearest_valid_time(requested, &times).is_some()
+}
+
+/// The 404 for a `datetime` that selects nothing the collection holds.
+pub(crate) fn no_data_for_datetime(
+    collection_id: &str,
+    datetime: &str,
+) -> axum::response::Response {
+    let body = edr_protocol::responses::ExceptionResponse::not_found(format!(
+        "Collection {} holds no data for datetime {}",
+        collection_id, datetime
+    ));
+    axum::response::Response::builder()
+        .status(axum::http::StatusCode::NOT_FOUND)
+        .header(axum::http::header::CONTENT_TYPE, "application/json")
+        .body(serde_json::to_string(&body).unwrap_or_default().into())
+        .unwrap()
+}
+
+/// An instant as the EDR responses write it: RFC 3339, UTC, to the second.
+pub(crate) fn rfc3339_z(time: chrono::DateTime<chrono::Utc>) -> String {
+    time.format("%Y-%m-%dT%H:%M:%SZ").to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::{TimeZone, Utc};
+
+    fn at(d: u32, h: u32, m: u32) -> chrono::DateTime<Utc> {
+        Utc.with_ymd_and_hms(2026, 12, d, h, m, 0).unwrap()
+    }
+
+    // ---- WX-066 ----
+
+    #[test]
+    fn a_requested_instant_resolves_to_the_nearest_held_one_inside_the_data() {
+        // 3-hourly steps
+        let held = [at(1, 0, 0), at(1, 3, 0), at(1, 6, 0), at(1, 9, 0)];
+        assert_eq!(nearest_valid_time(at(1, 3, 0), &held), Some(at(1, 3, 0)));
+        assert_eq!(nearest_valid_time(at(1, 4, 0), &held), Some(at(1, 3, 0)));
+        assert_eq!(nearest_valid_time(at(1, 5, 0), &held), Some(at(1, 6, 0)));
+        // a tie goes to the earlier step
+        assert_eq!(nearest_valid_time(at(1, 4, 30), &held), Some(at(1, 3, 0)));
+        // one step beyond either end is still the end instant ...
+        assert_eq!(nearest_valid_time(at(1, 12, 0), &held), Some(at(1, 9, 0)));
+        assert_eq!(nearest_valid_time(at(1, 11, 0), &held), Some(at(1, 9, 0)));
+        assert_eq!(
+            nearest_valid_time(Utc.with_ymd_and_hms(2026, 11, 30, 21, 0, 0).unwrap(), &held),
+            Some(at(1, 0, 0))
+        );
+        // ... further out there is no data for that instant
+        assert_eq!(nearest_valid_time(at(1, 12, 1), &held), None);
+        assert_eq!(nearest_valid_time(at(9, 0, 0), &held), None);
+        assert_eq!(
+            nearest_valid_time(Utc.with_ymd_and_hms(1999, 1, 1, 0, 0, 0).unwrap(), &held),
+            None
+        );
+        assert_eq!(nearest_valid_time(at(1, 0, 0), &[]), None);
+    }
+
+    #[test]
+    fn a_fast_cadence_collection_still_answers_now() {
+        // radar scans every 2 minutes, the newest 7 minutes old: "now" is that scan
+        let scans = [at(1, 11, 50), at(1, 11, 52), at(1, 11, 54)];
+        assert_eq!(
+            nearest_valid_time(at(1, 12, 1), &scans),
+            Some(at(1, 11, 54))
+        );
+        // an hour is the limit; last week is not answered with the oldest scan
+        assert_eq!(nearest_valid_time(at(1, 12, 55), &scans), None);
+        assert_eq!(nearest_valid_time(at(1, 10, 49), &scans), None);
+        // a single instant
+        assert_eq!(
+            nearest_valid_time(at(1, 12, 0), &[at(1, 11, 30)]),
+            Some(at(1, 11, 30))
+        );
+        assert_eq!(nearest_valid_time(at(1, 13, 0), &[at(1, 11, 30)]), None);
+    }
+}

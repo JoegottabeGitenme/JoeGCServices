@@ -457,6 +457,89 @@ async fn trajectory_query(
         None
     };
 
+    // A `datetime` that selects no instant at all is not "no datetime" (latest data)
+    if datetime_query.is_some() && time_strings.is_empty() {
+        return super::no_data_for_datetime(
+            &collection_id,
+            params.datetime.as_deref().unwrap_or_default(),
+        );
+    }
+
+    // The instant each waypoint is asked at: its own M, or the one `datetime` for all of them
+    // (several were refused above), or none (the newest data).
+    let datetime_instant: Option<DateTime<Utc>> = time_strings
+        .first()
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .map(|dt| dt.with_timezone(&Utc));
+    let mut requested_times: Vec<Option<DateTime<Utc>>> = Vec::with_capacity(waypoints.len());
+    for waypoint in &waypoints {
+        let requested = if line_type.has_m() {
+            match waypoint
+                .m
+                .and_then(|epoch| Utc.timestamp_opt(epoch, 0).single())
+            {
+                Some(t) => Some(t),
+                None => {
+                    return error_response(
+                        StatusCode::BAD_REQUEST,
+                        ExceptionResponse::bad_request(
+                            "Every waypoint of a LINESTRINGM / LINESTRINGZM needs an M value in \
+                             Unix seconds",
+                        ),
+                    );
+                }
+            }
+        } else {
+            datetime_instant
+        };
+        requested_times.push(requested);
+    }
+
+    // A time is answered by the NEAREST dataset with no bound, so resolve each requested instant
+    // against the instants the collection holds first: the read is made for, and the response
+    // labelled with, the instant the data is valid at; an instant with nothing near is not
+    // answered with the first or last grid on disk. An instance is read at exactly the
+    // requested time (or not at all), so it needs no resolving.
+    let resolved_times: Vec<Option<DateTime<Utc>>> = if reference_time.is_some()
+        || requested_times.iter().all(Option::is_none)
+    {
+        requested_times.clone()
+    } else {
+        let mut held: Vec<DateTime<Utc>> = match state
+            .catalog
+            .get_model_run_valid_times(&model_config.model, &params_to_query)
+            .await
+        {
+            Ok(times) => times.into_iter().map(|(_, valid)| valid).collect(),
+            Err(e) => {
+                tracing::error!("Failed to list the valid times of the collection: {}", e);
+                return error_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    ExceptionResponse::service_unavailable(
+                        "The catalog could not be queried for this collection's times; try again",
+                    ),
+                );
+            }
+        };
+        held.sort_unstable();
+        held.dedup();
+        requested_times
+            .iter()
+            .map(|requested| requested.and_then(|t| super::nearest_valid_time(t, &held)))
+            .collect()
+    };
+    // One `datetime` for the whole line that the collection has nothing near: no data.
+    // (With M, a waypoint outside the data is a null at that waypoint instead.)
+    if !line_type.has_m()
+        && datetime_instant.is_some()
+        && resolved_times.iter().all(Option::is_none)
+    {
+        return super::no_data_for_datetime(
+            &collection_id,
+            params.datetime.as_deref().unwrap_or_default(),
+        );
+    }
+
     // Build coordinate arrays for CoverageJSON Trajectory domain
     let x_values: Vec<f64> = waypoints.iter().map(|wp| wp.lon).collect();
     let y_values: Vec<f64> = waypoints.iter().map(|wp| wp.lat).collect();
@@ -468,29 +551,18 @@ async fn trajectory_query(
         z_values.clone()
     };
 
-    // Time values - from embedded M coords or from datetime parameter
+    // Time values: the instant each waypoint's value is valid at (the resolved one; where the
+    // collection has nothing for a waypoint's M, the M itself, over a null). With M one per
+    // waypoint, always; with `datetime` the one instant.
+    let label = |i: usize| -> Option<String> {
+        resolved_times[i]
+            .or(requested_times[i])
+            .map(super::rfc3339_z)
+    };
     let t_values: Option<Vec<String>> = if line_type.has_m() {
-        // Convert Unix epoch timestamps to ISO8601
-        let times: Vec<String> = waypoints
-            .iter()
-            .filter_map(|wp| wp.m)
-            .map(|epoch| {
-                Utc.timestamp_opt(epoch, 0)
-                    .single()
-                    .map(|dt| dt.format("%Y-%m-%dT%H:%M:%SZ").to_string())
-                    .unwrap_or_default()
-            })
-            .filter(|s| !s.is_empty())
-            .collect();
-        if times.is_empty() {
-            None
-        } else {
-            Some(times)
-        }
-    } else if !time_strings.is_empty() {
-        Some(time_strings.clone())
+        (0..waypoints.len()).map(label).collect()
     } else {
-        None
+        label(0).map(|t| vec![t])
     };
 
     // Determine the z value to use for queries
@@ -498,21 +570,6 @@ async fn trajectory_query(
         waypoints.first().and_then(|wp| wp.z)
     } else {
         z_values.as_ref().and_then(|v| v.first().copied())
-    };
-
-    // Determine the time to use for queries
-    let query_time: Option<DateTime<Utc>> = if line_type.has_m() {
-        waypoints
-            .first()
-            .and_then(|wp| wp.m)
-            .and_then(|epoch| Utc.timestamp_opt(epoch, 0).single())
-    } else if !time_strings.is_empty() {
-        time_strings
-            .first()
-            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-            .map(|dt| dt.with_timezone(&Utc))
-    } else {
-        None
     };
 
     // Create CoverageJSON with Trajectory domain
@@ -544,25 +601,26 @@ async fn trajectory_query(
             query = query.at_level(level);
         }
 
-        query = query.in_run_at(reference_time, query_time);
+        // The first instant that resolved, for the units lookup below
+        query = query.in_run_at(
+            reference_time,
+            resolved_times.iter().flatten().next().copied(),
+        );
 
-        // Sample values at each waypoint. With embedded time (M coords) each waypoint is read at
-        // its own valid time. The reads run concurrently (a route is up to a few hundred of them,
-        // each a catalog lookup and a chunk read), in waypoint order.
+        // Sample values at each waypoint, each at the instant resolved for it (its own M, or the
+        // one `datetime`). A waypoint whose instant the collection has nothing near is not
+        // read: its value is null. The reads run concurrently (a route is up to a few hundred
+        // of them, each a catalog lookup and a chunk read), in waypoint order.
+        let has_time = requested_times.iter().any(Option::is_some);
         let queries: Vec<_> = waypoints
             .iter()
-            .map(|waypoint| {
-                let at = line_type
-                    .has_m()
-                    .then(|| {
-                        waypoint
-                            .m
-                            .and_then(|epoch| Utc.timestamp_opt(epoch, 0).single())
-                    })
-                    .flatten();
+            .zip(&resolved_times)
+            .map(|(waypoint, at)| {
                 let wp_query = match at {
-                    Some(dt) => query.clone().in_run_at(reference_time, Some(dt)),
-                    None => query.clone(),
+                    Some(dt) => Some(query.clone().in_run_at(reference_time, Some(*dt))),
+                    // no time asked for at all: the newest data
+                    None if !has_time => Some(query.clone()),
+                    None => None,
                 };
                 (wp_query, waypoint.lon, waypoint.lat)
             })
@@ -574,6 +632,7 @@ async fn trajectory_query(
                 let state = Arc::clone(&state);
                 let param_name = param_name.clone();
                 async move {
+                    let wp_query = wp_query?;
                     match state
                         .grid_data_service
                         .read_point(&wp_query, lon, lat)
