@@ -413,7 +413,9 @@ pub fn smooth_contour(contour: &Contour, iterations: u32) -> Contour {
     }
 }
 
-/// Render contours to an RGBA canvas using tiny-skia
+/// Render contours to an RGBA canvas using tiny-skia.
+///
+/// Returns straight (non-premultiplied) RGBA, 4 bytes per pixel.
 pub fn render_contours_to_canvas(
     contours: &[Contour],
     width: usize,
@@ -480,8 +482,15 @@ pub fn render_contours_to_canvas(
         draw_labels(&mut pixmap, &label_positions, config);
     }
 
-    // Convert to RGBA bytes
-    pixmap.data().to_vec()
+    // tiny-skia stores PREMULTIPLIED colour. Everything downstream (PNG, the WMS
+    // layer compositor) is straight alpha, so demultiply on export; otherwise every
+    // coloured, semi-transparent or anti-aliased pixel is darkened a second time.
+    let mut out = Vec::with_capacity(width * height * 4);
+    for px in pixmap.pixels() {
+        let c = px.demultiply();
+        out.extend_from_slice(&[c.red(), c.green(), c.blue(), c.alpha()]);
+    }
+    out
 }
 
 /// Position and metadata for a contour label
