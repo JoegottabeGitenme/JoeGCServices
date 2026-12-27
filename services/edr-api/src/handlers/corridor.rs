@@ -461,43 +461,35 @@ async fn corridor_query(
 
     // ===== Parse Corridor Dimensions =====
 
-    let corridor_width: f64 = match corridor_width_str.trim().parse() {
-        Ok(v) if v > 0.0 => v,
-        Ok(_) => {
-            return error_response(
-                StatusCode::BAD_REQUEST,
-                ExceptionResponse::bad_request("corridor-width must be a positive number"),
-            );
-        }
-        Err(_) => {
-            return error_response(
-                StatusCode::BAD_REQUEST,
-                ExceptionResponse::bad_request(format!(
-                    "Invalid corridor-width '{}'. Expected a number.",
-                    corridor_width_str
-                )),
-            );
+    let corridor_width = match parse_corridor_dimension("corridor-width", corridor_width_str, false)
+    {
+        Ok(width) => width,
+        Err(why) => {
+            return error_response(StatusCode::BAD_REQUEST, ExceptionResponse::bad_request(why));
         }
     };
 
-    let _corridor_height: f64 = match corridor_height_str.trim().parse() {
-        Ok(v) if v >= 0.0 => v, // Allow 0 for 2D corridors (no vertical extent)
-        Ok(_) => {
-            return error_response(
-                StatusCode::BAD_REQUEST,
-                ExceptionResponse::bad_request("corridor-height must be a non-negative number"),
-            );
-        }
-        Err(_) => {
-            return error_response(
-                StatusCode::BAD_REQUEST,
-                ExceptionResponse::bad_request(format!(
-                    "Invalid corridor-height '{}'. Expected a number.",
-                    corridor_height_str
-                )),
-            );
-        }
-    };
+    // The corridor is sampled on its centre line and its two edges at ONE level per waypoint:
+    // there is no vertical sampling, so a corridor with a height cannot be answered. It used
+    // to be validated and then ignored.
+    let corridor_height =
+        match parse_corridor_dimension("corridor-height", corridor_height_str, true) {
+            Ok(height) => height,
+            Err(why) => {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    ExceptionResponse::bad_request(why),
+                );
+            }
+        };
+    if let Err(why) = corridor_height_is_answerable(corridor_height) {
+        return error_response(StatusCode::BAD_REQUEST, ExceptionResponse::bad_request(why));
+    }
+
+    // `crs`: only lon/lat is answered here (it was ignored: EPSG:3857 got lon/lat back)
+    if let Err(why) = super::lon_lat_crs_only("corridor", params.crs.as_deref()) {
+        return error_response(StatusCode::BAD_REQUEST, ExceptionResponse::bad_request(why));
+    }
 
     // ===== Parse Coordinates =====
 
@@ -571,7 +563,7 @@ async fn corridor_query(
         // Z values are embedded in each waypoint
         None
     } else if let Some(ref z) = params.z {
-        match PositionQuery::parse_z(z) {
+        match crate::validation::resolve_z(z, collection_def) {
             Ok(values) => {
                 // Validate z values against collection's vertical extent
                 if let Err(e) = validate_z_against_vertical_extent(&values, collection_def) {
@@ -735,52 +727,92 @@ async fn corridor_query(
         z_values.clone()
     };
 
-    // Time values - from embedded M coords or from datetime parameter
-    let t_values: Option<Vec<String>> = if line_type.has_m() {
-        // Convert Unix epoch timestamps to ISO8601
-        let times: Vec<String> = waypoints
+    // A `datetime` that selects no instant at all is not "no datetime" (latest data)
+    if datetime_query.is_some() && time_strings.is_empty() {
+        return super::no_data_for_datetime(
+            &collection_id,
+            params.datetime.as_deref().unwrap_or_default(),
+        );
+    }
+    // One instant and one level for the whole corridor (or one per waypoint, from M / Z):
+    // several used to be written on the domain while only the first was read.
+    if let Some(why) = super::single_slice_only(
+        "corridor",
+        time_strings.len(),
+        z_values.as_ref().map_or(1, Vec::len),
+    ) {
+        return error_response(StatusCode::BAD_REQUEST, ExceptionResponse::bad_request(why));
+    }
+
+    // The instant each waypoint is asked at: its own M, or the one `datetime`, or none (the
+    // newest data).
+    let datetime_instant: Option<DateTime<Utc>> = time_strings
+        .first()
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .map(|dt| dt.with_timezone(&Utc));
+    let requested_times =
+        match waypoint_request_times(&waypoints, line_type.has_m(), datetime_instant) {
+            Ok(times) => times,
+            Err(why) => {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    ExceptionResponse::bad_request(why),
+                );
+            }
+        };
+
+    // A time is answered by the NEAREST dataset with no bound, so each requested instant is
+    // resolved against the instants the collection holds first (as /trajectory does): the read
+    // is made for, and the response labelled with, the instant the data is valid at, and an
+    // instant with nothing near is not answered with the first or last grid on disk under the
+    // requested time. An instance is read at exactly the requested time or not at all.
+    let resolved_times: Vec<Option<DateTime<Utc>>> = if reference_time.is_some()
+        || requested_times.iter().all(Option::is_none)
+    {
+        requested_times.clone()
+    } else {
+        let mut held: Vec<DateTime<Utc>> = match state
+            .catalog
+            .get_model_run_valid_times(&model_config.model, &params_to_query)
+            .await
+        {
+            Ok(times) => times.into_iter().map(|(_, valid)| valid).collect(),
+            Err(e) => {
+                tracing::error!("Failed to list the valid times of the collection: {}", e);
+                return error_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    ExceptionResponse::service_unavailable(
+                        "The catalog could not be queried for this collection's times; try again",
+                    ),
+                );
+            }
+        };
+        held.sort_unstable();
+        held.dedup();
+        requested_times
             .iter()
-            .filter_map(|wp| wp.m)
-            .map(|epoch| {
-                Utc.timestamp_opt(epoch, 0)
-                    .single()
-                    .map(|dt| dt.format("%Y-%m-%dT%H:%M:%SZ").to_string())
-                    .unwrap_or_default()
-            })
-            .filter(|s| !s.is_empty())
-            .collect();
-        if times.is_empty() {
-            None
-        } else {
-            Some(times)
-        }
-    } else if !time_strings.is_empty() {
-        Some(time_strings.clone())
-    } else {
-        None
+            .map(|requested| requested.and_then(|t| super::nearest_valid_time(t, &held)))
+            .collect()
     };
+    // One `datetime` for the whole corridor that the collection has nothing near: no data.
+    // (With M, a waypoint outside the data is a null at that waypoint instead.)
+    if !line_type.has_m()
+        && datetime_instant.is_some()
+        && resolved_times.iter().all(Option::is_none)
+    {
+        return super::no_data_for_datetime(
+            &collection_id,
+            params.datetime.as_deref().unwrap_or_default(),
+        );
+    }
+    let has_time = requested_times.iter().any(Option::is_some);
+    let time_labels = waypoint_time_labels(&resolved_times, &requested_times, line_type.has_m());
 
-    // Determine the z value to use for queries
-    let query_z_value = if line_type.has_z() {
-        waypoints.first().and_then(|wp| wp.z)
-    } else {
-        z_values.as_ref().and_then(|v| v.first().copied())
-    };
-
-    // Determine the time to use for queries
-    let query_time: Option<DateTime<Utc>> = if line_type.has_m() {
-        waypoints
-            .first()
-            .and_then(|wp| wp.m)
-            .and_then(|epoch| Utc.timestamp_opt(epoch, 0).single())
-    } else if !time_strings.is_empty() {
-        time_strings
-            .first()
-            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-            .map(|dt| dt.with_timezone(&Utc))
-    } else {
-        None
-    };
+    // The level each waypoint is read at: its own Z (LINESTRINGZ / ZM), else the one `z`.
+    // (The level was built once, from the FIRST waypoint's Z.)
+    let waypoint_levels =
+        super::trajectory::waypoint_levels(&waypoints, line_type.has_z(), z_values.as_deref());
+    let query_z_value = waypoint_levels.first().copied().flatten();
 
     // Generate offset trajectories (left edge, centerline, right edge)
     // Each trajectory is a list of (lon, lat) points
@@ -826,7 +858,12 @@ async fn corridor_query(
     let mut shared_params: std::collections::HashMap<String, CovJsonParameter> =
         std::collections::HashMap::new();
 
-    // Pre-fetch metadata for all parameters to build shared definitions
+    // The ranges are read first: with no time asked for, the `t` of the domains is the valid
+    // time of the data that was read (a Trajectory domain needs t: 21-069r2 9.10.7).
+    let mut read_valid_time: Option<DateTime<Utc>> = None;
+    // per trajectory (left, centre, right): each parameter's values along it
+    let mut ranges: Vec<Vec<(String, Vec<Option<f32>>)>> = vec![Vec::new(); trajectories.len()];
+
     for param_name in &params_to_query {
         let param_def = collection_def
             .parameters
@@ -840,7 +877,11 @@ async fn corridor_query(
         if let Some(level) = &level_str {
             query = query.at_level(level);
         }
-        query = query.in_run_at(reference_time, query_time);
+        // the first instant that resolved, for the units lookup
+        query = query.in_run_at(
+            reference_time,
+            resolved_times.iter().flatten().next().copied(),
+        );
 
         let metadata = state.grid_data_service.get_metadata(&query).await.ok();
         let units_str = metadata
@@ -851,102 +892,106 @@ async fn corridor_query(
         let unit = Unit::from_symbol(&units_str);
         let cov_param = CovJsonParameter::new(param_name).with_unit(unit);
         shared_params.insert(param_name.clone(), cov_param);
+
+        // The query of each waypoint: at its own level and at the instant resolved for it. A
+        // waypoint whose instant the collection has nothing near is not read (null).
+        let waypoint_queries: Vec<Option<grid_processor::DatasetQuery>> = resolved_times
+            .iter()
+            .zip(&waypoint_levels)
+            .map(|(at, z)| {
+                let query = match build_level_string(&collection_def.level_filter, param_def, *z) {
+                    Some(level) if line_type.has_z() => query.clone().at_level(&level),
+                    _ => query.clone(),
+                };
+                match at {
+                    Some(dt) => Some(query.in_run_at(reference_time, Some(*dt))),
+                    // no time asked for at all: the newest data
+                    None if !has_time => Some(query),
+                    None => None,
+                }
+            })
+            .collect();
+
+        for (traj_coords, traj_ranges) in trajectories.iter().zip(ranges.iter_mut()) {
+            let mut values: Vec<Option<f32>> = Vec::with_capacity(traj_coords.len());
+            for ((lon, lat), wp_query) in traj_coords.iter().zip(&waypoint_queries) {
+                let value = match wp_query {
+                    None => None,
+                    Some(wp_query) => match state
+                        .grid_data_service
+                        .read_point(wp_query, *lon, *lat)
+                        .await
+                    {
+                        Ok(point_value) => {
+                            if read_valid_time.is_none() {
+                                read_valid_time =
+                                    Some(super::trajectory::valid_time_of(&point_value));
+                            }
+                            point_value.value.filter(|v| !v.is_nan())
+                        }
+                        Err(e) => {
+                            tracing::debug!(
+                                "Failed to sample {} at ({}, {}): {}",
+                                param_name,
+                                lon,
+                                lat,
+                                e
+                            );
+                            None
+                        }
+                    },
+                };
+                values.push(value);
+            }
+            traj_ranges.push((param_name.clone(), values));
+        }
     }
+
+    // No time asked for: the newest data, whose valid time is the corridor's `t`. Nothing read
+    // at all (no dataset for any parameter): there is no data and no time for the domain.
+    let t_values: Vec<String> = match (time_labels, read_valid_time) {
+        (Some(labels), _) => labels,
+        (None, Some(valid)) => vec![super::rfc3339_z(valid)],
+        (None, None) => {
+            return error_response(
+                StatusCode::NOT_FOUND,
+                ExceptionResponse::not_found(format!(
+                    "Collection {} holds no data for the requested parameters",
+                    collection_id
+                )),
+            );
+        }
+    };
 
     // Create a coverage for each trajectory (left, center, right)
     let mut coverages: Vec<CoverageJson> = Vec::with_capacity(trajectories.len());
-
-    for traj_coords in &trajectories {
+    for (traj_coords, traj_ranges) in trajectories.iter().zip(ranges) {
         let x_values: Vec<f64> = traj_coords.iter().map(|(lon, _)| *lon).collect();
         let y_values: Vec<f64> = traj_coords.iter().map(|(_, lat)| *lat).collect();
 
-        // Create base coverage with trajectory domain
         let mut coverage = CoverageJson {
             type_: edr_protocol::coverage_json::CoverageType::Coverage,
             domain: edr_protocol::Domain::trajectory(
-                x_values.clone(),
-                y_values.clone(),
-                t_values.clone(),
+                x_values,
+                y_values,
+                Some(t_values.clone()),
                 z_axis.clone(),
             ),
             parameters: None, // Parameters defined at collection level
             ranges: Some(std::collections::HashMap::new()),
         };
-
-        // Query data at each point in this trajectory for each parameter
-        for param_name in &params_to_query {
-            let param_def = collection_def
-                .parameters
-                .iter()
-                .find(|p| p.name == *param_name);
-
-            let level_str =
-                build_level_string(&collection_def.level_filter, param_def, query_z_value);
-
-            // Build the DatasetQuery using the appropriate type (forecast vs observation)
-            let mut query = model_config.create_query(param_name);
-
-            if let Some(level) = &level_str {
-                query = query.at_level(level);
-            }
-
-            query = query.in_run_at(reference_time, query_time);
-
-            let mut values: Vec<Option<f32>> = Vec::with_capacity(traj_coords.len());
-
-            for (i, (lon, lat)) in traj_coords.iter().enumerate() {
-                // For corridor queries with embedded time (M coords), use waypoint time
-                let wp_query = if line_type.has_m() && i < waypoints.len() {
-                    if let Some(epoch) = waypoints[i].m {
-                        if let Some(dt) = Utc.timestamp_opt(epoch, 0).single() {
-                            query.clone().in_run_at(reference_time, Some(dt))
-                        } else {
-                            query.clone()
-                        }
-                    } else {
-                        query.clone()
-                    }
-                } else {
-                    query.clone()
-                };
-
-                // Sample at this point
-                let value = match state
-                    .grid_data_service
-                    .read_point(&wp_query, *lon, *lat)
-                    .await
-                {
-                    Ok(point_value) => match point_value.value {
-                        Some(v) if !v.is_nan() => Some(v),
-                        _ => None,
-                    },
-                    Err(e) => {
-                        tracing::debug!(
-                            "Failed to sample {} at ({}, {}): {}",
-                            param_name,
-                            lon,
-                            lat,
-                            e
-                        );
-                        None
-                    }
-                };
-
-                values.push(value);
-            }
-
-            // Add the range to this coverage
-            let shape = vec![traj_coords.len()];
-            let axis_names = vec!["composite".to_string()];
-
-            if let Some(ref mut ranges) = coverage.ranges {
-                ranges.insert(
-                    param_name.clone(),
-                    edr_protocol::coverage_json::NdArray::with_missing(values, shape, axis_names),
+        if let Some(ref mut coverage_ranges) = coverage.ranges {
+            for (param_name, values) in traj_ranges {
+                coverage_ranges.insert(
+                    param_name,
+                    edr_protocol::coverage_json::NdArray::with_missing(
+                        values,
+                        vec![traj_coords.len()],
+                        vec!["composite".to_string()],
+                    ),
                 );
             }
         }
-
         coverages.push(coverage);
     }
 
@@ -1031,8 +1076,195 @@ fn error_response(status: StatusCode, exc: ExceptionResponse) -> Response {
         .unwrap()
 }
 
+/// A `corridor-width` / `corridor-height` value: a finite number, positive (or zero when
+/// `zero_allowed`). `NaN` and `inf` parse as f64 and passed the old `v > 0.0` test (`inf`) or
+/// reached the geometry as an unbounded offset.
+pub fn parse_corridor_dimension(name: &str, text: &str, zero_allowed: bool) -> Result<f64, String> {
+    let value: f64 = text
+        .trim()
+        .parse()
+        .map_err(|_| format!("Invalid {name} '{text}'. Expected a number."))?;
+    if !value.is_finite() {
+        return Err(format!(
+            "Invalid {name} '{text}'. Expected a finite number."
+        ));
+    }
+    if value < 0.0 || (value == 0.0 && !zero_allowed) {
+        return Err(if zero_allowed {
+            format!("{name} must be a non-negative number")
+        } else {
+            format!("{name} must be a positive number")
+        });
+    }
+    Ok(value)
+}
+
+/// Whether a corridor of this height can be answered: only a corridor with no vertical extent
+/// (`0`, or the parameter left out) can, because values are sampled at one level per waypoint.
+pub fn corridor_height_is_answerable(corridor_height: f64) -> Result<(), String> {
+    if corridor_height == 0.0 {
+        Ok(())
+    } else {
+        Err(format!(
+            "corridor-height {corridor_height} is not supported: this corridor query samples \
+             one vertical level per waypoint (the z parameter or the Z of a LINESTRINGZ) and \
+             has no vertical extent. Use corridor-height=0."
+        ))
+    }
+}
+
+/// The instant each waypoint is asked at: its own M (Unix seconds) for a LINESTRINGM / ZM,
+/// otherwise the one `datetime` instant for all of them (or none: the newest data).
+pub fn waypoint_request_times(
+    waypoints: &[edr_protocol::TrajectoryWaypoint],
+    has_m: bool,
+    datetime_instant: Option<DateTime<Utc>>,
+) -> Result<Vec<Option<DateTime<Utc>>>, String> {
+    waypoints
+        .iter()
+        .map(|waypoint| {
+            if !has_m {
+                return Ok(datetime_instant);
+            }
+            waypoint
+                .m
+                .and_then(|epoch| Utc.timestamp_opt(epoch, 0).single())
+                .map(Some)
+                .ok_or_else(|| {
+                    "Every waypoint of a LINESTRINGM / LINESTRINGZM needs an M value in Unix \
+                     seconds"
+                        .to_string()
+                })
+        })
+        .collect()
+}
+
+/// The `t` of the corridor's domains when a time was asked for: the instant each waypoint's
+/// value is valid at (the resolved one; where the collection has nothing for a waypoint's M,
+/// the M itself, over a null). One per waypoint with M; the one instant with `datetime`;
+/// `None` when no time was asked for (the caller then uses the valid time of what it read).
+pub fn waypoint_time_labels(
+    resolved: &[Option<DateTime<Utc>>],
+    requested: &[Option<DateTime<Utc>>],
+    has_m: bool,
+) -> Option<Vec<String>> {
+    let label = |i: usize| -> Option<String> {
+        resolved
+            .get(i)
+            .copied()
+            .flatten()
+            .or(requested.get(i).copied().flatten())
+            .map(super::rfc3339_z)
+    };
+    if has_m {
+        (0..resolved.len()).map(label).collect()
+    } else {
+        label(0).map(|t| vec![t])
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    // ---- wave 2: WX-066 / WX-068 / WX-071 / WX-076 / WX-080 for /corridor ----
+
+    #[test]
+    fn corridor_dimensions_must_be_finite_numbers() {
+        assert_eq!(
+            parse_corridor_dimension("corridor-width", " 10 ", false),
+            Ok(10.0)
+        );
+        assert_eq!(
+            parse_corridor_dimension("corridor-height", "0", true),
+            Ok(0.0)
+        );
+        for bad in [
+            "NaN", "nan", "inf", "-inf", "infinity", "1e999", "abc", "", "-1",
+        ] {
+            assert!(
+                parse_corridor_dimension("corridor-width", bad, false).is_err(),
+                "{bad}"
+            );
+            assert!(
+                parse_corridor_dimension("corridor-height", bad, true).is_err(),
+                "{bad}"
+            );
+        }
+        // zero is a width nobody can sample
+        assert!(parse_corridor_dimension("corridor-width", "0", false).is_err());
+    }
+
+    #[test]
+    fn a_corridor_with_a_height_is_refused_not_silently_flattened() {
+        assert!(corridor_height_is_answerable(0.0).is_ok());
+        let why = corridor_height_is_answerable(500.0).unwrap_err();
+        assert!(why.contains("corridor-height"), "{why}");
+    }
+
+    fn at(hour: u32) -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(2026, 12, 26, hour, 0, 0).unwrap()
+    }
+
+    #[test]
+    fn each_waypoint_is_asked_at_its_own_m_or_the_one_datetime() {
+        let line = TrajectoryQuery::parse_coords(&format!(
+            "LINESTRINGM(-100 40 {}, -99 41 {})",
+            at(6).timestamp(),
+            at(9).timestamp()
+        ))
+        .unwrap();
+        assert_eq!(
+            waypoint_request_times(&line.waypoints, true, None),
+            Ok(vec![Some(at(6)), Some(at(9))])
+        );
+        let plain = TrajectoryQuery::parse_coords("LINESTRING(-100 40, -99 41)").unwrap();
+        assert_eq!(
+            waypoint_request_times(&plain.waypoints, false, Some(at(12))),
+            Ok(vec![Some(at(12)), Some(at(12))])
+        );
+        assert_eq!(
+            waypoint_request_times(&plain.waypoints, false, None),
+            Ok(vec![None, None])
+        );
+        // a line said to have M whose waypoints have none
+        assert!(waypoint_request_times(&plain.waypoints, true, None).is_err());
+    }
+
+    #[test]
+    fn the_domain_time_is_the_instant_the_data_is_valid_at() {
+        // datetime 06:20 resolved to the 06:00 step: t says 06:00, once
+        assert_eq!(
+            waypoint_time_labels(
+                &[Some(at(6)), Some(at(6))],
+                &[Some(at(7)), Some(at(7))],
+                false
+            ),
+            Some(vec!["2026-12-26T06:00:00Z".to_string()])
+        );
+        // M per waypoint: one label each; a waypoint with nothing near keeps its own M (over
+        // a null value)
+        assert_eq!(
+            waypoint_time_labels(&[Some(at(6)), None], &[Some(at(6)), Some(at(23))], true),
+            Some(vec![
+                "2026-12-26T06:00:00Z".to_string(),
+                "2026-12-26T23:00:00Z".to_string()
+            ])
+        );
+        // no time asked for: the caller labels with the valid time of what it read
+        assert_eq!(
+            waypoint_time_labels(&[None, None], &[None, None], false),
+            None
+        );
+    }
+
+    #[test]
+    fn each_waypoint_of_a_linestringz_corridor_has_its_own_level() {
+        let line = TrajectoryQuery::parse_coords("LINESTRINGZ(-100 40 850, -99 41 500)").unwrap();
+        assert_eq!(
+            crate::handlers::trajectory::waypoint_levels(&line.waypoints, true, None),
+            vec![Some(850.0), Some(500.0)]
+        );
+    }
+
     use super::*;
 
     #[test]
