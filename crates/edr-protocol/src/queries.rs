@@ -72,18 +72,21 @@ impl PositionQuery {
     /// Returns ParsedCoords to handle both single and multi-point cases.
     pub fn parse_coords_multi(coords: &str) -> Result<ParsedCoords, CoordinateParseError> {
         let coords = coords.trim();
-        let upper = coords.to_uppercase();
 
-        // Try WKT MULTIPOINT format first
-        if upper.starts_with("MULTIPOINT") {
-            let points = Self::parse_wkt_multipoint(coords)?;
-            return Ok(ParsedCoords::Multi(points));
-        }
-
-        // Try WKT POINT format
-        if upper.starts_with("POINT") {
-            let (lon, lat) = Self::parse_wkt_point(coords)?;
-            return Ok(ParsedCoords::Single(lon, lat));
+        // WKT: POINT or MULTIPOINT, the whole input (see `split_wkt`)
+        if coords.starts_with(|c: char| c.is_ascii_alphabetic()) {
+            let wkt = split_wkt(coords)?;
+            return match wkt.name.as_str() {
+                "POINT" => {
+                    let (lon, lat) = parse_lon_lat(wkt.body)?;
+                    Ok(ParsedCoords::Single(lon, lat))
+                }
+                "MULTIPOINT" => Ok(ParsedCoords::Multi(Self::parse_wkt_multipoint(wkt.body)?)),
+                _ => Err(CoordinateParseError::InvalidWkt(
+                    "Expected POINT(lon lat), MULTIPOINT((lon1 lat1),(lon2 lat2)), or lon,lat format"
+                        .to_string(),
+                )),
+            };
         }
 
         // Try simple lon,lat format
@@ -108,8 +111,14 @@ impl PositionQuery {
         let coords = coords.trim();
 
         // Try WKT POINT format
-        if coords.to_uppercase().starts_with("POINT") {
-            return Self::parse_wkt_point(coords);
+        if coords.starts_with(|c: char| c.is_ascii_alphabetic()) {
+            let wkt = split_wkt(coords)?;
+            if wkt.name != "POINT" {
+                return Err(CoordinateParseError::InvalidWkt(
+                    "Expected POINT(lon lat) or lon,lat format".to_string(),
+                ));
+            }
+            return parse_lon_lat(wkt.body);
         }
 
         // Try simple lon,lat format
@@ -122,78 +131,15 @@ impl PositionQuery {
         ))
     }
 
-    /// Parse a WKT MULTIPOINT string.
+    /// Parse the body of a WKT MULTIPOINT (what is inside its outer parentheses).
     ///
-    /// Accepts format: `MULTIPOINT((lon1 lat1),(lon2 lat2),...)`
-    fn parse_wkt_multipoint(wkt: &str) -> Result<Vec<(f64, f64)>, CoordinateParseError> {
-        // Find the outer parentheses
-        let start = wkt.find('(').ok_or_else(|| {
-            CoordinateParseError::InvalidWkt("Missing opening parenthesis".to_string())
-        })?;
-        let end = wkt.rfind(')').ok_or_else(|| {
-            CoordinateParseError::InvalidWkt("Missing closing parenthesis".to_string())
-        })?;
-
-        if end <= start {
-            return Err(CoordinateParseError::InvalidWkt(
-                "Invalid parenthesis order".to_string(),
-            ));
-        }
-
-        let inner = &wkt[start + 1..end].trim();
-
-        // Parse each point - they are enclosed in parentheses and separated by commas
-        // Format: (lon1 lat1),(lon2 lat2)
-        let mut points = Vec::new();
-        let mut depth = 0;
-        let mut current_point = String::new();
-
-        for ch in inner.chars() {
-            match ch {
-                '(' => {
-                    depth += 1;
-                    if depth > 1 {
-                        current_point.push(ch);
-                    }
-                }
-                ')' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        // End of a point
-                        let coords = current_point.trim();
-                        if !coords.is_empty() {
-                            let parts: Vec<&str> = coords.split_whitespace().collect();
-                            if parts.len() != 2 {
-                                return Err(CoordinateParseError::InvalidWkt(format!(
-                                    "Expected 'lon lat' format, got '{}'",
-                                    coords
-                                )));
-                            }
-                            let lon: f64 = parts[0].parse().map_err(|_| {
-                                CoordinateParseError::InvalidCoordinate(parts[0].to_string())
-                            })?;
-                            let lat: f64 = parts[1].parse().map_err(|_| {
-                                CoordinateParseError::InvalidCoordinate(parts[1].to_string())
-                            })?;
-                            let (norm_lon, norm_lat) =
-                                Self::validate_and_normalize_coordinates(lon, lat)?;
-                            points.push((norm_lon, norm_lat));
-                        }
-                        current_point.clear();
-                    } else {
-                        current_point.push(ch);
-                    }
-                }
-                ',' if depth == 0 => {
-                    // Skip comma between points
-                }
-                _ => {
-                    if depth > 0 {
-                        current_point.push(ch);
-                    }
-                }
-            }
-        }
+    /// Both spellings of the Simple Features grammar: `(lon1 lat1),(lon2 lat2)` and
+    /// `lon1 lat1, lon2 lat2`.
+    fn parse_wkt_multipoint(body: &str) -> Result<Vec<(f64, f64)>, CoordinateParseError> {
+        let points = split_top_level(body)
+            .into_iter()
+            .map(|item| parse_lon_lat(unwrap_parens(item).unwrap_or(item)))
+            .collect::<Result<Vec<_>, _>>()?;
 
         if points.is_empty() {
             return Err(CoordinateParseError::InvalidWkt(
@@ -202,44 +148,6 @@ impl PositionQuery {
         }
 
         Ok(points)
-    }
-
-    fn parse_wkt_point(wkt: &str) -> Result<(f64, f64), CoordinateParseError> {
-        // Find the parentheses
-        let start = wkt.find('(').ok_or_else(|| {
-            CoordinateParseError::InvalidWkt("Missing opening parenthesis".to_string())
-        })?;
-        let end = wkt.find(')').ok_or_else(|| {
-            CoordinateParseError::InvalidWkt("Missing closing parenthesis".to_string())
-        })?;
-
-        if end <= start {
-            return Err(CoordinateParseError::InvalidWkt(
-                "Invalid parenthesis order".to_string(),
-            ));
-        }
-
-        let coords_str = &wkt[start + 1..end].trim();
-
-        // Split by space
-        let parts: Vec<&str> = coords_str.split_whitespace().collect();
-        if parts.len() != 2 {
-            return Err(CoordinateParseError::InvalidWkt(format!(
-                "Expected 2 coordinates, got {}",
-                parts.len()
-            )));
-        }
-
-        let lon: f64 = parts[0]
-            .parse()
-            .map_err(|_| CoordinateParseError::InvalidCoordinate(parts[0].to_string()))?;
-
-        let lat: f64 = parts[1]
-            .parse()
-            .map_err(|_| CoordinateParseError::InvalidCoordinate(parts[1].to_string()))?;
-
-        // Validate and normalize coordinates
-        Self::validate_and_normalize_coordinates(lon, lat)
     }
 
     fn parse_simple_coords(coords: &str) -> Result<(f64, f64), CoordinateParseError> {
@@ -492,6 +400,128 @@ fn parse_finite(s: &str) -> Result<f64, CoordinateParseError> {
         Ok(v) if v.is_finite() => Ok(v),
         _ => Err(CoordinateParseError::InvalidCoordinate(s.to_string())),
     }
+}
+
+/// A WKT geometry taken apart: its keyword with the dimension tag attached, upper case
+/// (`POINT`, `LINESTRINGZM`, `MULTIPOLYGON`), and what is inside its outer parentheses.
+struct WktGeometry<'a> {
+    name: String,
+    body: &'a str,
+}
+
+/// Split a WKT geometry into keyword and body, checking the shape of the whole input:
+/// `keyword [Z|M|ZM] ( ... )` and nothing else.
+///
+/// - the keyword is letters only; the dimension tag may be attached (`LINESTRINGZ`) or follow
+///   after a space (`LINESTRING Z`, the ISO / Simple Features spelling);
+/// - the parentheses are balanced and the outer pair closes at the END of the input.
+///
+/// The parsers used to look for the first `(` and some `)` and to test the keyword with
+/// `starts_with`, so `POINT(1 2) DROP TABLE`, `POINTLESS(1 2)`, `MULTIPOINT((1 2)))`,
+/// `LINESTRINGFOO(..)` and `POLYGONAL((..))` were all accepted. The caller matches `name`
+/// exactly.
+fn split_wkt(input: &str) -> Result<WktGeometry<'_>, CoordinateParseError> {
+    let invalid = |message: &str| CoordinateParseError::InvalidWkt(message.to_string());
+    let input = input.trim();
+    let open = input
+        .find('(')
+        .ok_or_else(|| invalid("Missing opening parenthesis"))?;
+
+    let words: Vec<&str> = input[..open].split_whitespace().collect();
+    let letters_only = words
+        .iter()
+        .all(|word| word.chars().all(|c| c.is_ascii_alphabetic()));
+    let tag_ok = match words.as_slice() {
+        [_] => true,
+        [_, tag] => matches!(tag.to_ascii_uppercase().as_str(), "Z" | "M" | "ZM"),
+        _ => false,
+    };
+    if !letters_only || !tag_ok {
+        return Err(invalid("Expected a WKT geometry: KEYWORD(coordinates)"));
+    }
+
+    let mut depth = 0usize;
+    let mut close = None;
+    for (offset, ch) in input[open..].char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1; // the first character is '(' so depth >= 1 here
+                if depth == 0 {
+                    close = Some(open + offset);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let close = close.ok_or_else(|| invalid("Unbalanced parentheses"))?;
+    if !input[close + 1..].trim().is_empty() {
+        return Err(invalid("Unexpected text after the closing parenthesis"));
+    }
+
+    Ok(WktGeometry {
+        name: words.concat().to_ascii_uppercase(),
+        body: &input[open + 1..close],
+    })
+}
+
+/// The comma-separated items of a WKT body, not splitting inside parentheses. The body comes
+/// from [`split_wkt`], so its parentheses are balanced.
+fn split_top_level(body: &str) -> Vec<&str> {
+    let mut items = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0;
+    for (i, ch) in body.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                items.push(body[start..i].trim());
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    items.push(body[start..].trim());
+    items
+}
+
+/// What is inside `item` when the whole of it is one parenthesised group: `(a b)` gives `a b`,
+/// `(a),(b)` and `a b` give `None`.
+fn unwrap_parens(item: &str) -> Option<&str> {
+    let item = item.trim();
+    let inner = item.strip_prefix('(')?.strip_suffix(')')?;
+    // the first '(' must be closed by the last ')', not earlier
+    let mut depth = 1usize;
+    for ch in inner.chars() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return None;
+                }
+            }
+            _ => {}
+        }
+    }
+    Some(inner.trim())
+}
+
+/// One `lon lat` position, validated and with the longitude normalised to -180..180.
+fn parse_lon_lat(position: &str) -> Result<(f64, f64), CoordinateParseError> {
+    let parts: Vec<&str> = position.split_whitespace().collect();
+    if parts.len() != 2 {
+        return Err(CoordinateParseError::InvalidWkt(format!(
+            "Expected 'lon lat', got '{}'",
+            position.trim()
+        )));
+    }
+    PositionQuery::validate_and_normalize_coordinates(
+        parse_finite(parts[0])?,
+        parse_finite(parts[1])?,
+    )
 }
 
 /// What a `z` parameter asks for.
@@ -840,55 +870,47 @@ impl AreaQuery {
     ///
     /// Returns ParsedPolygons to handle both cases.
     pub fn parse_polygon_multi(coords: &str) -> Result<ParsedPolygons, CoordinateParseError> {
-        let coords = coords.trim();
-        let upper = coords.to_uppercase();
-
-        if upper.starts_with("MULTIPOLYGON") {
-            let polygons = Self::parse_wkt_multipolygon(coords)?;
-            return Ok(ParsedPolygons::Multi(polygons));
+        let wkt = split_wkt(coords)?;
+        match wkt.name.as_str() {
+            "POLYGON" => Ok(ParsedPolygons::Single(Self::parse_polygon_body(wkt.body)?)),
+            "MULTIPOLYGON" => Ok(ParsedPolygons::Multi(Self::parse_wkt_multipolygon(
+                wkt.body,
+            )?)),
+            _ => Err(CoordinateParseError::InvalidWkt(
+                "Expected POLYGON or MULTIPOLYGON format".to_string(),
+            )),
         }
-
-        if upper.starts_with("POLYGON") {
-            let polygon = Self::parse_polygon(coords)?;
-            return Ok(ParsedPolygons::Single(polygon));
-        }
-
-        Err(CoordinateParseError::InvalidWkt(
-            "Expected POLYGON or MULTIPOLYGON format".to_string(),
-        ))
     }
 
     /// Parse a WKT POLYGON string.
     ///
     /// Accepts format: `POLYGON((lon1 lat1, lon2 lat2, lon3 lat3, lon1 lat1))`
     pub fn parse_polygon(coords: &str) -> Result<Vec<(f64, f64)>, CoordinateParseError> {
-        let coords = coords.trim();
-        let upper = coords.to_uppercase();
-
-        if !upper.starts_with("POLYGON") {
+        let wkt = split_wkt(coords)?;
+        if wkt.name != "POLYGON" {
             return Err(CoordinateParseError::InvalidWkt(
                 "Expected POLYGON format".to_string(),
             ));
         }
+        Self::parse_polygon_body(wkt.body)
+    }
 
-        // Find the outer parentheses
-        let start = coords.find("((").ok_or_else(|| {
-            CoordinateParseError::InvalidWkt("Missing opening parentheses".to_string())
-        })?;
-        let end = coords.rfind("))").ok_or_else(|| {
-            CoordinateParseError::InvalidWkt("Missing closing parentheses".to_string())
-        })?;
-
-        if end <= start {
+    /// Parse the body of a POLYGON: `(ring)`. A polygon with interior rings (holes) is valid
+    /// WKT but not supported: it is refused, not answered as if the holes were not there.
+    fn parse_polygon_body(body: &str) -> Result<Vec<(f64, f64)>, CoordinateParseError> {
+        let rings = split_top_level(body);
+        if rings.len() > 1 {
             return Err(CoordinateParseError::InvalidWkt(
-                "Invalid parenthesis order".to_string(),
+                "Polygons with interior rings (holes) are not supported".to_string(),
             ));
         }
-
-        // Extract the coordinate string (inside the double parens)
-        let coords_str = &coords[start + 2..end].trim();
-
-        Self::parse_ring(coords_str)
+        let ring = unwrap_parens(rings[0]).ok_or_else(|| {
+            CoordinateParseError::InvalidWkt(
+                "Expected POLYGON((lon lat, lon lat, ...)): the ring needs its own parentheses"
+                    .to_string(),
+            )
+        })?;
+        Self::parse_ring(ring)
     }
 
     /// Parse a single polygon ring from coordinate string.
@@ -897,6 +919,12 @@ impl AreaQuery {
     /// polygons. Coordinates in the range [-360, 360] are accepted without normalization
     /// to preserve the geometric relationship between adjacent vertices.
     fn parse_ring(coords_str: &str) -> Result<Vec<(f64, f64)>, CoordinateParseError> {
+        if coords_str.contains(['(', ')']) {
+            return Err(CoordinateParseError::InvalidWkt(
+                "Unexpected parenthesis inside a polygon ring".to_string(),
+            ));
+        }
+
         // Split by comma to get individual coordinate pairs
         let points: Result<Vec<(f64, f64)>, _> = coords_str
             .split(',')
@@ -931,69 +959,31 @@ impl AreaQuery {
             ));
         }
 
-        Ok(points)
-    }
-
-    /// Parse a WKT MULTIPOLYGON string.
-    ///
-    /// Accepts format: `MULTIPOLYGON(((ring1)),((ring2)))`
-    fn parse_wkt_multipolygon(coords: &str) -> Result<Vec<Vec<(f64, f64)>>, CoordinateParseError> {
-        // Find content after MULTIPOLYGON
-        let start = coords.find('(').ok_or_else(|| {
-            CoordinateParseError::InvalidWkt("Missing opening parenthesis".to_string())
-        })?;
-        let end = coords.rfind(')').ok_or_else(|| {
-            CoordinateParseError::InvalidWkt("Missing closing parenthesis".to_string())
-        })?;
-
-        if end <= start {
+        // A ring is closed: its last position repeats its first (OGC 06-103r4). An open ring
+        // was accepted and closed implicitly by the point-in-polygon test, which hides a
+        // truncated or mis-pasted coordinate list.
+        if points.first() != points.last() {
             return Err(CoordinateParseError::InvalidWkt(
-                "Invalid parenthesis order".to_string(),
+                "Polygon ring is not closed: the last position must repeat the first".to_string(),
             ));
         }
 
-        let inner = &coords[start + 1..end];
+        Ok(points)
+    }
 
-        // Parse each polygon - they are enclosed in double parentheses
-        // Format: ((ring1)),((ring2))
-        let mut polygons = Vec::new();
-        let mut depth = 0;
-        let mut current_polygon = String::new();
-
-        for ch in inner.chars() {
-            match ch {
-                '(' => {
-                    depth += 1;
-                    if depth > 1 {
-                        current_polygon.push(ch);
-                    }
-                }
-                ')' => {
-                    depth -= 1;
-                    if depth == 1 {
-                        // End of a polygon's ring
-                        let ring_str = current_polygon.trim();
-                        if !ring_str.is_empty() {
-                            // Remove extra parentheses if present
-                            let ring_str = ring_str.trim_start_matches('(').trim_end_matches(')');
-                            let ring = Self::parse_ring(ring_str)?;
-                            polygons.push(ring);
-                        }
-                        current_polygon.clear();
-                    } else if depth > 1 {
-                        current_polygon.push(ch);
-                    }
-                }
-                ',' if depth <= 1 => {
-                    // Skip comma between polygons
-                }
-                _ => {
-                    if depth > 1 {
-                        current_polygon.push(ch);
-                    }
-                }
-            }
-        }
+    /// Parse the body of a WKT MULTIPOLYGON: `((ring1)),((ring2))`.
+    fn parse_wkt_multipolygon(body: &str) -> Result<Vec<Vec<(f64, f64)>>, CoordinateParseError> {
+        let polygons = split_top_level(body)
+            .into_iter()
+            .map(|polygon| {
+                let polygon_body = unwrap_parens(polygon).ok_or_else(|| {
+                    CoordinateParseError::InvalidWkt(
+                        "Expected MULTIPOLYGON(((lon lat, ...)),((lon lat, ...)))".to_string(),
+                    )
+                })?;
+                Self::parse_polygon_body(polygon_body)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
 
         if polygons.is_empty() {
             return Err(CoordinateParseError::InvalidWkt(
@@ -1475,24 +1465,17 @@ impl TrajectoryQuery {
     /// - MULTILINESTRING((lon lat, ...),(lon lat, ...))
     /// - And MULTI variants of Z, M, ZM
     pub fn parse_coords(coords: &str) -> Result<ParsedTrajectory, CoordinateParseError> {
-        let coords = coords.trim();
-        let upper = coords.to_uppercase();
+        let wkt = split_wkt(coords)?;
 
         // Determine the type and whether it's a MULTI variant
-        let (line_type, is_multi) = Self::detect_linestring_type(&upper)?;
+        let (line_type, is_multi) = Self::detect_linestring_type(&wkt.name)?;
 
         // Parse based on whether it's MULTI or single
         let waypoints = if is_multi {
-            Self::parse_multi_linestring(coords, line_type)?
+            Self::parse_multi_linestring(wkt.body, line_type)?
         } else {
-            Self::parse_single_linestring(coords, line_type)?
+            Self::parse_line(wkt.body, line_type)?
         };
-
-        if waypoints.is_empty() {
-            return Err(CoordinateParseError::InvalidWkt(
-                "LINESTRING must contain at least one waypoint".to_string(),
-            ));
-        }
 
         Ok(ParsedTrajectory {
             line_type,
@@ -1501,110 +1484,64 @@ impl TrajectoryQuery {
         })
     }
 
-    /// Detect the LINESTRING type from the WKT string.
-    fn detect_linestring_type(upper: &str) -> Result<(LineStringType, bool), CoordinateParseError> {
+    /// The LINESTRING type named by a WKT keyword (upper case, dimension tag attached, as
+    /// [`split_wkt`] returns it). An exact match: `LINESTRINGFOO` is not a LINESTRING.
+    fn detect_linestring_type(name: &str) -> Result<(LineStringType, bool), CoordinateParseError> {
         // Check for MULTI variants first (they contain the non-MULTI type name)
-        let is_multi = upper.starts_with("MULTI");
-        let check_str = if is_multi { &upper[5..] } else { upper };
+        let (is_multi, single) = match name.strip_prefix("MULTI") {
+            Some(rest) => (true, rest),
+            None => (false, name),
+        };
 
-        let line_type = if check_str.starts_with("LINESTRINGZM") {
-            LineStringType::LineStringZM
-        } else if check_str.starts_with("LINESTRINGZ") {
-            LineStringType::LineStringZ
-        } else if check_str.starts_with("LINESTRINGM") {
-            LineStringType::LineStringM
-        } else if check_str.starts_with("LINESTRING") {
-            LineStringType::LineString
-        } else {
-            return Err(CoordinateParseError::InvalidWkt(
-                "Expected LINESTRING, LINESTRINGZ, LINESTRINGM, LINESTRINGZM, or MULTI* variant"
-                    .to_string(),
-            ));
+        let line_type = match single {
+            "LINESTRINGZM" => LineStringType::LineStringZM,
+            "LINESTRINGZ" => LineStringType::LineStringZ,
+            "LINESTRINGM" => LineStringType::LineStringM,
+            "LINESTRING" => LineStringType::LineString,
+            _ => {
+                return Err(CoordinateParseError::InvalidWkt(
+                    "Expected LINESTRING, LINESTRINGZ, LINESTRINGM, LINESTRINGZM, or MULTI* variant"
+                        .to_string(),
+                ));
+            }
         };
 
         Ok((line_type, is_multi))
     }
 
-    /// Parse a single LINESTRING.
-    fn parse_single_linestring(
-        coords: &str,
+    /// Parse the positions of one line: `lon lat, lon lat, ...`. A line has at least two.
+    fn parse_line(
+        positions: &str,
         line_type: LineStringType,
     ) -> Result<Vec<TrajectoryWaypoint>, CoordinateParseError> {
-        // Find the parentheses
-        let start = coords.find('(').ok_or_else(|| {
-            CoordinateParseError::InvalidWkt("Missing opening parenthesis".to_string())
-        })?;
-        let end = coords.rfind(')').ok_or_else(|| {
-            CoordinateParseError::InvalidWkt("Missing closing parenthesis".to_string())
-        })?;
-
-        if end <= start {
+        if positions.contains(['(', ')']) {
             return Err(CoordinateParseError::InvalidWkt(
-                "Invalid parenthesis order".to_string(),
+                "Unexpected parenthesis inside a LINESTRING".to_string(),
             ));
         }
-
-        let coords_str = &coords[start + 1..end].trim();
-        Self::parse_waypoints(coords_str, line_type)
+        let waypoints = Self::parse_waypoints(positions, line_type)?;
+        if waypoints.len() < 2 {
+            return Err(CoordinateParseError::InvalidWkt(
+                "A LINESTRING needs at least two positions".to_string(),
+            ));
+        }
+        Ok(waypoints)
     }
 
-    /// Parse a MULTILINESTRING into waypoints (concatenates all segments).
+    /// Parse the body of a MULTILINESTRING, `(line),(line)`, into waypoints (concatenates all
+    /// segments).
     fn parse_multi_linestring(
-        coords: &str,
+        body: &str,
         line_type: LineStringType,
     ) -> Result<Vec<TrajectoryWaypoint>, CoordinateParseError> {
-        // Find content after MULTI*LINESTRING*
-        let start = coords.find('(').ok_or_else(|| {
-            CoordinateParseError::InvalidWkt("Missing opening parenthesis".to_string())
-        })?;
-        let end = coords.rfind(')').ok_or_else(|| {
-            CoordinateParseError::InvalidWkt("Missing closing parenthesis".to_string())
-        })?;
-
-        if end <= start {
-            return Err(CoordinateParseError::InvalidWkt(
-                "Invalid parenthesis order".to_string(),
-            ));
-        }
-
-        let inner = &coords[start + 1..end];
-
-        // Parse each linestring segment
         let mut all_waypoints = Vec::new();
-        let mut depth = 0;
-        let mut current_segment = String::new();
-
-        for ch in inner.chars() {
-            match ch {
-                '(' => {
-                    depth += 1;
-                    if depth > 1 {
-                        current_segment.push(ch);
-                    }
-                }
-                ')' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        // End of a segment
-                        let segment_str = current_segment.trim();
-                        if !segment_str.is_empty() {
-                            let waypoints = Self::parse_waypoints(segment_str, line_type)?;
-                            all_waypoints.extend(waypoints);
-                        }
-                        current_segment.clear();
-                    } else if depth > 0 {
-                        current_segment.push(ch);
-                    }
-                }
-                ',' if depth == 0 => {
-                    // Skip comma between segments
-                }
-                _ => {
-                    if depth > 0 {
-                        current_segment.push(ch);
-                    }
-                }
-            }
+        for segment in split_top_level(body) {
+            let positions = unwrap_parens(segment).ok_or_else(|| {
+                CoordinateParseError::InvalidWkt(
+                    "Expected MULTILINESTRING((lon lat, ...),(lon lat, ...))".to_string(),
+                )
+            })?;
+            all_waypoints.extend(Self::parse_line(positions, line_type)?);
         }
 
         if all_waypoints.is_empty() {

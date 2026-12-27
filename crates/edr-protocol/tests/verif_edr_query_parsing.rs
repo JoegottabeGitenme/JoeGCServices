@@ -523,11 +523,24 @@ fn f_edr_12_wkt_acceptance_matches_the_grammar() {
             wrong.push(format!("{wkt:?}: parsed={ok}, should parse={should_parse}"));
         }
     };
-    // valid: polygon with an interior ring
+    // A polygon with an interior ring is valid WKT, but holes are not supported by the area
+    // query (`AreaQuery` holds one ring). WX-079: it is refused with a 400 naming the reason
+    // (EDR A.43 statement C: unsupported WKT SHOULD be a 400), instead of being answered as if
+    // the hole were not there, which is what accepting it without honouring it would do. The
+    // audit listed it as "should parse"; supporting holes is a feature, not this fix.
     poly(
         "POLYGON((0 0,10 0,10 10,0 10,0 0),(2 2,3 2,3 3,2 3,2 2))",
+        false,
+    );
+    poly("POLYGON((0 0,10 0,10 10,0 10,0 0))", true);
+    poly("POLYGON ((0 0,10 0,10 10,0 10,0 0))", true);
+    poly(
+        "MULTIPOLYGON(((0 0,10 0,10 10,0 10,0 0)),((20 0,30 0,30 10,20 10,20 0)))",
         true,
     );
+    poly("POLYGON((0 0,10 0,10 10,0 10,0 0)) x", false);
+    poly("POLYGON(0 0,10 0,10 10,0 10,0 0)", false);
+    poly("MULTIPOLYGON((0 0,10 0,10 10,0 10,0 0))", false);
     poly("POLYGONAL((0 0,10 0,10 10,0 10,0 0))", false);
 
     assert!(wrong.is_empty(), "\n  {}", wrong.join("\n  "));
