@@ -74,6 +74,7 @@ VALID_LEVEL_TYPES = {
     "high_cloud_layer",
     "cloud_layer",  # Generic cloud layer
     "cloud_base",  # Cloud base height
+    "cloud_ceiling",  # Ceiling: lowest broken/overcast layer (GRIB2 level type 215)
     "cloud_top",
     "top_of_atmosphere",
     "depth_below_surface",

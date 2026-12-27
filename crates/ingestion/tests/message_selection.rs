@@ -222,6 +222,49 @@ fn gfs_stratospheric_temperature_is_not_masked_by_the_surface_range() {
     );
 }
 
+/// WX-110. The NBM names that are not wgrib2 names (APCP01/APCP06/POP01/POP06 share GRIB2
+/// code 0/1/8) each get their own real message: the amount by its window, the probability of
+/// precipitation by its probability template, in file order and reversed.
+#[test]
+fn nbm_synthetic_names_are_filled_from_their_own_messages() {
+    let msgs = messages("nbm_co_20261226_00z_f006_sel.grib2");
+    let want = pairs(&[
+        ("APCP01", "surface:5-6 hour acc fcst:"),
+        ("APCP06", "surface:0-6 hour acc fcst:"),
+        ("POP01", "surface:5-6 hour acc fcst:prob >0.254"),
+        ("POP06", "surface:0-6 hour acc fcst:prob >0.254"),
+        // NBM publishes total cloud cover at the surface level, not "entire atmosphere"
+        ("TCDC", "surface:6 hour fcst:"),
+        ("TMP", "2 m above ground:6 hour fcst:"),
+        // TSTM 5-6 h is in the file, but PTSTM12 is the 12 h window: nothing is stored
+    ]);
+    assert_eq!(stored("nbm-conus", concat(&msgs)), want);
+    let reversed: Vec<Bytes> = msgs.iter().rev().cloned().collect();
+    assert_eq!(stored("nbm-conus", concat(&reversed)), want);
+}
+
+/// WX-110. Ice accumulation is FICEAC (0/1/228) and the snow level SNOWLVL (NCEP local
+/// 0/19/236) at "0 m above mean sea level" in the real file; both were configured under
+/// codes that occur nowhere in it.
+#[test]
+fn nbm_ice_accumulation_and_snow_level_match_the_real_messages() {
+    let got = stored(
+        "nbm-conus",
+        concat(&messages("nbm_co_20261226_00z_f006_more.grib2")),
+    );
+    assert!(
+        got.contains(&(
+            "FZRA06".to_string(),
+            "surface:0-6 hour acc fcst:".to_string()
+        )),
+        "{got:?}"
+    );
+    assert!(
+        got.contains(&("SNOLEV".to_string(), "surface:6 hour fcst:".to_string())),
+        "{got:?}"
+    );
+}
+
 /// GFS 10 m wind keeps its own level name (WX-107) on a real message.
 #[test]
 fn gfs_ten_metre_wind_is_stored_at_ten_metres() {

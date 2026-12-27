@@ -140,7 +140,7 @@ parameters:
     grib2:
       discipline: 0
       category: 0
-      number: 4
+      number: 4 # FOSINDX per WMO Code Table 4.2-2-4 (2 is the Haines index); not checked on a real message
     downsample: max
     levels:
       - type: height_above_ground
@@ -242,6 +242,7 @@ parameters:
 
   # Quantitative Precipitation Forecast (1-hour)
   - name: APCP01
+    idx_name: APCP # .idx / wgrib2 name; the window is in time_range
     description: "1-Hour Precipitation"
     grib2:
       discipline: 0
@@ -262,6 +263,7 @@ parameters:
 
   # Quantitative Precipitation Forecast (6-hour)
   - name: APCP06
+    idx_name: APCP # .idx / wgrib2 name; the window is in time_range
     description: "6-Hour Precipitation"
     grib2:
       discipline: 0
@@ -282,11 +284,13 @@ parameters:
 
   # Probability of Precipitation (1-hour)
   - name: POP01
+    idx_name: APCP # NBM encodes PoP as APCP (0/1/8) with a probability template (4.9)
+    product_kind: { type: probability, above: 0.254 } # percent chance of > 0.254 mm (0.01 in)
     description: "1-Hour Probability of Precipitation"
     grib2:
       discipline: 0
       category: 1
-      number: 2
+      number: 8
     downsample: mean
     time_range:
       type: accumulation
@@ -300,11 +304,13 @@ parameters:
 
   # Probability of Precipitation (6-hour)
   - name: POP06
+    idx_name: APCP # NBM encodes PoP as APCP (0/1/8) with a probability template (4.9)
+    product_kind: { type: probability, above: 0.254 } # percent chance of > 0.254 mm (0.01 in)
     description: "6-Hour Probability of Precipitation"
     grib2:
       discipline: 0
       category: 1
-      number: 2
+      number: 8
     downsample: mean
     time_range:
       type: accumulation
@@ -318,11 +324,13 @@ parameters:
 
   # Probability of Precipitation (12-hour)
   - name: POP12
+    idx_name: APCP # NBM encodes PoP as APCP (0/1/8) with a probability template (4.9)
+    product_kind: { type: probability, above: 0.254 } # percent chance of > 0.254 mm (0.01 in)
     description: "12-Hour Probability of Precipitation"
     grib2:
       discipline: 0
       category: 1
-      number: 2
+      number: 8
     downsample: mean
     time_range:
       type: accumulation
@@ -416,9 +424,9 @@ parameters:
       number: 13
     downsample: min
     levels:
-      - type: cloud_base
-        level_code: 2
-        display: "cloud base"
+      - type: cloud_ceiling
+        level_code: 215
+        display: "cloud ceiling"
     units: m
     display_units: ft
     conversion: m_to_ft
@@ -433,19 +441,20 @@ parameters:
       number: 1
     downsample: mean
     levels:
-      - type: entire_atmosphere
-        level_code: 200
-        display: "entire atmosphere"
+      - type: surface
+        level_code: 1
+        display: "surface"
     units: "%"
     valid_range: [0, 100]
 
   # Cloud Base Height (lowest cloud layer, any coverage)
   - name: HCB
+    idx_name: CEIL # NBM publishes the lowest cloud base as CEIL at level "cloud base"
     description: "Cloud Base Height"
     grib2:
       discipline: 0
       category: 6
-      number: 11
+      number: 13
     downsample: min
     levels:
       - type: cloud_base
@@ -478,6 +487,7 @@ parameters:
 
   # Snow Accumulation (6-hour)
   - name: ASNOW06
+    idx_name: ASNOW
     description: "6-Hour Snow Accumulation"
     grib2:
       discipline: 0
@@ -498,11 +508,12 @@ parameters:
 
   # Ice Accumulation (6-hour)
   - name: FZRA06
+    idx_name: FICEAC # Flat Ice Accumulation (FRAM), NCEP local 0/1/228
     description: "6-Hour Ice Accumulation"
     grib2:
       discipline: 0
       category: 1
-      number: 66
+      number: 228
     downsample: mean
     time_range:
       type: accumulation
@@ -511,10 +522,9 @@ parameters:
       - type: surface
         level_code: 1
         display: "surface"
-    units: m
-    display_units: in
-    conversion: m_to_in
-    valid_range: [0, 0.5]
+    units: kg/m^2 # mm of flat ice; the real field peaks at 0.418 and its probability thresholds are 0.254 ... 25.4
+    display_units: mm
+    valid_range: [0, 200]
 
   # Probability of Snow (6-hour)
   - name: PSNOW06
@@ -554,16 +564,18 @@ parameters:
 
   # Snow Level (elevation where precipitation transitions)
   - name: SNOLEV
+    idx_name: SNOWLVL # NCEP local 0/19/236 at "0 m above mean sea level" (verified on a real message)
     description: "Snow Level"
     grib2:
       discipline: 0
-      category: 1
-      number: 33
+      category: 19
+      number: 236
     downsample: mean
     levels:
-      - type: surface
-        level_code: 1
-        display: "surface"
+      - type: height_above_msl
+        level_code: 102
+        value: 0
+        display: "surface" # catalog level name (layers + EDR surface collection); the GRIB level is 0 m above MSL
     units: m
     display_units: ft
     conversion: m_to_ft
@@ -579,7 +591,7 @@ parameters:
     grib2:
       discipline: 2 # Land surface
       category: 4 # Fire weather
-      number: 2
+      number: 4 # FOSINDX per WMO Code Table 4.2-2-4 (2 is the Haines index); not checked on a real message
     downsample: max
     levels:
       - type: surface
@@ -659,6 +671,7 @@ parameters:
 
   # Probability of Thunderstorms (12-hour)
   - name: PTSTM12
+    idx_name: TSTM
     description: "12-Hour Probability of Thunderstorms"
     grib2:
       discipline: 0

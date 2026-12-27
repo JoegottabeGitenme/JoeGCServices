@@ -52,34 +52,77 @@ fn code(v: &serde_yaml::Value, key: &str) -> u8 {
     v.get(key).and_then(|x| x.as_u64()).unwrap_or(0) as u8
 }
 
-/// F-GRIB-03. The ingester turns (discipline, category, number) into ONE name
-/// per model ("first config entry wins"). A parameter whose GRIB2 code is already taken by an
-/// earlier entry of the same model can therefore never be produced by ingestion: its layer
-/// stays empty, and the messages meant for it are stored under the other name.
+/// F-GRIB-03. A message is named by its GRIB2 code, level, product kind and time window
+/// (`IngestionFilter::select`). Two parameters of one model may share a GRIB2 code and a
+/// level (NBM `APCP01` / `APCP06` / `POP06` are all 0/1/8 at the surface) only if their
+/// `time_range` or `product_kind` differs; otherwise the second can never be produced by
+/// ingestion: its layer stays empty and its messages are stored under the first name.
+///
+/// (The audit's version asked the GRIB2 code table for ONE name per code. That is no longer
+/// how messages are named - the table's name is only a label for unconfigured messages - so
+/// the check is now made on what distinguishes the parameters.)
 #[test]
 fn finding_configured_parameters_shadowed_by_another_with_the_same_grib2_code() {
     set_config_dir();
     let mut bad = Vec::new();
+    let mut shared = 0;
     for (model, yaml) in grib_models() {
-        let tables = build_tables_for_model(&model);
-        for param in yaml["parameters"].as_sequence().unwrap() {
-            let (Some(name), Some(g)) = (param["name"].as_str(), param.get("grib2")) else {
-                continue;
-            };
-            let (d, c, n) = (
-                code(g, "discipline"),
-                code(g, "category"),
-                code(g, "number"),
-            );
-            let got = tables.get_parameter_name(d, c, n);
-            if got != name {
-                bad.push(format!(
-                    "{model}: '{name}' is configured as GRIB2 {d}/{c}/{n}, but the ingester \
-                     names every {d}/{c}/{n} message '{got}'"
-                ));
+        build_filter_for_model(&model).unwrap();
+        let params: Vec<&serde_yaml::Value> = yaml["parameters"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .filter(|p| p.get("grib2").is_some() && p["name"].as_str().is_some())
+            .collect();
+        let level_codes = |p: &serde_yaml::Value| -> Vec<(u64, Option<u64>)> {
+            p.get("levels")
+                .and_then(|l| l.as_sequence())
+                .map(|ls| {
+                    ls.iter()
+                        .filter_map(|l| {
+                            Some((
+                                l.get("level_code")?.as_u64()?,
+                                l.get("value").and_then(|v| v.as_u64()),
+                            ))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        for (i, a) in params.iter().enumerate() {
+            for b in &params[i + 1..] {
+                let (an, bn) = (a["name"].as_str().unwrap(), b["name"].as_str().unwrap());
+                if an == bn {
+                    continue;
+                }
+                let (ga, gb) = (&a["grib2"], &b["grib2"]);
+                let same_code = ["discipline", "category", "number"]
+                    .iter()
+                    .all(|k| code(ga, k) == code(gb, k));
+                if !same_code {
+                    continue;
+                }
+                let (la, lb) = (level_codes(a), level_codes(b));
+                let same_level = la.iter().any(|(ca, va)| {
+                    lb.iter()
+                        .any(|(cb, vb)| ca == cb && (va.is_none() || vb.is_none() || va == vb))
+                });
+                if !same_level {
+                    continue;
+                }
+                shared += 1;
+                if a.get("time_range") == b.get("time_range")
+                    && a.get("product_kind") == b.get("product_kind")
+                {
+                    bad.push(format!(
+                        "{model}: '{bn}' has the GRIB2 code, level, time_range and product_kind \
+                         of '{an}': every such message is named '{an}'"
+                    ));
+                }
             }
         }
     }
+    eprintln!("{shared} pairs of parameters share a GRIB2 code and level");
     assert!(
         bad.is_empty(),
         "{} configured parameter(s) can never be ingested under their own name:\n  {}",

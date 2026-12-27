@@ -299,6 +299,13 @@ Rules, in order:
 Two parameters may share a GRIB2 code when their `time_range` / `product_kind` differ
 (`APCP01` / `APCP06` / `POP06`). An unknown `type` or `window` is a config error, not ignored.
 
+`idx_name` is the parameter's name in NOAA's `.idx` files (the wgrib2 short name) when it
+is not `name`: `APCP01`, `APCP06` and `POP06` are all `APCP` there, `FZRA06` is `FICEAC`,
+`SNOLEV` is `SNOWLVL`, `HCB` is `CEIL` (at level "cloud base"). The selective downloader
+matches `idx_name` + level + `time_range` + `product_kind` against the index
+(`ParamFilter::for_parameter` in `services/downloader/src/grib_index.rs`) and fetches the
+one message the ingester keeps.
+
 **Sentinel Value Handling (valid_range):**
 
 The `valid_range` field is **required** for every parameter. It defines the bounds for valid data values. During ingestion, values outside this range are automatically converted to NaN:
