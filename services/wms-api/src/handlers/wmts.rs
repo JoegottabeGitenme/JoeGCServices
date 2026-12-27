@@ -1678,15 +1678,23 @@ fn build_tile_matrices() -> String {
 
 /// Build TileMatrix elements for WorldCRS84Quad TileMatrixSet.
 /// WorldCRS84Quad uses 2:1 aspect ratio: matrix_width = 2^(z+1), matrix_height = 2^z
+///
+/// Taken from `wms_common::tile::wgs84_tile_matrix_set`, the same definition
+/// the served tile bounds (`wgs84_tile_to_latlon_bounds`) are tested against,
+/// so the advertised ScaleDenominator cannot drift from the tiles: level 0 is
+/// two 256 px tiles across 360 degrees = 0.703125 deg/px = 279541132.0143589.
 fn build_wgs84_tile_matrices() -> String {
-    (0..=18)
-        .map(|z| {
-            let n_rows = 2u32.pow(z);
-            let n_cols = 2u32.pow(z + 1); // 2:1 aspect ratio
-                                          // Scale denominator based on degrees per pixel
-                                          // At zoom 0: 180 degrees / 256 pixels = 0.703125 degrees/pixel
-                                          // Standard pixel size is 0.00028m, 1 degree ≈ 111320m at equator
-            let scale = 559082264.0287178 / (n_rows as f64);
+    wms_common::tile::wgs84_tile_matrix_set()
+        .tile_matrices
+        .iter()
+        .take(19)
+        .map(|m| {
+            let (z, scale, n_cols, n_rows) = (
+                &m.identifier,
+                m.scale_denominator,
+                m.matrix_width,
+                m.matrix_height,
+            );
             format!(
                 r#"      <TileMatrix>
         <ows:Identifier>{}</ows:Identifier>
@@ -2480,6 +2488,33 @@ mod tests {
         assert!(matrices.contains("<ows:Identifier>0</ows:Identifier>"));
         assert!(matrices.contains("<ows:Identifier>18</ows:Identifier>"));
         assert!(matrices.contains("<TileWidth>256</TileWidth>"));
+    }
+
+    /// WX-045: the WorldCRS84Quad ScaleDenominators written into
+    /// GetCapabilities describe the tiles GetTile serves (WMTS 1.0.0 6.1:
+    /// pixel size in CRS units = ScaleDenominator * 0.28 mm / metersPerUnit).
+    #[test]
+    fn world_crs84_quad_capabilities_scale_matches_served_tiles() {
+        let xml = build_wgs84_tile_matrices();
+        let scales: Vec<f64> = xml
+            .split("<ScaleDenominator>")
+            .skip(1)
+            .map(|s| s.split('<').next().unwrap().parse().unwrap())
+            .collect();
+        assert_eq!(scales.len(), 19, "levels 0..=18");
+        assert_eq!(scales[0], 279541132.0143589);
+        assert!(
+            xml.contains("<MatrixWidth>2</MatrixWidth>\n        <MatrixHeight>1</MatrixHeight>")
+        );
+        for (z, scale) in scales.iter().enumerate() {
+            let served = wgs84_tile_to_latlon_bounds(&TileCoord::new(z as u32, 0, 0));
+            let served_deg_per_px = (served.max_x - served.min_x) / 256.0;
+            let advertised = scale * 0.00028 / (6378137.0 * std::f64::consts::PI / 180.0);
+            assert!(
+                (advertised / served_deg_per_px - 1.0).abs() < 1e-12,
+                "z{z}: advertised {advertised} deg/px, served {served_deg_per_px} deg/px"
+            );
+        }
     }
 
     #[tokio::test]
