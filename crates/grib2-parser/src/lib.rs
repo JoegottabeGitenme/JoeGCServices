@@ -291,6 +291,12 @@ impl Grib2Reader {
     }
 
     /// Read and parse the next field (see the type's documentation for multi-field messages).
+    ///
+    /// `Ok(None)` is the end of the data. Bytes that are not part of a GRIB2 message
+    /// (padding, a WMO bulletin header) are passed over to the next `GRIB`, as wgrib2 does.
+    /// `Err` describes ONE unreadable stretch (a damaged or foreign message, trailing
+    /// garbage); the reader has already moved past it, so calling `next_message` again
+    /// continues with the next message and a loop over it always terminates.
     pub fn next_message(&mut self) -> Grib2Result<Option<Grib2Message>> {
         if let Some(field) = self.pending.pop_front() {
             return Ok(Some(field));
@@ -300,12 +306,35 @@ impl Grib2Reader {
             return Ok(None);
         }
 
-        let message_offset = self.current_offset;
-        let (mut fields, message_length) = self.read_message_at(message_offset)?;
-        self.current_offset = message_offset + message_length;
-        let first = fields.remove(0);
-        self.pending.extend(fields);
-        Ok(Some(first))
+        // Resynchronise: the next message starts at the next "GRIB"
+        let from = self.current_offset;
+        let rest = &self.data[from..];
+        let Some(skip) = rest.windows(4).position(|w| w == b"GRIB") else {
+            self.current_offset = self.data.len();
+            if rest.iter().all(|b| *b == 0) {
+                return Ok(None); // trailing zero padding
+            }
+            return Err(Grib2Error::ParseError {
+                offset: from,
+                reason: format!("{} bytes that are not a GRIB message", rest.len()),
+            });
+        };
+        let message_offset = from + skip;
+
+        match self.read_message_at(message_offset) {
+            Ok((mut fields, message_length)) => {
+                self.current_offset = message_offset + message_length;
+                let first = fields.remove(0);
+                self.pending.extend(fields);
+                Ok(Some(first))
+            }
+            Err(e) => {
+                // Step past this "GRIB" only (its declared length cannot be trusted) and
+                // look for the next one on the following call
+                self.current_offset = message_offset + 4;
+                Err(e)
+            }
+        }
     }
 
     /// Parse the message starting at `message_offset` into its fields (at least one), and
@@ -611,9 +640,36 @@ mod tests {
     #[test]
     fn test_next_message_too_short() {
         let tables = create_test_tables();
-        let data = Bytes::from(vec![0u8; 10]); // Less than 16 bytes
+        let data = Bytes::from(vec![1u8; 10]); // not GRIB
         let mut reader = Grib2Reader::new(data, tables);
         let result = reader.next_message();
         assert!(result.is_err());
+        // the unreadable bytes are reported once, then the data is at its end
+        assert!(!reader.has_more());
+        assert!(reader.next_message().unwrap().is_none());
+    }
+
+    #[test]
+    fn a_loop_over_garbage_terminates_and_reports_each_bad_stretch() {
+        let tables = create_test_tables();
+        // three things that look like the start of a message, none of them one
+        let mut data = b"GRIB\0\0\0\x02".to_vec();
+        data.extend_from_slice(b"junkGRIB\0\0\0\x01GRIBGRIB");
+        data.extend_from_slice(&[0u8; 5]);
+        let mut reader = Grib2Reader::new(Bytes::from(data), tables.clone());
+        let (mut errors, mut calls) = (0, 0);
+        while reader.has_more() {
+            calls += 1;
+            assert!(calls < 20, "the reader does not advance");
+            match reader.next_message() {
+                Ok(None) => break,
+                Ok(Some(_)) => panic!("there is no message in this data"),
+                Err(_) => errors += 1,
+            }
+        }
+        assert_eq!(errors, 4, "one error per 'GRIB' that is not a message");
+        // all-zero data is padding, not an error
+        let mut zeros = Grib2Reader::new(Bytes::from(vec![0u8; 64]), tables);
+        assert!(zeros.next_message().unwrap().is_none());
     }
 }

@@ -82,7 +82,11 @@ fn stored(model: &str, data: Bytes) -> Vec<(String, String)> {
     let mut reader = Grib2Reader::new(data, tables);
     let mut out = Vec::new();
     let mut ordinal = 0;
-    while let Some(m) = reader.next_message().unwrap() {
+    while reader.has_more() {
+        // an unreadable stretch is passed over, as the ingester does
+        let Ok(Some(m)) = reader.next_message() else {
+            continue;
+        };
         if let Some(planned) = plan.chosen.get(&ordinal) {
             out.push((planned.param.clone(), describe(&m)));
         }
@@ -90,6 +94,33 @@ fn stored(model: &str, data: Bytes) -> Vec<(String, String)> {
     }
     out.sort();
     out
+}
+
+/// WX-117. Padding, a damaged message and a truncated tail do not end the file: every
+/// readable message around them is still ingested.
+#[test]
+fn messages_after_padding_or_a_damaged_message_are_still_ingested() {
+    let msgs = messages("gfs_20261226_00z_f006_sel.grib2");
+    let want = stored("gfs", concat(&msgs));
+    assert_eq!(want.len(), 4);
+
+    let mut damaged = msgs[0].to_vec(); // REFC: its end marker is gone
+    let n = damaged.len();
+    damaged[n - 4..].copy_from_slice(b"XXXX");
+    let mut truncated = msgs[2].to_vec(); // PWAT, cut in half
+    truncated.truncate(truncated.len() / 2);
+
+    let mut file = Vec::new();
+    file.extend_from_slice(b"\r\r\n000 \r\nLTHA98 KWBC 260000\r\r\n"); // a bulletin header
+    file.extend_from_slice(&msgs[0]);
+    file.extend_from_slice(&[0u8; 7]); // padding
+    file.extend_from_slice(&damaged);
+    file.extend_from_slice(&msgs[1]);
+    file.extend_from_slice(&msgs[2]);
+    file.extend_from_slice(&msgs[3]);
+    file.extend_from_slice(&msgs[4]);
+    file.extend_from_slice(&truncated);
+    assert_eq!(stored("gfs", Bytes::from(file)), want);
 }
 
 fn pairs(v: &[(&str, &str)]) -> Vec<(String, String)> {

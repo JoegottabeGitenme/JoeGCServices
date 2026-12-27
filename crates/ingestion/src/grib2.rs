@@ -75,7 +75,7 @@ pub async fn ingest_grib2(
     let mut registered_param_names: HashSet<String> = HashSet::new();
     let mut ordinal = 0usize;
 
-    while let Some(message) = reader.next_message().ok().flatten() {
+    while let Some(message) = next_readable(&mut reader, file_path) {
         let this = ordinal;
         ordinal += 1;
         let Some(planned) = chosen_by_ordinal.get(&this) else {
@@ -418,6 +418,34 @@ pub async fn ingest_grib2(
     })
 }
 
+/// The next field of the file that can be read, or `None` at the end.
+///
+/// An unreadable message (damaged, truncated, not GRIB2) is logged with its offset and
+/// passed over: the reader resynchronises on the next `GRIB`, so one bad message does not
+/// silently end the file. Both passes over a file (planning and ingesting) use this, so
+/// their message ordinals agree. `file_path` is empty in the planning pass, which leaves the
+/// warning to the ingesting pass.
+fn next_readable(
+    reader: &mut grib2_parser::Grib2Reader,
+    file_path: &str,
+) -> Option<grib2_parser::Grib2Message> {
+    loop {
+        match reader.next_message() {
+            Ok(message) => return message,
+            Err(e) => {
+                if !file_path.is_empty() {
+                    warn!(
+                        file = %file_path,
+                        position = reader.position(),
+                        error = %e,
+                        "Unreadable GRIB2 message skipped"
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// What one chosen message is ingested as.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PlannedDataset {
@@ -464,7 +492,7 @@ pub fn plan_messages(
 
     let mut reader = grib2_parser::Grib2Reader::new(data, tables);
     let mut ordinal = 0usize;
-    while let Some(message) = reader.next_message().ok().flatten() {
+    while let Some(message) = next_readable(&mut reader, "") {
         let this = ordinal;
         ordinal += 1;
         if reference_time.is_none() {
