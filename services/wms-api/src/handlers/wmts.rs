@@ -2280,9 +2280,9 @@ fn build_wmts_capabilities_xml_v2(
       <TileMatrixSetLink>
         <TileMatrixSet>WorldCRS84Quad</TileMatrixSet>
       </TileMatrixSetLink>
-      <ResourceURL format="image/png" resourceType="tile" template="{base}/wmts/rest/{}/{{Style}}/{{TileMatrixSet}}/{{TileMatrix}}/{{TileRow}}/{{TileCol}}.png"/>
-      <ResourceURL format="image/jpeg" resourceType="tile" template="{base}/wmts/rest/{}/{{Style}}/{{TileMatrixSet}}/{{TileMatrix}}/{{TileRow}}/{{TileCol}}.jpg"/>
-      <ResourceURL format="image/webp" resourceType="tile" template="{base}/wmts/rest/{}/{{Style}}/{{TileMatrixSet}}/{{TileMatrix}}/{{TileRow}}/{{TileCol}}.webp"/>
+      <ResourceURL format="image/png" resourceType="tile" template="{base}/wmts/rest/{}/{{Style}}/{{TileMatrixSet}}/{{TileMatrix}}/{{TileRow}}/{{TileCol}}.png{dims}"/>
+      <ResourceURL format="image/jpeg" resourceType="tile" template="{base}/wmts/rest/{}/{{Style}}/{{TileMatrixSet}}/{{TileMatrix}}/{{TileRow}}/{{TileCol}}.jpg{dims}"/>
+      <ResourceURL format="image/webp" resourceType="tile" template="{base}/wmts/rest/{}/{{Style}}/{{TileMatrixSet}}/{{TileMatrix}}/{{TileRow}}/{{TileCol}}.webp{dims}"/>
     </Layer>"#,
                 layer_title, layer_id,
                 west, south, east, north,
@@ -2290,7 +2290,9 @@ fn build_wmts_capabilities_xml_v2(
                 time_dimensions, elevation_dim,
                 layer_id, layer_id, layer_id,
                 // Service URL: a placeholder, filled per request (fill_base_url)
-                base = BASE_URL_PLACEHOLDER
+                base = BASE_URL_PLACEHOLDER,
+                // The declared dimensions, as query variables of the template
+                dims = resource_url_dimension_query(is_observational, !elevation_dim.is_empty())
             ));
             emitted.push(key);
         }
@@ -2375,15 +2377,16 @@ fn build_wmts_capabilities_xml_v2(
 {}{}
       <TileMatrixSetLink><TileMatrixSet>WebMercatorQuad</TileMatrixSet></TileMatrixSetLink>
       <TileMatrixSetLink><TileMatrixSet>WorldCRS84Quad</TileMatrixSet></TileMatrixSetLink>
-      <ResourceURL format="image/png" resourceType="tile" template="{base}/wmts/rest/{}/{{Style}}/{{TileMatrixSet}}/{{TileMatrix}}/{{TileRow}}/{{TileCol}}.png"/>
-      <ResourceURL format="image/jpeg" resourceType="tile" template="{base}/wmts/rest/{}/{{Style}}/{{TileMatrixSet}}/{{TileMatrix}}/{{TileRow}}/{{TileCol}}.jpg"/>
-      <ResourceURL format="image/webp" resourceType="tile" template="{base}/wmts/rest/{}/{{Style}}/{{TileMatrixSet}}/{{TileMatrix}}/{{TileRow}}/{{TileCol}}.webp"/>
+      <ResourceURL format="image/png" resourceType="tile" template="{base}/wmts/rest/{}/{{Style}}/{{TileMatrixSet}}/{{TileMatrix}}/{{TileRow}}/{{TileCol}}.png{dims}"/>
+      <ResourceURL format="image/jpeg" resourceType="tile" template="{base}/wmts/rest/{}/{{Style}}/{{TileMatrixSet}}/{{TileMatrix}}/{{TileRow}}/{{TileCol}}.jpg{dims}"/>
+      <ResourceURL format="image/webp" resourceType="tile" template="{base}/wmts/rest/{}/{{Style}}/{{TileMatrixSet}}/{{TileMatrix}}/{{TileRow}}/{{TileCol}}.webp{dims}"/>
     </Layer>"#,
                     xml_escape(&model_config.display_name), layer_id,
                     west, south, east, north,
                     time_dimensions, elevation_dim,
                     layer_id, layer_id, layer_id,
-                    base = BASE_URL_PLACEHOLDER
+                    base = BASE_URL_PLACEHOLDER,
+                    dims = resource_url_dimension_query(is_observational, !elevation_dim.is_empty())
                 ));
                 emitted.push(wind_barbs_name);
             }
@@ -2455,6 +2458,47 @@ fn build_wmts_capabilities_xml_v2(
     }
 }
 
+/// The dimension part of a RESTful `ResourceURL` template (WX-052): the
+/// dimensions the layer declares, as query variables named like their
+/// `<Dimension>` identifiers, e.g. `?run={run}&amp;forecast={forecast}&amp;elevation={elevation}`
+/// (`?time={time}` for an observation layer). Already XML-escaped for the
+/// `template` attribute. These are the query parameters the REST handler reads.
+///
+/// Without them a template-following client had no way to select a time or
+/// level and always got the latest run at the default level. A client that
+/// substitutes the advertised `<Default>` values sends `time=default` /
+/// `run=default` (see [`WMTS_LATEST_DEFAULT`]), which the handlers treat as
+/// "latest": such tiles keep the short "latest" Cache-Control.
+fn resource_url_dimension_query(is_observational: bool, has_elevation: bool) -> String {
+    let mut names: Vec<&str> = if is_observational {
+        vec!["time"]
+    } else {
+        vec!["run", "forecast"]
+    };
+    if has_elevation {
+        names.push("elevation");
+    }
+    let query = names
+        .iter()
+        .map(|name| format!("{name}={{{name}}}"))
+        .collect::<Vec<_>>()
+        .join("&amp;");
+    format!("?{query}")
+}
+
+/// `<Default>` of the WMTS `time` and `run` dimensions: the keyword `default`,
+/// which every tile route resolves to the newest scan / run.
+///
+/// It used to be the newest concrete value at the time the document was built.
+/// With the dimensions in the `ResourceURL` templates, a client substituting
+/// that value would pin every tile to it: long-lived tiles instead of "latest"
+/// ones, and `400 RUN/TIME is not valid` from a client holding a capabilities
+/// document older than the retention of that run or scan (MRMS scans rotate
+/// every 2 minutes). The concrete values stay listed as `<Value>`s for clients
+/// that select a time. WMS capabilities are built by a separate function
+/// (`handlers::wms::build_layer_dimensions_xml`) and keep concrete defaults.
+const WMTS_LATEST_DEFAULT: &str = "default";
+
 /// Build time dimension XML for a WMTS layer based on actual data availability.
 fn build_layer_time_dimensions_wmts(
     availability: &ParameterAvailability,
@@ -2471,11 +2515,8 @@ fn build_layer_time_dimensions_wmts(
                 .collect::<Vec<_>>()
                 .join("\n")
         };
-        let default = availability
-            .times
-            .first()
-            .map(|s| s.as_str())
-            .unwrap_or("latest");
+        // `default` = the newest scan, whenever the tile is requested
+        let default = WMTS_LATEST_DEFAULT;
         format!(
             r#"      <Dimension>
         <ows:Identifier>time</ows:Identifier>
@@ -2496,11 +2537,8 @@ fn build_layer_time_dimensions_wmts(
                 .collect::<Vec<_>>()
                 .join("\n")
         };
-        let run_default = availability
-            .times
-            .first()
-            .map(|s| s.as_str())
-            .unwrap_or("latest");
+        // `default` = the newest run that has the forecast hour
+        let run_default = WMTS_LATEST_DEFAULT;
 
         let forecast_values = if availability.forecast_hours.is_empty() {
             "        <Value>0</Value>".to_string()
@@ -3989,7 +4027,7 @@ mod tests {
             2
         );
         assert!(xml.contains(
-            r#"template="https://weather.example.org/wx/wmts/rest/hrrr_TMP/{Style}/{TileMatrixSet}/{TileMatrix}/{TileRow}/{TileCol}.png""#
+            r#"template="https://weather.example.org/wx/wmts/rest/hrrr_TMP/{Style}/{TileMatrixSet}/{TileMatrix}/{TileRow}/{TileCol}.png?run={run}&amp;forecast={forecast}""#
         ));
         // header-derived URLs of two requests do not leak into each other
         let other = fill_base_url(&raw, "http://127.0.0.1:8080");
@@ -4012,8 +4050,194 @@ mod tests {
         for observational in [true, false] {
             let xml = build_layer_time_dimensions_wmts(&a, observational);
             assert!(!xml.contains("2026<&"), "{xml}");
-            assert!(xml.contains("<Default>2026&lt;&amp;</Default>"), "{xml}");
+            assert!(xml.contains("<Value>2026&lt;&amp;</Value>"), "{xml}");
         }
+    }
+
+    /// WX-052 (owner decision B): the ResourceURL templates carry the layer's
+    /// declared dimensions as query variables, and `<Default>` of time / run is
+    /// the keyword `default`, so a client that fills the template with the
+    /// advertised defaults keeps getting the latest data with the short
+    /// "latest" Cache-Control.
+    #[test]
+    fn resource_url_templates_carry_the_declared_dimensions() {
+        assert_eq!(resource_url_dimension_query(true, false), "?time={time}");
+        assert_eq!(
+            resource_url_dimension_query(true, true),
+            "?time={time}&amp;elevation={elevation}"
+        );
+        assert_eq!(
+            resource_url_dimension_query(false, false),
+            "?run={run}&amp;forecast={forecast}"
+        );
+        assert_eq!(
+            resource_url_dimension_query(false, true),
+            "?run={run}&amp;forecast={forecast}&amp;elevation={elevation}"
+        );
+
+        // In the document: every template variable is a declared dimension of
+        // that layer and every declared dimension is in every template.
+        let mut availability = hrrr_availability();
+        availability.insert(
+            "gfs_HGT".into(),
+            avail(&[0, 3], &["500 mb", "850 mb", "1000 mb"]),
+        );
+        availability.insert("mrms_REFL".into(), avail(&[0], &[]));
+        let doc = build(None, &availability);
+        assert!(is_well_formed(&doc.xml));
+        for (id, expected) in [
+            ("hrrr_TMP", "?run={run}&amp;forecast={forecast}"),
+            ("hrrr_WIND_BARBS", "?run={run}&amp;forecast={forecast}"),
+            (
+                "gfs_HGT",
+                "?run={run}&amp;forecast={forecast}&amp;elevation={elevation}",
+            ),
+            ("mrms_REFL", "?time={time}"),
+        ] {
+            let layer = layer_element(&doc.xml, id).unwrap_or_else(|| panic!("{id} missing"));
+            for extension in ["png", "jpg", "webp"] {
+                let template = format!(
+                    r#"/wmts/rest/{id}/{{Style}}/{{TileMatrixSet}}/{{TileMatrix}}/{{TileRow}}/{{TileCol}}.{extension}{expected}"/>"#
+                );
+                assert!(layer.contains(&template), "{id}: {template}\n{layer}");
+            }
+            for dimension in ["time", "run", "forecast", "elevation"] {
+                let declared =
+                    layer.contains(&format!("<ows:Identifier>{dimension}</ows:Identifier>"));
+                let in_template = expected.contains(&format!("{dimension}={{{dimension}}}"));
+                assert_eq!(declared, in_template, "{id}: {dimension}\n{layer}");
+            }
+        }
+
+        // time / run default to the keyword; the concrete values stay listed
+        let hrrr = layer_element(&doc.xml, "hrrr_TMP").unwrap();
+        assert!(
+            hrrr.contains("<ows:Identifier>run</ows:Identifier>\n        <Default>default</Default>\n        <Value>2026-10-08T12:00:00Z</Value>"),
+            "{hrrr}"
+        );
+        assert!(
+            hrrr.contains(
+                "<ows:Identifier>forecast</ows:Identifier>\n        <Default>0</Default>"
+            ),
+            "{hrrr}"
+        );
+        let mrms = layer_element(&doc.xml, "mrms_REFL").unwrap();
+        assert!(
+            mrms.contains("<ows:Identifier>time</ows:Identifier>\n        <Default>default</Default>\n        <Value>2026-10-08T12:00:00Z</Value>"),
+            "{mrms}"
+        );
+        // elevation's default is a real level: the layer's default level
+        let hgt = layer_element(&doc.xml, "gfs_HGT").unwrap();
+        assert!(
+            hgt.contains(
+                "<ows:Identifier>elevation</ows:Identifier>\n        <Default>500 mb</Default>"
+            ),
+            "{hgt}"
+        );
+    }
+
+    /// WX-052: a tile requested with the advertised defaults (`run=default` /
+    /// `time=default`, a forecast hour and a level) is a "latest" tile - no run
+    /// or scan pinned, short Cache-Control - exactly like one without them.
+    #[test]
+    fn tiles_requested_with_the_default_keyword_stay_latest_tiles() {
+        let r = registry();
+        let plan_of = |is_observation: bool, d: &TileDimensions, latest: &LatestVersion| {
+            ResolvedTileDims::for_request(
+                is_observation,
+                d.observation_time,
+                d.run,
+                d.forecast_hour,
+                d.elevation.as_deref(),
+                None,
+            )
+            .with_time_match(d.time_match)
+            .cache_plan(Some(latest))
+        };
+        let cache_control_of = |plan: &TileCachePlan| {
+            let resp = tile_response(
+                vec![0],
+                "image/png",
+                plan.selection,
+                TILE_MAX_AGE_SECS,
+                "MISS",
+            );
+            cache_control(&resp).to_string()
+        };
+        let latest_max_age = format!("max-age={LATEST_MAX_AGE_SECS}");
+
+        // forecast layer: ?run=default&forecast=3&elevation=500 mb
+        let gfs = gfs_availability();
+        let newest_run = parse_iso8601_timestamp("2026-12-01T06:00:00Z").unwrap();
+        let latest = LatestVersion {
+            token: "r1".to_string(),
+            run: Some(newest_run),
+        };
+        let with_defaults = resolve_tile_dimensions(
+            "gfs_TMP",
+            "gfs",
+            &r,
+            &requested(None, Some("default"), Some("3"), Some("500 mb")),
+            Some(&gfs),
+        )
+        .unwrap();
+        assert_eq!(with_defaults.run, None);
+        let bare = resolve_tile_dimensions(
+            "gfs_TMP",
+            "gfs",
+            &r,
+            &requested(None, None, Some("3"), Some("500 mb")),
+            Some(&gfs),
+        )
+        .unwrap();
+        assert_eq!(with_defaults, bare);
+        let plan = plan_of(false, &with_defaults, &latest);
+        assert_eq!(plan.selection, TimeSelection::Latest);
+        assert!(cache_control_of(&plan).contains(&latest_max_age));
+        // the advertised concrete run, by contrast, pins the tile
+        let pinned = resolve_tile_dimensions(
+            "gfs_TMP",
+            "gfs",
+            &r,
+            &requested(
+                None,
+                Some("2026-12-01T06:00:00Z"),
+                Some("3"),
+                Some("500 mb"),
+            ),
+            Some(&gfs),
+        )
+        .unwrap();
+        let pinned_plan = plan_of(false, &pinned, &latest);
+        assert_eq!(pinned_plan.selection, TimeSelection::Explicit);
+        assert!(!cache_control_of(&pinned_plan).contains(&latest_max_age));
+
+        // observation layer: ?time=default
+        let mrms = ParameterAvailability {
+            times: vec!["2026-03-11T16:34:00Z".to_string()],
+            forecast_hours: vec![0],
+            levels: vec![],
+            bbox: wms_common::BoundingBox::new(-130.0, 20.0, -60.0, 55.0),
+        };
+        let d = resolve_tile_dimensions(
+            "mrms_REFL",
+            "mrms",
+            &r,
+            &requested(Some("default"), None, None, None),
+            Some(&mrms),
+        )
+        .unwrap();
+        assert_eq!(d.observation_time, None);
+        let plan = plan_of(
+            true,
+            &d,
+            &LatestVersion {
+                token: "s1".to_string(),
+                run: None,
+            },
+        );
+        assert_eq!(plan.selection, TimeSelection::Latest);
+        assert!(cache_control_of(&plan).contains(&latest_max_age));
     }
 
     #[test]
