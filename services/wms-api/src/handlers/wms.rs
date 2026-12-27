@@ -16,8 +16,8 @@ use tracing::{error, info, instrument};
 
 use super::common::{
     convert_png_to_jpeg, convert_png_to_webp, get_styles_xml_from_file, layers_message,
-    mercator_to_wgs84, parse_layer_names, resolve_capabilities_filter, wms_exception,
-    CapabilitiesDoc, DimensionParams,
+    match_advertised_time, mercator_to_wgs84, parse_layer_names, resolve_capabilities_filter,
+    wms_exception, CapabilitiesDoc, DimensionParams, OBSERVATION_TIME_TOLERANCE_SECS,
 };
 use crate::cite;
 use crate::layer_config::LayerConfigRegistry;
@@ -53,6 +53,9 @@ pub enum WmsError {
     InvalidBBox(String),
     /// No data available for the requested layer/dimension combination (MissingDimensionValue)
     MissingData(String),
+    /// A dimension value (TIME, RUN, FORECAST, ELEVATION) is invalid or names
+    /// data the layer does not have (InvalidDimensionValue)
+    InvalidDimensionValue(String),
     /// Internal rendering error (NoApplicableCode)
     RenderingError(String),
 }
@@ -67,6 +70,7 @@ impl WmsError {
             WmsError::InvalidFormat(_) => "InvalidFormat",
             WmsError::InvalidBBox(_) => "InvalidParameterValue",
             WmsError::MissingData(_) => "MissingDimensionValue",
+            WmsError::InvalidDimensionValue(_) => "InvalidDimensionValue",
             WmsError::RenderingError(_) => "NoApplicableCode",
         }
     }
@@ -80,6 +84,7 @@ impl WmsError {
             WmsError::InvalidFormat(msg) => msg.clone(),
             WmsError::InvalidBBox(msg) => msg.clone(),
             WmsError::MissingData(msg) => msg.clone(),
+            WmsError::InvalidDimensionValue(msg) => msg.clone(),
             WmsError::RenderingError(msg) => format!("Rendering failed: {}", msg),
         }
     }
@@ -93,6 +98,7 @@ impl WmsError {
             WmsError::InvalidFormat(_) => StatusCode::BAD_REQUEST,
             WmsError::InvalidBBox(_) => StatusCode::BAD_REQUEST,
             WmsError::MissingData(_) => StatusCode::NOT_FOUND,
+            WmsError::InvalidDimensionValue(_) => StatusCode::BAD_REQUEST,
             WmsError::RenderingError(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
@@ -646,6 +652,14 @@ async fn wms_get_map(state: Arc<AppState>, params: WmsParams) -> Response {
         return wms_exception(e.code, &e.message, StatusCode::BAD_REQUEST);
     }
 
+    // Dimension parameters from the request (validated per layer below)
+    let dimensions = DimensionParams {
+        time: params.time.clone(),
+        run: params.run.clone(),
+        forecast: params.forecast.clone(),
+        elevation: params.elevation.clone(),
+    };
+
     // Validate that all layers exist (OGC WMS 1.3.0 spec 7.3.3.3)
     {
         let layer_configs = state.layer_configs.read().await;
@@ -719,6 +733,12 @@ async fn wms_get_map(state: Arc<AppState>, params: WmsParams) -> Response {
                     );
                 }
 
+                // Dimension values this layer uses must be valid; an unreadable
+                // value is an error, not a request for the default (C.4.3)
+                if let Err(e) = dimensions.validate_for_layer(model, &state.model_dimensions) {
+                    return wms_exception(e.code, &e.message, StatusCode::BAD_REQUEST);
+                }
+
                 // Validate style if specified
                 if let Some(style) = style_names.get(idx) {
                     if !style.is_empty() && *style != "default" {
@@ -761,14 +781,6 @@ async fn wms_get_map(state: Arc<AppState>, params: WmsParams) -> Response {
             }
         }
     }
-
-    // Build dimension parameters from request
-    let dimensions = DimensionParams {
-        time: params.time.clone(),
-        run: params.run.clone(),
-        forecast: params.forecast.clone(),
-        elevation: params.elevation.clone(),
-    };
 
     info!(layers = %layers_param, styles = %styles_param, num_layers = layer_names.len(),
           width = width, height = height, bbox = ?bbox, crs = ?crs,
@@ -1129,6 +1141,11 @@ async fn wms_get_feature_info(state: Arc<AppState>, params: WmsParams) -> Respon
                 StatusCode::BAD_REQUEST,
             );
         }
+
+        // Dimension values this layer uses must be valid (C.4.3)
+        if let Err(e) = dimensions.validate_for_layer(&model, &state.model_dimensions) {
+            return wms_exception(e.code, &e.message, StatusCode::BAD_REQUEST);
+        }
     }
 
     let mut all_features = Vec::new();
@@ -1202,6 +1219,21 @@ async fn wms_get_feature_info(state: Arc<AppState>, params: WmsParams) -> Respon
         let model = layer.split('_').next().unwrap_or(layer);
         let (forecast_hour, valid_time, _reference_time) =
             dimensions.parse_for_feature_info(model, &state.model_dimensions);
+
+        // An explicit observation TIME must be one the layer has (as in GetMap)
+        let valid_time = match valid_time {
+            Some(t) => {
+                let parameter = layer_configs
+                    .get_layer_by_param(model, &layer[model.len() + 1..].to_uppercase())
+                    .map(|lc| lc.parameter.clone())
+                    .unwrap_or_else(|| layer[model.len() + 1..].to_uppercase());
+                match resolve_observation_time(&state, layer, model, &parameter, t).await {
+                    Ok(t) => Some(t),
+                    Err(e) => return wms_exception(e.code(), &e.message(), e.status_code()),
+                }
+            }
+            None => None,
+        };
 
         match crate::rendering::query_point_value(
             &state.catalog,
@@ -1314,6 +1346,12 @@ async fn render_weather_data(
     // Parse dimensions based on layer type
     let (forecast_hour, observation_time, _reference_time) =
         dimensions.parse_for_layer(model, &state.model_dimensions);
+
+    // An explicit observation TIME must be one the layer has (within tolerance)
+    let observation_time = match observation_time {
+        Some(t) => Some(resolve_observation_time(state, layer, model, &parameter, t).await?),
+        None => None,
+    };
 
     // Get default level if not specified
     // Preserve original elevation value - do NOT convert spaces to underscores
@@ -1464,6 +1502,52 @@ async fn render_weather_data(
     } else {
         Ok(png_data)
     }
+}
+
+/// Bound an explicit observation TIME to the times the layer advertises.
+///
+/// Returns the advertised instant to query (the requested one, or the nearest
+/// advertised time within [`OBSERVATION_TIME_TOLERANCE_SECS`]), or
+/// `InvalidDimensionValue` when the layer has no data near that time. If the
+/// availability cannot be determined (composite layer, no data at all, catalog
+/// error) the requested time is passed through and the data lookup reports the
+/// outcome.
+async fn resolve_observation_time(
+    state: &Arc<AppState>,
+    layer: &str,
+    model: &str,
+    parameter: &str,
+    requested: chrono::DateTime<chrono::Utc>,
+) -> Result<chrono::DateTime<chrono::Utc>, WmsError> {
+    let availability = match state
+        .catalog
+        .get_parameter_availability(model, parameter)
+        .await
+    {
+        Ok(Some(a)) if !a.times.is_empty() => a,
+        Ok(_) => return Ok(requested),
+        Err(e) => {
+            tracing::warn!(error = %e, layer = %layer, "could not read layer times; TIME not checked");
+            return Ok(requested);
+        }
+    };
+    observation_time_for_layer(layer, requested, &availability.times)
+}
+
+/// Pure part of [`resolve_observation_time`].
+fn observation_time_for_layer(
+    layer: &str,
+    requested: chrono::DateTime<chrono::Utc>,
+    advertised: &[String],
+) -> Result<chrono::DateTime<chrono::Utc>, WmsError> {
+    match_advertised_time(requested, advertised, OBSERVATION_TIME_TOLERANCE_SECS).ok_or_else(|| {
+        WmsError::InvalidDimensionValue(format!(
+            "TIME '{}' is not available for layer '{}' (no data within {} seconds of it)",
+            requested.format("%Y-%m-%dT%H:%M:%SZ"),
+            layer,
+            OBSERVATION_TIME_TOLERANCE_SECS
+        ))
+    })
 }
 
 /// Render a CITE test layer

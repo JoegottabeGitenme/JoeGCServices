@@ -17,7 +17,8 @@ use std::collections::HashMap;
 use axum::http::{header, StatusCode};
 use axum::response::Response;
 use wms_api::handlers::common::{
-    is_default_dimension_value, parse_iso8601_timestamp, wmts_exception_with_locator,
+    is_default_dimension_value, match_advertised_time, parse_iso8601_timestamp,
+    wmts_exception_with_locator, OBSERVATION_TIME_TOLERANCE_SECS,
 };
 use wms_api::handlers::{wms_exception, DimensionParams, WmsParams, WmtsKvpParams};
 use wms_api::layer_config::LayerConfigRegistry;
@@ -498,11 +499,10 @@ fn ok_dimension_values_that_are_parsed() {
     assert_eq!((fh, run), (None, None));
 }
 
-/// F-OGC-07. A dimension value the server cannot interpret is treated exactly like an absent
-/// one, so the request is answered with the DEFAULT (newest) data and HTTP 200 instead of
-/// `InvalidDimensionValue` (WMS 1.3.0 C.4.3 / Table E.1; the capabilities document declares
-/// no `nearestValue`). The WMS GetMap handler does no other validation of these values
-/// (wms.rs:747-752, 1305-1306).
+/// F-OGC-07. A dimension value `parse_for_layer` cannot interpret is treated exactly like an
+/// absent one. This characterises the lenient PARSER, which WMTS still relies on; since
+/// WX-031 the WMS GetMap / GetFeatureInfo handlers call `validate_for_layer` first and answer
+/// `InvalidDimensionValue` (see `ok_f_ogc_07_uninterpretable_dimension_values_are_invalid_dimension_value`).
 #[test]
 fn char_f_ogc_07_uninterpretable_dimension_values_silently_select_the_default() {
     let r = registry();
@@ -632,15 +632,152 @@ fn ok_f_ogc_04_getfeatureinfo_legacy_integer_time_is_a_forecast_hour() {
 }
 
 /// The FORECAST default advertised in WMS capabilities is the string "N hours"
-/// (wms.rs:2013-2018, a CITE workaround). It is not one of the listed values, and echoing it
-/// back is not parsed -- it happens to work only because unparsable means "default".
+/// (a CITE workaround). Before WX-031 it was not a parsable value and only "worked" because
+/// unparsable meant "default"; it is now read as N hours, so a client echoing the advertised
+/// default (or any "N hours") gets exactly that hour.
 #[test]
-fn char_f_ogc_07_advertised_forecast_default_is_not_a_parsable_value() {
+fn ok_f_ogc_07_advertised_forecast_default_is_a_parsable_value() {
     let r = registry();
+    for (value, want) in [("0 hours", 0), ("6 hours", 6), ("1 hour", 1), ("12", 12)] {
+        let d = dims(None, None, Some(value));
+        assert_eq!(d.validate_for_layer("gfs", &r), Ok(()), "{value}");
+        assert_eq!(d.parse_for_layer("gfs", &r).0, Some(want), "{value}");
+    }
+}
+
+/// F-OGC-07 (WX-031). The WMS handlers now call `validate_for_layer` before
+/// `parse_for_layer`: a dimension value the server cannot interpret is
+/// `InvalidDimensionValue` (WMS 1.3.0 C.4.3 / Table E.1), not the default data.
+#[test]
+fn ok_f_ogc_07_uninterpretable_dimension_values_are_invalid_dimension_value() {
+    let r = registry();
+    for time in [
+        "garbage",
+        "2026-12-01",        // Annex D reduced precision: unsupported
+        "2026-12-01T06:30Z", // Annex D reduced precision: unsupported
+        "2026-12-01T00:00:00Z/2026-12-01T06:00:00Z", // Annex C interval: unsupported
+        "2026-12-01T00:00:00Z,2026-12-01T06:00:00Z", // Annex C list: unsupported
+        "2026-13-45T99:99:99Z", // not a date
+        "6",                 // a forecast hour is not an observation time
+    ] {
+        let e = dims(Some(time), None, None)
+            .validate_for_layer("mrms", &r)
+            .expect_err(time);
+        assert_eq!(e.code, "InvalidDimensionValue", "TIME={time}");
+        assert!(e.message.contains("TIME"), "{}", e.message);
+    }
+    for (run, forecast, which) in [
+        (Some("yesterday"), None, "RUN"),
+        (None, Some("six"), "FORECAST"),
+        (None, Some("-3"), "FORECAST"),
+        (None, Some("6.5"), "FORECAST"),
+        (None, Some("PT6H"), "FORECAST"),
+        (None, Some("99999999999"), "FORECAST"),
+        (Some("2026-12-01"), Some("6"), "RUN"),
+    ] {
+        let e = dims(None, run, forecast)
+            .validate_for_layer("gfs", &r)
+            .expect_err("must be rejected");
+        assert_eq!(
+            e.code, "InvalidDimensionValue",
+            "RUN={run:?} FORECAST={forecast:?}"
+        );
+        assert!(e.message.contains(which), "{}", e.message);
+    }
+}
+
+/// WX-031: everything clients legitimately send keeps working.
+#[test]
+fn ok_f_ogc_07_legitimate_dimension_forms_are_accepted() {
+    let r = registry();
+    // observation layer
+    for time in [
+        None,
+        Some(""), // web/app.js sends TIME= when it has no time yet
+        Some("default"),
+        Some("current"),
+        Some("latest"),
+        Some("2026-12-01T06:30:00Z"),
+        Some("2026-12-01T06:30:00.000Z"),
+        Some("2026-12-01T07:30:00+01:00"),
+    ] {
+        assert_eq!(
+            dims(time, None, None).validate_for_layer("mrms", &r),
+            Ok(()),
+            "TIME={time:?}"
+        );
+    }
+    // forecast layer
+    for (run, forecast) in [
+        (None, None),
+        (Some(""), Some("")),
+        (Some("latest"), Some("0")),
+        (Some("default"), Some("default")),
+        (Some("2026-12-01T06:00:00Z"), Some("48")),
+        (None, Some("0 hours")),
+    ] {
+        assert_eq!(
+            dims(None, run, forecast).validate_for_layer("gfs", &r),
+            Ok(()),
+            "RUN={run:?} FORECAST={forecast:?}"
+        );
+    }
+    // C.3.5: a dimension the layer does not have is ignored, so one request can mix
+    // observation and forecast layers (and GetFeatureInfo's legacy TIME=<hour> still works).
     assert_eq!(
-        dims(None, None, Some("0 hours"))
-            .parse_for_layer("gfs", &r)
-            .0,
+        dims(Some("6"), None, None).validate_for_layer("gfs", &r),
+        Ok(())
+    );
+    assert_eq!(
+        dims(Some("2026-12-01T06:30:00Z"), Some("nonsense"), Some("x"))
+            .validate_for_layer("mrms", &r),
+        Ok(())
+    );
+}
+
+/// WX-031: an explicit observation TIME is matched against the advertised times with a
+/// 2-minute tolerance (as WMTS GetTile does) instead of "nearest, however far".
+#[test]
+fn ok_f_ogc_07_observation_time_must_be_near_an_advertised_time() {
+    let advertised: Vec<String> = [
+        "2026-12-01T06:32:00Z",
+        "2026-12-01T06:30:00Z",
+        "2026-12-01T06:28:00Z",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    let t = |s: &str| parse_iso8601_timestamp(s).unwrap();
+    let tol = OBSERVATION_TIME_TOLERANCE_SECS;
+    // exact
+    assert_eq!(
+        match_advertised_time(t("2026-12-01T06:30:00Z"), &advertised, tol),
+        Some(t("2026-12-01T06:30:00Z"))
+    );
+    // advertised times are truncated to the minute; seconds snap to the nearest one
+    assert_eq!(
+        match_advertised_time(t("2026-12-01T06:30:42Z"), &advertised, tol),
+        Some(t("2026-12-01T06:30:00Z"))
+    );
+    assert_eq!(
+        match_advertised_time(t("2026-12-01T06:33:59Z"), &advertised, tol),
+        Some(t("2026-12-01T06:32:00Z"))
+    );
+    // too far: before the oldest, after the newest, the ticket's 2020 / 2030 examples
+    for far in [
+        "2026-12-01T06:34:01Z",
+        "2026-12-01T06:25:59Z",
+        "2020-01-01T00:00:00Z",
+        "2030-01-01T00:00:00Z",
+    ] {
+        assert_eq!(
+            match_advertised_time(t(far), &advertised, tol),
+            None,
+            "{far}"
+        );
+    }
+    assert_eq!(
+        match_advertised_time(t("2026-12-01T06:30:00Z"), &[], tol),
         None
     );
 }

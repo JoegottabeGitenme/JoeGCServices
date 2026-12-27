@@ -9,6 +9,7 @@ use serde::Deserialize;
 
 use crate::layer_config::LayerConfigRegistry;
 use crate::model_config::ModelDimensionRegistry;
+use crate::wms_checks::RequestError;
 use std::collections::HashMap;
 use wms_protocol::xml_escape;
 
@@ -254,7 +255,7 @@ impl DimensionParams {
                 if is_default_dimension_value(f) {
                     None // Use default forecast hour
                 } else {
-                    f.parse::<u32>().ok()
+                    parse_forecast_hours(f)
                 }
             });
 
@@ -302,6 +303,83 @@ impl DimensionParams {
         }
     }
 
+    /// Strictly check the dimension values that apply to layers of `model`.
+    ///
+    /// [`parse_for_layer`](Self::parse_for_layer) maps anything it cannot read to
+    /// "not given", so `TIME=garbage` or `FORECAST=six` used to select the default
+    /// (newest) data with HTTP 200. WMS 1.3.0 C.4.3 / Table E.1 require
+    /// `InvalidDimensionValue` instead. Call this first; `parse_for_layer` then
+    /// only ever sees values it understands.
+    ///
+    /// Accepted:
+    /// - every dimension: absent, empty, `default`;
+    /// - observation layers, TIME: `current` / `latest`, or an ISO 8601 instant
+    ///   (`2026-12-01T06:30:00Z`, fractional seconds and UTC offsets allowed);
+    /// - forecast layers, FORECAST: a non-negative integer number of hours,
+    ///   optionally followed by ` hours` (the form the capabilities advertise as
+    ///   the default); RUN: `latest` or an ISO 8601 instant.
+    ///
+    /// Rejected: anything else, including the Annex C/D forms this server does not
+    /// implement (lists `a,b`, intervals `a/b[/p]`, reduced precision `2026-12-01`).
+    ///
+    /// Dimensions the layer does not have are ignored, as C.3.5 requires for
+    /// multi-layer requests (RUN / FORECAST on an observation layer, TIME on a
+    /// forecast layer; GetFeatureInfo's legacy `TIME=<integer>` on forecast layers
+    /// is handled by [`parse_for_feature_info`](Self::parse_for_feature_info)).
+    pub fn validate_for_layer(
+        &self,
+        model: &str,
+        registry: &ModelDimensionRegistry,
+    ) -> Result<(), RequestError> {
+        let invalid = |name: &str, value: &str, expected: &str| {
+            RequestError::new(
+                "InvalidDimensionValue",
+                format!(
+                    "{} value '{}' is not valid: expected {}",
+                    name, value, expected
+                ),
+            )
+        };
+        fn given(v: &Option<String>) -> Option<&str> {
+            v.as_deref()
+                .filter(|s| !s.is_empty() && !is_default_dimension_value(s))
+        }
+
+        if registry.is_observation(model) {
+            if let Some(t) = given(&self.time) {
+                let newest = t.eq_ignore_ascii_case("current") || t.eq_ignore_ascii_case("latest");
+                if !newest && parse_iso8601_timestamp(t).is_none() {
+                    return Err(invalid(
+                        "TIME",
+                        t,
+                        "one ISO 8601 instant such as 2026-12-01T06:30:00Z, or 'current' \
+                         (lists, intervals and reduced-precision times are not supported)",
+                    ));
+                }
+            }
+        } else {
+            if let Some(f) = given(&self.forecast) {
+                if parse_forecast_hours(f).is_none() {
+                    return Err(invalid(
+                        "FORECAST",
+                        f,
+                        "a non-negative whole number of hours such as 6",
+                    ));
+                }
+            }
+            if let Some(r) = given(&self.run) {
+                if !r.eq_ignore_ascii_case("latest") && parse_iso8601_timestamp(r).is_none() {
+                    return Err(invalid(
+                        "RUN",
+                        r,
+                        "one ISO 8601 instant such as 2026-12-01T06:00:00Z, or 'latest'",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Get the effective elevation value, treating "default" as None.
     /// Per WMTS 1.0.0 spec, "default" means use the advertised default value.
     pub fn effective_elevation(&self) -> Option<&str> {
@@ -319,6 +397,49 @@ impl DimensionParams {
 /// Per WMTS 1.0.0 spec, clients can send "default" to request the advertised default value.
 pub fn is_default_dimension_value(value: &str) -> bool {
     value.eq_ignore_ascii_case("default")
+}
+
+/// Parse a FORECAST value: a non-negative whole number of hours, optionally
+/// followed by ` hours` / ` hour` (the WMS capabilities advertise the default as
+/// e.g. `0 hours`, and a client may echo it back).
+pub fn parse_forecast_hours(value: &str) -> Option<u32> {
+    let v = value.trim();
+    let digits = v
+        .strip_suffix("hours")
+        .or_else(|| v.strip_suffix("hour"))
+        .map(str::trim_end)
+        .unwrap_or(v);
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse::<u32>().ok()
+}
+
+/// How far an explicit observation TIME may be from an advertised time and
+/// still be answered (with that advertised time). Same window as WMTS GetTile.
+pub const OBSERVATION_TIME_TOLERANCE_SECS: i64 = 120;
+
+/// Match an explicit observation TIME against the times a layer advertises.
+///
+/// Returns the advertised instant nearest to `requested` if it lies within
+/// `tolerance_secs`, else `None`. The catalog lookup (`find_by_time`) returns the
+/// nearest dataset however far away it is, so without this bound
+/// `TIME=2020-01-01T00:00:00Z` drew the oldest scan held and a time in the
+/// future drew the newest, both with HTTP 200. The small tolerance exists
+/// because advertised times are truncated to the minute and the capabilities a
+/// client read may be a couple of minutes stale.
+pub fn match_advertised_time(
+    requested: chrono::DateTime<chrono::Utc>,
+    advertised: &[String],
+    tolerance_secs: i64,
+) -> Option<chrono::DateTime<chrono::Utc>> {
+    advertised
+        .iter()
+        .filter_map(|t| parse_iso8601_timestamp(t))
+        .map(|t| ((requested - t).num_seconds().abs(), t))
+        .filter(|(delta, _)| *delta <= tolerance_secs)
+        .min_by_key(|(delta, _)| *delta)
+        .map(|(_, t)| t)
 }
 
 /// Parse an ISO8601 timestamp string
