@@ -197,6 +197,78 @@ async fn forecast_series_values(
     series_values(model, param_name, (lon, lat), instants, results, false)
 }
 
+/// How the value at one requested instant of a series is obtained.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum QueryStrategy {
+    /// The collection holds this instant: read it
+    Exact(DateTime<Utc>),
+    /// Blend the values at (before, after) with this weight
+    Interpolate(DateTime<Utc>, DateTime<Utc>, f64),
+    /// Use this neighbouring instant's value
+    Nearest(DateTime<Utc>),
+    /// The collection does not hold the instant and no interpolation was asked for: the value
+    /// is null
+    Unavailable,
+}
+
+/// How to answer each of `target_times`: exactly ONE entry per requested instant, in order.
+///
+/// The response's `t` axis is `target_times` and each parameter's range has one value per plan
+/// entry, so the two stay aligned whatever the catalog holds. An instant that is not in
+/// `available_times` (sorted ascending) is `Unavailable` (a null) unless `method` says to
+/// interpolate; it is never dropped, which used to shift every later value one place towards
+/// the start of the axis.
+pub fn plan_time_queries(
+    target_times: &[DateTime<Utc>],
+    available_times: &[DateTime<Utc>],
+    method: TemporalInterpolationMethod,
+) -> Vec<(DateTime<Utc>, QueryStrategy)> {
+    let mut query_plan = Vec::with_capacity(target_times.len());
+
+    for target_time in target_times {
+        let strategy = if available_times.contains(target_time) {
+            // Exact match - no interpolation needed
+            QueryStrategy::Exact(*target_time)
+        } else if method.requires_interpolation() {
+            let (before, after) = find_bracketing_times(*target_time, available_times);
+
+            match method {
+                TemporalInterpolationMethod::Linear => match (before, after) {
+                    (Some(before_time), Some(after_time)) => QueryStrategy::Interpolate(
+                        before_time,
+                        after_time,
+                        calculate_weight(before_time, after_time, *target_time),
+                    ),
+                    // Edge case: target outside range, use nearest
+                    (Some(nearest), None) | (None, Some(nearest)) => {
+                        QueryStrategy::Nearest(nearest)
+                    }
+                    (None, None) => QueryStrategy::Unavailable,
+                },
+                TemporalInterpolationMethod::Nearest => {
+                    let nearest = if let (Some(before_time), Some(after_time)) = (before, after) {
+                        let dist_before = (*target_time - before_time).num_seconds().abs();
+                        let dist_after = (after_time - *target_time).num_seconds().abs();
+                        if dist_before <= dist_after {
+                            before_time
+                        } else {
+                            after_time
+                        }
+                    } else {
+                        before.or(after).unwrap_or(available_times[0])
+                    };
+                    QueryStrategy::Nearest(nearest)
+                }
+                TemporalInterpolationMethod::None => QueryStrategy::Exact(*target_time),
+            }
+        } else {
+            QueryStrategy::Unavailable
+        };
+        query_plan.push((*target_time, strategy));
+    }
+    query_plan
+}
+
 /// GET /edr/collections/:collection_id/position
 pub async fn position_handler(
     Extension(state): Extension<Arc<AppState>>,
@@ -692,62 +764,9 @@ async fn position_query(
         }
     } // End of !use_forecast_hours block
 
-    // Build interpolation plan: map each target time to how it should be queried
-    // Each entry: (target_time, query_strategy)
-    enum QueryStrategy {
-        Exact(DateTime<Utc>),                           // Query exact time
-        Interpolate(DateTime<Utc>, DateTime<Utc>, f64), // (before, after, weight)
-        Nearest(DateTime<Utc>),                         // Use nearest time
-    }
-
-    let mut query_plan: Vec<(DateTime<Utc>, QueryStrategy)> = Vec::new();
-
-    for target_time in &target_times {
-        if available_times.contains(target_time) {
-            // Exact match - no interpolation needed
-            query_plan.push((*target_time, QueryStrategy::Exact(*target_time)));
-        } else if interpolation_method.requires_interpolation() {
-            // Need interpolation
-            let (before, after) = find_bracketing_times(*target_time, &available_times);
-
-            match interpolation_method {
-                TemporalInterpolationMethod::Linear => {
-                    if let (Some(before_time), Some(after_time)) = (before, after) {
-                        let weight = calculate_weight(before_time, after_time, *target_time);
-                        query_plan.push((
-                            *target_time,
-                            QueryStrategy::Interpolate(before_time, after_time, weight),
-                        ));
-                    } else if let Some(nearest) = before.or(after) {
-                        // Edge case: target outside range, use nearest
-                        query_plan.push((*target_time, QueryStrategy::Nearest(nearest)));
-                    }
-                }
-                TemporalInterpolationMethod::Nearest => {
-                    // Find nearest time
-                    let nearest = if let (Some(before_time), Some(after_time)) = (before, after) {
-                        let dist_before = (*target_time - before_time).num_seconds().abs();
-                        let dist_after = (after_time - *target_time).num_seconds().abs();
-                        if dist_before <= dist_after {
-                            before_time
-                        } else {
-                            after_time
-                        }
-                    } else {
-                        before.or(after).unwrap_or(available_times[0])
-                    };
-                    query_plan.push((*target_time, QueryStrategy::Nearest(nearest)));
-                }
-                TemporalInterpolationMethod::None => {
-                    // Should not reach here
-                    query_plan.push((*target_time, QueryStrategy::Exact(*target_time)));
-                }
-            }
-        } else {
-            // No interpolation, but time doesn't exist - skip it
-            // (This matches current behavior where non-existent times are silently dropped)
-        }
-    }
+    // One plan entry per requested instant, in request order: the response's `t` axis is
+    // `target_times`, and every parameter gets exactly one value per entry.
+    let query_plan = plan_time_queries(&target_times, &available_times, interpolation_method);
 
     // Legacy time_strings for compatibility with existing code
     let time_strings: Vec<String> = target_times
@@ -966,6 +985,7 @@ async fn position_query(
                 series_instants.push(*before);
                 series_instants.push(*after);
             }
+            QueryStrategy::Unavailable => {}
         }
     }
     series_instants.sort();
@@ -1128,6 +1148,8 @@ async fn position_query(
 
             for (_target_time, strategy) in &query_plan {
                 let interpolated_value: Option<f32> = match strategy {
+                    // Not an instant the collection holds: null at its place on the axis
+                    QueryStrategy::Unavailable => None,
                     QueryStrategy::Exact(query_time) | QueryStrategy::Nearest(query_time) => {
                         // Check cache first
                         if let Some(cached_val) = value_cache.get(query_time) {
@@ -1563,5 +1585,48 @@ mod tests {
         // For a forecast grid `time` is the model run's reference time; valid time = run + hour.
         let found = point(t(12, 0, 0), Some(280.0));
         assert_eq!(value_at_instant(&found, t(18, 0, 0), false), Some(280.0));
+    }
+
+    // ---- WX-062: one value per instant of the t axis ----
+
+    #[test]
+    fn an_instant_the_collection_lacks_is_a_null_at_its_own_place_not_a_shift() {
+        let available = [t(0, 0, 0), t(1, 0, 0), t(2, 0, 0)];
+        let requested = [t(0, 0, 0), t(0, 30, 0), t(2, 0, 0)];
+        let plan = plan_time_queries(&requested, &available, TemporalInterpolationMethod::None);
+        assert_eq!(
+            plan,
+            vec![
+                (t(0, 0, 0), QueryStrategy::Exact(t(0, 0, 0))),
+                (t(0, 30, 0), QueryStrategy::Unavailable),
+                (t(2, 0, 0), QueryStrategy::Exact(t(2, 0, 0))),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_plan_has_one_entry_per_requested_instant_for_every_method() {
+        let available = [t(1, 0, 0), t(2, 0, 0)];
+        // before the data, on a step, between steps, after the data
+        let requested = [t(0, 0, 0), t(1, 0, 0), t(1, 15, 0), t(5, 0, 0)];
+        for method in [
+            TemporalInterpolationMethod::None,
+            TemporalInterpolationMethod::Nearest,
+            TemporalInterpolationMethod::Linear,
+        ] {
+            let plan = plan_time_queries(&requested, &available, method);
+            let axis: Vec<_> = plan.iter().map(|(target, _)| *target).collect();
+            assert_eq!(axis, requested, "{method:?}");
+        }
+        let linear = plan_time_queries(&requested, &available, TemporalInterpolationMethod::Linear);
+        assert_eq!(linear[0].1, QueryStrategy::Nearest(t(1, 0, 0)));
+        assert_eq!(
+            linear[2].1,
+            QueryStrategy::Interpolate(t(1, 0, 0), t(2, 0, 0), 0.25)
+        );
+        // nothing to interpolate from: nulls, still one per instant
+        let empty = plan_time_queries(&requested, &[], TemporalInterpolationMethod::Linear);
+        assert!(empty.iter().all(|(_, s)| *s == QueryStrategy::Unavailable));
+        assert_eq!(empty.len(), requested.len());
     }
 }

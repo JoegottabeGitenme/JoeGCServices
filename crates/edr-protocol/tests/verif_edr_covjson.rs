@@ -665,15 +665,21 @@ fn f_edr_02_area_with_several_times_or_levels_is_a_consistent_coverage() {
     assert!(bad.is_empty(), "\n  {}", bad.join("\n  "));
 }
 
-/// /position with a datetime LIST: the t axis is built from every requested instant
-/// (position.rs:753, :953) but one value is pushed per `query_plan` entry, and instants the
-/// catalog does not hold are dropped from the plan (position.rs:746-749). With T1 missing the
-/// handler makes exactly this document.
+/// /position with a datetime LIST: the t axis is built from every requested instant and the
+/// handler used to push one value per `query_plan` entry while dropping instants the catalog
+/// does not hold from the plan, so `values` was shorter than `t` and later values shifted.
+///
+/// WX-062: the plan (`edr_api::handlers::position::plan_time_queries`, unit-tested there and in
+/// `services/edr-api/tests/verif_edr_api_unit.rs`) now has one entry per requested instant, a
+/// missing one being `Unavailable` = null. This test cannot call the handler crate, so it
+/// builds the document from what that plan yields for T1 missing and checks the result is a
+/// valid, aligned coverage. (It used to hard-code the buggy two-value list, which no
+/// constructor could have repaired.)
 #[test]
 fn f_edr_01_point_series_has_one_value_per_instant_on_the_t_axis() {
     let requested = vec![T0.to_string(), T1.to_string(), T2.to_string()];
-    // query_plan = [T0, T2]  ->  values for T0 and T2 only
-    let values_from_plan = vec![Some(10.0), Some(30.0)];
+    // query_plan = [Exact(T0), Unavailable, Exact(T2)]  ->  one value per instant
+    let values_from_plan = vec![Some(10.0), None, Some(30.0)];
     let cov = CoverageJson::point_series(-97.5, 35.2, requested, None).with_time_series(
         "TMP",
         param("TMP", "K"),

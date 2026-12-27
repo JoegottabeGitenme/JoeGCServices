@@ -204,3 +204,56 @@ fn f_edr_06_openapi_describes_the_instance_queries() {
         missing.join("\n  ")
     );
 }
+
+/// WX-062 / F-EDR-01 / F-MET-10: `/position?datetime=T0,T1,T2` where the collection has no T1.
+/// The handler's plan has one entry per requested instant, so the range has one value per
+/// instant of the `t` axis and T2's value stays under T2 (CoverageJSON and GeoJSON alike).
+#[test]
+fn f_edr_01_a_missing_instant_of_a_datetime_list_is_a_null_in_place() {
+    use chrono::{TimeZone, Utc};
+    use edr_api::handlers::position::{plan_time_queries, QueryStrategy};
+    use edr_protocol::queries::TemporalInterpolationMethod;
+    use edr_protocol::EdrFeatureCollection;
+
+    let at = |h: u32, m: u32| Utc.with_ymd_and_hms(2026, 12, 1, h, m, 0).unwrap();
+    let available = [at(0, 0), at(1, 0), at(2, 0)];
+    let requested = [at(0, 0), at(0, 30), at(2, 0)];
+    let plan = plan_time_queries(&requested, &available, TemporalInterpolationMethod::None);
+
+    // what the handler does with the plan: axis from the requested instants, one value per entry
+    let axis: Vec<String> = requested
+        .iter()
+        .map(|t| t.format("%Y-%m-%dT%H:%M:%SZ").to_string())
+        .collect();
+    let values: Vec<Option<f32>> = plan
+        .iter()
+        .map(|(_, strategy)| match strategy {
+            QueryStrategy::Exact(t) => Some(chrono::Timelike::hour(t) as f32 * 10.0),
+            QueryStrategy::Unavailable => None,
+            other => panic!("unexpected {other:?}"),
+        })
+        .collect();
+    let coverage = CoverageJson::point_series(-105.0, 40.0, axis, None).with_time_series(
+        "TMP",
+        CovJsonParameter::new("TMP"),
+        values,
+    );
+    let json = serde_json::to_value(&coverage).unwrap();
+    assert_eq!(
+        json["domain"]["axes"]["t"]["values"],
+        serde_json::json!([
+            "2026-12-01T00:00:00Z",
+            "2026-12-01T00:30:00Z",
+            "2026-12-01T02:00:00Z"
+        ])
+    );
+    assert_eq!(json["ranges"]["TMP"]["shape"], serde_json::json!([3]));
+    assert_eq!(
+        json["ranges"]["TMP"]["values"],
+        serde_json::json!([0.0, null, 20.0])
+    );
+    let fc = serde_json::to_value(EdrFeatureCollection::from(&coverage)).unwrap();
+    let last = &fc["features"][2]["properties"];
+    assert_eq!(last["datetime"], "2026-12-01T02:00:00Z");
+    assert_eq!(last["parameters"]["TMP"]["value"], 20.0);
+}
