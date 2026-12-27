@@ -3,6 +3,7 @@
 mod colorscales;
 mod isolines;
 pub(crate) mod loaders;
+pub mod pool;
 mod resampling;
 mod sampling;
 mod types;

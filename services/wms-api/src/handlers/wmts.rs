@@ -29,6 +29,7 @@ use super::common::{
 use crate::layer_config::LayerConfigRegistry;
 use crate::model_config::ModelDimensionRegistry;
 use crate::public_url::{fill_base_url, public_base_url, BASE_URL_PLACEHOLDER};
+use crate::rendering::pool::{PoolError, RenderPool, SingleFlight};
 use crate::state::AppState;
 use crate::tile_version::{
     resolve_latest_version, tile_cache_keys, wind_barb_components, AvailabilityMemo,
@@ -1175,7 +1176,7 @@ const TILE_MAX_AGE_SECS: u32 = 3600;
 /// instead (see `wms_common::cache_control`). Body, status and CORS are the
 /// same for every tile.
 fn tile_response(
-    body: Vec<u8>,
+    body: impl Into<axum::body::Body>,
     content_type: &str,
     selection: TimeSelection,
     explicit_max_age_secs: u32,
@@ -1192,6 +1193,36 @@ fn tile_response(
         .header("X-Cache", x_cache)
         .body(body.into())
         .unwrap()
+}
+
+/// A cached or freshly rendered PNG tile in the format the request asked for.
+///
+/// PNG, the stored format and the usual request, is returned as it is: no
+/// copy, no thread hop. JPEG / WebP are transcoded on the blocking pool (it is
+/// CPU work, done on every hit for those formats); if that fails or the pool
+/// is saturated the PNG is sent instead, as before.
+async fn encode_tile(png: bytes::Bytes, format: &str) -> (bytes::Bytes, &'static str) {
+    let (convert, content_type): (fn(&[u8]) -> Result<Vec<u8>, String>, &'static str) = match format
+    {
+        "image/jpeg" => (convert_png_to_jpeg, "image/jpeg"),
+        "image/webp" => (convert_png_to_webp, "image/webp"),
+        _ => return (png, "image/png"),
+    };
+    let source = png.clone();
+    match RenderPool::transcode()
+        .run_blocking(move || convert(&source))
+        .await
+    {
+        Ok(Ok(encoded)) => (bytes::Bytes::from(encoded), content_type),
+        Ok(Err(e)) => {
+            error!(error = %e, format = %format, "Failed to convert PNG tile");
+            (png, "image/png")
+        }
+        Err(e) => {
+            error!(error = ?e, format = %format, "Tile conversion did not run");
+            (png, "image/png")
+        }
+    }
 }
 
 async fn wmts_get_tile(
@@ -1336,18 +1367,9 @@ async fn wmts_get_tile(
                 .metrics
                 .record_tile_request_location(&bbox_array, crate::metrics::TileCacheStatus::L1Hit);
 
-            // Convert to requested format
-            let (output_data, content_type) = match format {
-                "image/jpeg" => match convert_png_to_jpeg(&tile_data) {
-                    Ok(jpeg_data) => (jpeg_data, "image/jpeg"),
-                    Err(_) => (tile_data.to_vec(), "image/png"),
-                },
-                "image/webp" => match convert_png_to_webp(&tile_data) {
-                    Ok(webp_data) => (webp_data, "image/webp"),
-                    Err(_) => (tile_data.to_vec(), "image/png"),
-                },
-                _ => (tile_data.to_vec(), "image/png"),
-            };
+            // PNG goes out as cached; other formats are transcoded off the
+            // async workers
+            let (output_data, content_type) = encode_tile(tile_data, format).await;
 
             return tile_response(
                 output_data,
@@ -1360,46 +1382,35 @@ async fn wmts_get_tile(
         state.metrics.record_l1_cache_miss();
     }
 
-    // Check L2 cache
-    {
+    // Check L2 cache. The connection lock is released before anything else is
+    // done with the tile.
+    let l2_hit = {
         let mut cache = state.cache.lock().await;
-        if let Ok(Some(cached_data)) = cache.get(&cache_key).await {
-            state.metrics.record_cache_hit().await;
+        cache.get(&cache_key).await.ok().flatten()
+    };
+    if let Some(cached_data) = l2_hit {
+        state.metrics.record_cache_hit().await;
+        state
+            .metrics
+            .record_tile_request_location(&bbox_array, crate::metrics::TileCacheStatus::L2Hit);
+
+        if state.optimization_config.l1_cache_enabled {
             state
-                .metrics
-                .record_tile_request_location(&bbox_array, crate::metrics::TileCacheStatus::L2Hit);
-
-            if state.optimization_config.l1_cache_enabled {
-                let data_bytes = bytes::Bytes::from(cached_data.to_vec());
-                state
-                    .tile_memory_cache
-                    .set(&cache_key_str, data_bytes.clone(), entry_ttl)
-                    .await;
-            }
-
-            // Convert to requested format
-            let (output_data, content_type) = match format {
-                "image/jpeg" => match convert_png_to_jpeg(&cached_data) {
-                    Ok(jpeg_data) => (jpeg_data, "image/jpeg"),
-                    Err(_) => (cached_data.to_vec(), "image/png"),
-                },
-                "image/webp" => match convert_png_to_webp(&cached_data) {
-                    Ok(webp_data) => (webp_data, "image/webp"),
-                    Err(_) => (cached_data.to_vec(), "image/png"),
-                },
-                _ => (cached_data.to_vec(), "image/png"),
-            };
-
-            return tile_response(
-                output_data,
-                content_type,
-                selection,
-                TILE_MAX_AGE_SECS,
-                "L2-HIT",
-            );
+                .tile_memory_cache
+                .set(&cache_key_str, cached_data.clone(), entry_ttl)
+                .await;
         }
-        state.metrics.record_cache_miss().await;
+
+        let (output_data, content_type) = encode_tile(cached_data, format).await;
+        return tile_response(
+            output_data,
+            content_type,
+            selection,
+            TILE_MAX_AGE_SECS,
+            "L2-HIT",
+        );
     }
+    state.metrics.record_cache_miss().await;
 
     state
         .metrics
@@ -1472,88 +1483,66 @@ async fn wmts_get_tile(
         }
     }
 
-    // Render the tile, with the renderer neighbour prefetch and startup warming
-    // use too, so all three draw the same pixels for the same key.
-    let result = render_tile_png(
-        &state,
-        &TileRender {
-            model,
-            parameter: &parameter,
-            style,
-            style_file: &style_file,
-            tile_matrix_set,
+    // Render the tile: once for all the requests missing it right now (single
+    // flight on the L1 key), on the render pool, never on an async worker. The
+    // flight also stores the tile in L1 and L2, and runs to completion even if
+    // this request times out, so a retry is a cache hit.
+    let job = TileRenderJob {
+        tile: OwnedTileRender {
+            model: model.to_string(),
+            parameter: parameter.clone(),
+            style: style.to_string(),
+            style_file,
+            tile_matrix_set: tile_matrix_set.to_string(),
             coord,
-            dims: &resolved_dims,
+            dims: resolved_dims.clone(),
         },
-    )
-    .await;
+        l1_key: cache_key_str.clone(),
+        l2_key: cache_key,
+        entry_ttl,
+    };
+    let flight_state = state.clone();
+    let (outcome, led) = tile_flights()
+        .run(&cache_key_str, move || {
+            render_and_cache_tile(flight_state, job)
+        })
+        .await;
+    let outcome = outcome.unwrap_or_else(|| {
+        Err(TileRenderError::Failed(
+            "the render task stopped unexpectedly".to_string(),
+        ))
+    });
 
-    match result {
+    match outcome {
         Ok(png_data) => {
-            let layer_type = crate::metrics::LayerType::from_layer_and_style(layer, style);
-            state
-                .metrics
-                .record_render_with_type(timer.elapsed_us(), true, layer_type)
-                .await;
-
-            // Convert to requested format
-            let (output_data, content_type) = match format {
-                "image/jpeg" => {
-                    match convert_png_to_jpeg(&png_data) {
-                        Ok(jpeg_data) => (jpeg_data, "image/jpeg"),
-                        Err(e) => {
-                            error!(error = %e, "Failed to convert PNG to JPEG");
-                            (png_data.clone(), "image/png") // Fallback to PNG
-                        }
-                    }
-                }
-                "image/webp" => {
-                    match convert_png_to_webp(&png_data) {
-                        Ok(webp_data) => (webp_data, "image/webp"),
-                        Err(e) => {
-                            error!(error = %e, "Failed to convert PNG to WebP");
-                            (png_data.clone(), "image/png") // Fallback to PNG
-                        }
-                    }
-                }
-                _ => (png_data.clone(), "image/png"),
-            };
-
-            // Cache the result (always cache as PNG for simplicity)
-            if state.optimization_config.l1_cache_enabled {
-                let png_bytes = bytes::Bytes::from(png_data.clone());
+            // Metrics and prefetch once per render, not once per waiting request
+            if led {
+                let layer_type = crate::metrics::LayerType::from_layer_and_style(layer, style);
                 state
-                    .tile_memory_cache
-                    .set(&cache_key_str, png_bytes, entry_ttl)
+                    .metrics
+                    .record_render_with_type(timer.elapsed_us(), true, layer_type)
                     .await;
+
+                // Prefetch neighbors
+                if state.optimization_config.prefetch_enabled
+                    && z >= state.optimization_config.prefetch_min_zoom
+                    && z <= state.optimization_config.prefetch_max_zoom
+                {
+                    spawn_tile_prefetch(
+                        state.clone(),
+                        PrefetchJob {
+                            layer: layer.to_string(),
+                            style: style.to_string(),
+                            tile_matrix_set: tile_matrix_set.to_string(),
+                            dims: resolved_dims.clone(),
+                        },
+                        coord,
+                        state.prefetch_rings,
+                    );
+                }
             }
 
-            let cache_data = png_data.clone();
-            let state_clone = state.clone();
-            let cache_key_clone = cache_key.clone();
-            tokio::spawn(async move {
-                let mut cache = state_clone.cache.lock().await;
-                let _ = cache.set(&cache_key_clone, &cache_data, entry_ttl).await;
-            });
-
-            // Prefetch neighbors
-            if state.optimization_config.prefetch_enabled
-                && z >= state.optimization_config.prefetch_min_zoom
-                && z <= state.optimization_config.prefetch_max_zoom
-            {
-                spawn_tile_prefetch(
-                    state.clone(),
-                    PrefetchJob {
-                        layer: layer.to_string(),
-                        style: style.to_string(),
-                        tile_matrix_set: tile_matrix_set.to_string(),
-                        dims: resolved_dims.clone(),
-                    },
-                    coord,
-                    state.prefetch_rings,
-                );
-            }
-
+            let (output_data, content_type) = encode_tile(png_data, format).await;
             tile_response(
                 output_data,
                 content_type,
@@ -1562,27 +1551,164 @@ async fn wmts_get_tile(
                 "MISS",
             )
         }
-        Err(e) if run.is_some() && e.starts_with("No data found") => {
-            // The named run is advertised but does not hold this forecast hour
-            // / level: a dimension-value error of the request, not a failure.
-            state.metrics.record_render(timer.elapsed_us(), false).await;
+        Err(error) => {
+            if led {
+                state.metrics.record_render(timer.elapsed_us(), false).await;
+            }
+            if !matches!(error, TileRenderError::Busy) {
+                error!(layer = %layer, error = ?error, "WMTS tile rendering failed");
+            }
+            render_error_response(&error, run.is_some())
+        }
+    }
+}
+
+/// Why a tile was not rendered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum TileRenderError {
+    /// The render pool and its queue are full.
+    Busy,
+    /// The renderer's error message (or a note that it panicked).
+    Failed(String),
+}
+
+impl std::fmt::Display for TileRenderError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            TileRenderError::Busy => f.write_str("the render pool is at capacity"),
+            TileRenderError::Failed(message) => f.write_str(message),
+        }
+    }
+}
+
+/// The exception a failed render is answered with.
+///
+/// - pool saturated: 503 with `Retry-After`, so clients and the CDN back off
+///   instead of the server queueing without bound;
+/// - a named RUN that is advertised but does not hold the requested forecast
+///   hour / level: a dimension-value error of the request (400);
+/// - anything else: 500.
+fn render_error_response(error: &TileRenderError, run_named: bool) -> Response {
+    match error {
+        TileRenderError::Busy => {
+            let mut response = wmts_exception(
+                "NoApplicableCode",
+                "The server is rendering at capacity. Try again shortly.",
+                StatusCode::SERVICE_UNAVAILABLE,
+            );
+            response
+                .headers_mut()
+                .insert(header::RETRY_AFTER, header::HeaderValue::from_static("1"));
+            response
+        }
+        TileRenderError::Failed(message) if run_named && message.starts_with("No data found") => {
             wmts_exception_with_locator(
                 "InvalidParameterValue",
-                &e,
+                message,
                 Some("run"),
                 StatusCode::BAD_REQUEST,
             )
         }
-        Err(e) => {
-            state.metrics.record_render(timer.elapsed_us(), false).await;
-            error!(layer = %layer, error = %e, "WMTS tile rendering failed");
-            wmts_exception(
-                "NoApplicableCode",
-                &format!("Rendering failed: {}", e),
-                StatusCode::INTERNAL_SERVER_ERROR,
-            )
+        TileRenderError::Failed(message) => wmts_exception(
+            "NoApplicableCode",
+            &format!("Rendering failed: {}", message),
+            StatusCode::INTERNAL_SERVER_ERROR,
+        ),
+    }
+}
+
+/// Everything a tile render needs, owned, so it can run on the render pool and
+/// outlive the request that started it.
+#[derive(Debug, Clone)]
+pub(crate) struct OwnedTileRender {
+    pub model: String,
+    /// Canonical parameter name from the layer config.
+    pub parameter: String,
+    pub style: String,
+    pub style_file: String,
+    pub tile_matrix_set: String,
+    pub coord: TileCoord,
+    pub dims: ResolvedTileDims,
+}
+
+impl OwnedTileRender {
+    fn as_render(&self) -> TileRender<'_> {
+        TileRender {
+            model: &self.model,
+            parameter: &self.parameter,
+            style: &self.style,
+            style_file: &self.style_file,
+            tile_matrix_set: &self.tile_matrix_set,
+            coord: self.coord,
+            dims: &self.dims,
         }
     }
+}
+
+/// [`render_tile_png`] on the render pool: bounded in number, and with the
+/// renderer's CPU work on a blocking thread instead of an async worker. Every
+/// tile render (GetTile, prefetch, warming) goes through this.
+pub(crate) async fn render_tile_png_pooled(
+    state: Arc<AppState>,
+    tile: OwnedTileRender,
+) -> Result<Vec<u8>, TileRenderError> {
+    let rendered = RenderPool::global()
+        .run(move || async move { render_tile_png(&state, &tile.as_render()).await })
+        .await;
+    match rendered {
+        Ok(Ok(png)) => Ok(png),
+        Ok(Err(message)) => Err(TileRenderError::Failed(message)),
+        Err(PoolError::Busy) => Err(TileRenderError::Busy),
+        Err(PoolError::Panicked) => {
+            Err(TileRenderError::Failed("the renderer panicked".to_string()))
+        }
+    }
+}
+
+/// One tile to render and store.
+struct TileRenderJob {
+    tile: OwnedTileRender,
+    l1_key: String,
+    l2_key: storage::CacheKey,
+    entry_ttl: Option<std::time::Duration>,
+}
+
+/// The renders in progress, by L1 key.
+fn tile_flights() -> &'static SingleFlight<Result<bytes::Bytes, TileRenderError>> {
+    static FLIGHTS: std::sync::OnceLock<SingleFlight<Result<bytes::Bytes, TileRenderError>>> =
+        std::sync::OnceLock::new();
+    FLIGHTS.get_or_init(SingleFlight::default)
+}
+
+/// Render a tile and store it in L1 and L2 (always as PNG). The body of a
+/// single flight.
+async fn render_and_cache_tile(
+    state: Arc<AppState>,
+    job: TileRenderJob,
+) -> Result<bytes::Bytes, TileRenderError> {
+    let l1_enabled = state.optimization_config.l1_cache_enabled;
+    // A flight for this key may have landed between this request's cache
+    // lookups and now.
+    if l1_enabled {
+        if let Some(tile) = state.tile_memory_cache.get(&job.l1_key).await {
+            return Ok(tile);
+        }
+    }
+
+    let png = bytes::Bytes::from(render_tile_png_pooled(state.clone(), job.tile).await?);
+
+    if l1_enabled {
+        state
+            .tile_memory_cache
+            .set(&job.l1_key, png.clone(), job.entry_ttl)
+            .await;
+    }
+    let (l2_data, l2_key, entry_ttl) = (png.clone(), job.l2_key, job.entry_ttl);
+    tokio::spawn(async move {
+        let mut cache = state.cache.lock().await;
+        let _ = cache.set(&l2_key, &l2_data, entry_ttl).await;
+    });
+    Ok(png)
 }
 
 // ============================================================================
@@ -1892,7 +2018,10 @@ async fn prefetch_single_tile(state: Arc<AppState>, job: &PrefetchJob, coord: Ti
         ..
     } = job.dims.cache_plan(latest_version.as_ref());
 
-    let TileCacheKeys { l2: cache_key, .. } = tile_cache_keys(
+    let TileCacheKeys {
+        l1: cache_key_str,
+        l2: cache_key,
+    } = tile_cache_keys(
         &job.tile_matrix_set,
         layer,
         style,
@@ -1910,24 +2039,27 @@ async fn prefetch_single_tile(state: Arc<AppState>, job: &PrefetchJob, coord: Ti
         }
     }
 
-    let result = render_tile_png(
-        &state,
-        &TileRender {
-            model,
-            parameter: &parameter,
-            style,
-            style_file: &style_file,
-            tile_matrix_set: &job.tile_matrix_set,
+    // Through the same single flight as GetTile: a request for this neighbour
+    // that arrives while it is being prefetched waits for this render instead
+    // of starting its own, and the tile lands in L1 as well as L2. When the
+    // render pool is saturated the neighbour is simply not prefetched.
+    let render = TileRenderJob {
+        tile: OwnedTileRender {
+            model: model.to_string(),
+            parameter,
+            style: style.to_string(),
+            style_file,
+            tile_matrix_set: job.tile_matrix_set.clone(),
             coord,
-            dims: &job.dims,
+            dims: job.dims.clone(),
         },
-    )
-    .await;
-
-    if let Ok(png_data) = result {
-        let mut cache = state.cache.lock().await;
-        let _ = cache.set(&cache_key, &png_data, entry_ttl).await;
-    }
+        l1_key: cache_key_str.clone(),
+        l2_key: cache_key,
+        entry_ttl,
+    };
+    let _ = tile_flights()
+        .run(&cache_key_str, move || render_and_cache_tile(state, render))
+        .await;
 }
 
 // ============================================================================
@@ -2400,6 +2532,93 @@ mod tests {
     use super::*;
     use crate::tile_version::{LatestVersion, TileRequestDims};
     use wms_common::cache_control::LATEST_MAX_AGE_SECS;
+
+    // ---- Render pool, single flight, formats (WX-058) ----
+
+    #[tokio::test]
+    async fn render_failures_map_to_503_400_and_500() {
+        let busy = render_error_response(&TileRenderError::Busy, false);
+        assert_eq!(busy.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(busy.headers().get(header::RETRY_AFTER).unwrap(), "1");
+
+        let no_data = TileRenderError::Failed(
+            "No data found for gfs/TMP in run 2026-12-01T00:00:00Z at hour 384".to_string(),
+        );
+        let resp = render_error_response(&no_data, true);
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(resp.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let text = String::from_utf8_lossy(&body);
+        assert!(text.contains(r#"locator="run""#), "{text}");
+        // without a named run the same message is the server's problem
+        assert_eq!(
+            render_error_response(&no_data, false).status(),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+        let panicked = TileRenderError::Failed("the renderer panicked".to_string());
+        assert_eq!(
+            render_error_response(&panicked, true).status(),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+    }
+
+    /// The cache-hit hot path: a PNG tile is handed on as the very buffer the
+    /// cache holds (no copy, no pool); JPEG / WebP are transcoded.
+    #[tokio::test]
+    async fn a_png_hit_is_served_from_the_cached_buffer_and_other_formats_are_transcoded() {
+        let png = bytes::Bytes::from(super::super::common::generate_placeholder_image(8, 8));
+        let (out, content_type) = encode_tile(png.clone(), "image/png").await;
+        assert_eq!(content_type, "image/png");
+        assert_eq!(out.as_ptr(), png.as_ptr(), "the PNG was copied");
+
+        let (webp, content_type) = encode_tile(png.clone(), "image/webp").await;
+        assert_eq!(content_type, "image/webp");
+        assert_eq!(&webp[0..4], b"RIFF");
+        let (jpeg, content_type) = encode_tile(png.clone(), "image/jpeg").await;
+        assert_eq!(content_type, "image/jpeg");
+        assert_eq!(&jpeg[0..2], &[0xFF, 0xD8]);
+        // a tile that cannot be transcoded still goes out, as what it is
+        let broken = bytes::Bytes::from_static(b"not a png");
+        let (out, content_type) = encode_tile(broken.clone(), "image/webp").await;
+        assert_eq!((out, content_type), (broken, "image/png"));
+    }
+
+    /// GetTile's miss path, with the real flight map and the real job
+    /// plumbing but a counted render: concurrent identical misses share one
+    /// result and every waiter gets the same bytes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_misses_for_one_tile_share_one_render() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let renders = Arc::new(AtomicUsize::new(0));
+        let key = "WebMercatorQuad:test_SINGLEFLIGHT:default:3_2_1:t6.g4.s00000000";
+        let mut requests = Vec::new();
+        for _ in 0..12 {
+            let renders = renders.clone();
+            requests.push(tokio::spawn(async move {
+                tile_flights()
+                    .run(key, move || async move {
+                        RenderPool::global()
+                            .run_blocking(move || {
+                                renders.fetch_add(1, Ordering::SeqCst);
+                                std::thread::sleep(std::time::Duration::from_millis(40));
+                                bytes::Bytes::from_static(b"png")
+                            })
+                            .await
+                            .map_err(|_| TileRenderError::Busy)
+                    })
+                    .await
+            }));
+        }
+        let mut leaders = 0;
+        for request in requests {
+            let (outcome, led) = request.await.unwrap();
+            assert_eq!(outcome, Some(Ok(bytes::Bytes::from_static(b"png"))));
+            leaders += usize::from(led);
+        }
+        assert_eq!(renders.load(Ordering::SeqCst), 1);
+        assert_eq!(leaders, 1);
+    }
 
     // ---- Request dimensions (WX-055, WX-028, WX-031) ----
 

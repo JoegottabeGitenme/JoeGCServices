@@ -15,7 +15,9 @@ use axum::{
 };
 use clap::Parser;
 use std::{env, net::SocketAddr, sync::Arc};
-use tower_http::{compression::CompressionLayer, cors::CorsLayer, trace::TraceLayer};
+use tower_http::{
+    catch_panic::CatchPanicLayer, compression::CompressionLayer, cors::CorsLayer, trace::TraceLayer,
+};
 use tracing::{info, Level};
 use tracing_subscriber::FmtSubscriber;
 
@@ -301,8 +303,17 @@ async fn async_main(args: Args) -> Result<()> {
         info!("Memory pressure monitoring disabled (set ENABLE_MEMORY_PRESSURE=true to enable)");
     }
 
-    // Build router
-    let app = Router::new()
+    // Limits of the render pool, logged once at startup (RENDER_MAX_CONCURRENCY,
+    // RENDER_MAX_QUEUE, OGC_REQUEST_TIMEOUT_SECS).
+    wms_api::rendering::pool::RenderPool::global();
+    info!(
+        request_timeout = ?wms_api::rendering::pool::request_timeout(),
+        "OGC request time limit"
+    );
+
+    // The map and tile routes: every request is bounded in time. (Only these:
+    // admin and ingest calls may legitimately run for minutes.)
+    let ogc_routes = Router::new()
         // WMS endpoints
         .route("/wms", get(handlers::wms_handler))
         .route("/wms/", get(handlers::wms_handler))
@@ -316,6 +327,13 @@ async fn async_main(args: Args) -> Result<()> {
             "/tiles/:layer/:style/:z/:x/:y",
             get(handlers::xyz_tile_handler),
         )
+        .layer(axum::middleware::from_fn(
+            handlers::common::ogc_request_timeout,
+        ));
+
+    // Build router
+    let app = Router::new()
+        .merge(ogc_routes)
         // Health check
         .route("/health", get(handlers::health_handler))
         .route("/ready", get(handlers::ready_handler))
@@ -436,6 +454,10 @@ async fn async_main(args: Args) -> Result<()> {
         // Layer extensions
         .layer(Extension(state))
         .layer(Extension(prometheus_handle))
+        // A panic in a handler is a 500 response for that request (it used to
+        // drop the connection without one). Inside the trace / CORS layers so
+        // the 500 is logged and carries CORS headers.
+        .layer(CatchPanicLayer::new())
         .layer(TraceLayer::new_for_http())
         .layer(CompressionLayer::new())
         // CSRF guard: inside CORS so preflights are answered first and 403s carry CORS headers
@@ -464,6 +486,38 @@ async fn async_main(args: Args) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    /// WX-058: a handler panic is answered with 500 by the layer `main` puts
+    /// around the routes, and the next request is served normally.
+    #[tokio::test]
+    async fn a_handler_panic_is_a_500_response() {
+        use axum::{body::Body, http::Request, routing::get, Router};
+        use tower::ServiceExt;
+        use tower_http::catch_panic::CatchPanicLayer;
+
+        async fn boom() -> &'static str {
+            panic!("handler bug")
+        }
+        let app = Router::new()
+            .route("/boom", get(boom))
+            .route("/ok", get(|| async { "ok" }))
+            .layer(CatchPanicLayer::new());
+        let request = |path: &str| Request::builder().uri(path).body(Body::empty()).unwrap();
+        let response = app.clone().oneshot(request("/boom")).await.unwrap();
+        assert_eq!(response.status(), 500);
+        let response = app.oneshot(request("/ok")).await.unwrap();
+        assert_eq!(response.status(), 200);
+
+        // ... and `main` installs it, inside the trace layer
+        let source = include_str!("main.rs");
+        let code = &source[..source.find("#[cfg(test)]").unwrap()];
+        let panic_layer = code
+            .find(".layer(CatchPanicLayer::new())")
+            .expect("installed");
+        let trace_layer = code.find(".layer(TraceLayer::new_for_http())").unwrap();
+        assert!(panic_layer < trace_layer);
+        assert!(code.contains("handlers::common::ogc_request_timeout"));
+    }
+
     /// WX-054: startup cache warming must not hold up the listener. It is
     /// spawned after `TcpListener::bind`, never awaited on the way there.
     #[test]

@@ -9,7 +9,7 @@ use std::time::Instant;
 use tracing::{debug, info, warn};
 use wms_common::TileCoord;
 
-use crate::handlers::wmts::{render_tile_png, TileRender};
+use crate::handlers::wmts::{render_tile_png_pooled, OwnedTileRender};
 use crate::state::AppState;
 use crate::tile_version::{
     resolve_latest_version, tile_cache_keys, ResolvedTileDims, TileCacheKeys, TileCachePlan,
@@ -300,16 +300,18 @@ async fn warm_single_tile(
 
     // Render with the renderer GetTile uses, from the dimensions the key was
     // built from, so the warmed entry holds what GetTile would have rendered.
-    let result = render_tile_png(
-        state,
-        &TileRender {
-            model,
-            parameter: &parameter,
-            style,
-            style_file: &style_file,
-            tile_matrix_set: WARMING_TILE_MATRIX_SET,
+    // On the render pool, like every other tile render: warming must not block
+    // the async workers the first requests are served by.
+    let result = render_tile_png_pooled(
+        state.clone(),
+        OwnedTileRender {
+            model: model.to_string(),
+            parameter: parameter.to_string(),
+            style: style.to_string(),
+            style_file: style_file.to_string(),
+            tile_matrix_set: WARMING_TILE_MATRIX_SET.to_string(),
             coord,
-            dims: &resolved_dims,
+            dims: resolved_dims.clone(),
         },
     )
     .await;

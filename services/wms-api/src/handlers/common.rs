@@ -181,6 +181,78 @@ pub fn wmts_exception_with_locator(
 }
 
 // ============================================================================
+// Request time limit
+// ============================================================================
+
+/// The answer to an OGC request that ran out of time: 503 with `Retry-After`,
+/// as the service's own exception document (`/wms` paths get a WMS
+/// ServiceExceptionReport, the tile routes an OWS ExceptionReport).
+pub fn request_timed_out(path: &str, limit: std::time::Duration) -> Response {
+    let message = format!(
+        "The request could not be completed within {} seconds. Try again shortly.",
+        limit.as_secs()
+    );
+    let mut response = if path.starts_with("/wms") {
+        wms_exception(
+            "NoApplicableCode",
+            &message,
+            StatusCode::SERVICE_UNAVAILABLE,
+        )
+    } else {
+        wmts_exception(
+            "NoApplicableCode",
+            &message,
+            StatusCode::SERVICE_UNAVAILABLE,
+        )
+    };
+    response
+        .headers_mut()
+        .insert(header::RETRY_AFTER, header::HeaderValue::from_static("2"));
+    response
+}
+
+/// Answer `request` within `limit`, or with [`request_timed_out`].
+///
+/// Nothing is polled but `request` until it is first pending, so a request
+/// answered straight from the in-memory tile cache does not even arm a timer.
+pub async fn with_request_timeout<F>(
+    path: &str,
+    limit: Option<std::time::Duration>,
+    request: F,
+) -> Response
+where
+    F: std::future::Future<Output = Response>,
+{
+    let Some(limit) = limit else {
+        return request.await;
+    };
+    match tokio::time::timeout(limit, request).await {
+        Ok(response) => response,
+        Err(_) => {
+            tracing::warn!(path = %path, limit_secs = limit.as_secs(), "OGC request timed out");
+            request_timed_out(path, limit)
+        }
+    }
+}
+
+/// Middleware for the WMS / WMTS / XYZ routes: the request time limit
+/// (`OGC_REQUEST_TIMEOUT_SECS`, see `rendering::pool`). A tile render that
+/// outlives its request keeps running and fills the caches, so the retry is a
+/// cache hit.
+pub async fn ogc_request_timeout(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let path = request.uri().path().to_string();
+    with_request_timeout(
+        &path,
+        crate::rendering::pool::request_timeout(),
+        next.run(request),
+    )
+    .await
+}
+
+// ============================================================================
 // Coordinate Conversion
 // ============================================================================
 
@@ -816,6 +888,52 @@ pub struct WmtsDimensionParams {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// WX-058: a request that exceeds the limit is a 503 exception document
+    /// with Retry-After; one that finishes in time is untouched.
+    #[tokio::test]
+    async fn a_request_over_the_time_limit_is_a_503_exception() {
+        use std::time::Duration;
+        let slow = async {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            wmts_exception("unreachable", "", StatusCode::OK)
+        };
+        for (path, marker) in [
+            (
+                "/wmts/rest/gfs_TMP/default/WebMercatorQuad/3/2/1.png",
+                "ows:ExceptionReport",
+            ),
+            ("/tiles/gfs_TMP/default/3/1/2.png", "ows:ExceptionReport"),
+            ("/wms", "ServiceExceptionReport"),
+        ] {
+            let resp = with_request_timeout(path, Some(Duration::from_millis(10)), async {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                wmts_exception("unreachable", "", StatusCode::OK)
+            })
+            .await;
+            assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE, "{path}");
+            assert_eq!(resp.headers().get(header::RETRY_AFTER).unwrap(), "2");
+            let body = axum::body::to_bytes(resp.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            let text = String::from_utf8_lossy(&body);
+            assert!(
+                text.contains(marker) && text.contains("NoApplicableCode"),
+                "{text}"
+            );
+        }
+        drop(slow);
+
+        let fast = async { wmts_exception("Fine", "", StatusCode::OK) };
+        let resp = with_request_timeout("/wmts", Some(Duration::from_secs(5)), fast).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        // no limit configured
+        let fast = async { wmts_exception("Fine", "", StatusCode::OK) };
+        assert_eq!(
+            with_request_timeout("/wmts", None, fast).await.status(),
+            StatusCode::OK
+        );
+    }
 
     #[test]
     fn test_mercator_to_wgs84_origin() {
