@@ -332,27 +332,12 @@ async fn run_server(args: Args) {
                 .allow_origin(Any)
                 .allow_methods(Any)
                 .allow_headers(Any)
-                .expose_headers([
-                    // Standard headers
-                    HeaderName::from_static("cache-control"),
-                    HeaderName::from_static("content-type"),
-                    HeaderName::from_static("etag"),
-                    HeaderName::from_static("x-cache"),
-                    // The seconds a CDN has held the answer. (Not the time it sat in the
-                    // browser's own cache, so clients age data from the body's timestamps.)
-                    HeaderName::from_static("age"),
-                    // Custom EDR PNG headers for frontend consumption
-                    HeaderName::from_static("x-edr-parameter"),
-                    HeaderName::from_static("x-edr-units"),
-                    HeaderName::from_static("x-edr-min"),
-                    HeaderName::from_static("x-edr-max"),
-                    HeaderName::from_static("x-edr-encoding"),
-                    HeaderName::from_static("x-edr-bbox"),
-                    HeaderName::from_static("x-edr-width"),
-                    HeaderName::from_static("x-edr-height"),
-                    HeaderName::from_static("x-edr-valid-time"),
-                    HeaderName::from_static("x-edr-reference-time"),
-                ]),
+                .expose_headers(
+                    handlers::CORS_EXPOSED_HEADERS
+                        .iter()
+                        .map(|name| HeaderName::from_static(name))
+                        .collect::<Vec<_>>(),
+                ),
         );
 
     // Parse listen address

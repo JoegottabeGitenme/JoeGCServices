@@ -304,10 +304,97 @@ pub fn single_slice_only(query: &str, instants: usize, levels: usize) -> Option<
     None
 }
 
+/// The response headers a cross-origin script may read (CORS `Access-Control-Expose-Headers`).
+/// Lower case, as `HeaderName::from_static` requires. Every `X-EDR-*` header a handler sets
+/// must be here, or a browser client's `headers.get` returns null for it (`X-EDR-CRS` was
+/// sent and not exposed, so the SPA always fell back to CRS:84: WX-150).
+pub const CORS_EXPOSED_HEADERS: &[&str] = &[
+    // Standard headers
+    "cache-control",
+    "content-type",
+    "etag",
+    "x-cache",
+    // The seconds a CDN has held the answer. (Not the time it sat in the browser's own
+    // cache, so clients age data from the body's timestamps.)
+    "age",
+    // Custom EDR headers for frontend consumption
+    "x-edr-parameter",
+    "x-edr-units",
+    "x-edr-min",
+    "x-edr-max",
+    "x-edr-encoding",
+    "x-edr-bbox",
+    "x-edr-crs",
+    "x-edr-width",
+    "x-edr-height",
+    "x-edr-valid-time",
+    "x-edr-reference-time",
+    // the level(s) a /corridor answer holds (the corridor is not sampled vertically)
+    "x-edr-corridor-level",
+];
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use chrono::{TimeZone, Utc};
+
+    /// WX-150 (server half): the headers the SPA reads are exposed, and every name is one
+    /// `HeaderName::from_static` accepts (it panics at start-up otherwise).
+    #[test]
+    fn the_edr_headers_clients_read_are_exposed_over_cors() {
+        for wanted in [
+            "x-edr-crs",
+            "x-edr-valid-time",
+            "x-edr-reference-time",
+            "x-edr-bbox",
+            "x-edr-units",
+        ] {
+            assert!(CORS_EXPOSED_HEADERS.contains(&wanted), "{wanted}");
+        }
+        for name in CORS_EXPOSED_HEADERS {
+            assert_eq!(*name, name.to_ascii_lowercase(), "{name}");
+            assert!(
+                axum::http::header::HeaderName::from_bytes(name.as_bytes()).is_ok(),
+                "{name}"
+            );
+        }
+    }
+
+    /// Every `X-EDR-*` header a handler sets is in the expose list.
+    #[test]
+    fn every_x_edr_header_a_handler_sets_is_exposed() {
+        let sources = [
+            include_str!("area.rs"),
+            include_str!("corridor.rs"),
+            include_str!("cube.rs"),
+            include_str!("position.rs"),
+            include_str!("radius.rs"),
+            include_str!("trajectory.rs"),
+            include_str!("locations.rs"),
+            include_str!("mod.rs"),
+        ];
+        let mut missing = Vec::new();
+        for source in sources {
+            for (at, _) in source
+                .match_indices("\"X-EDR-")
+                .chain(source.match_indices("\"x-edr-"))
+            {
+                let name: String = source[at + 1..]
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '-')
+                    .collect::<String>()
+                    .to_ascii_lowercase();
+                // a prefix in a comparison or a doc string, not a header name
+                if name.ends_with('-') {
+                    continue;
+                }
+                if !CORS_EXPOSED_HEADERS.contains(&name.as_str()) && !missing.contains(&name) {
+                    missing.push(name);
+                }
+            }
+        }
+        assert!(missing.is_empty(), "set but not exposed: {missing:?}");
+    }
 
     fn at(d: u32, h: u32, m: u32) -> chrono::DateTime<Utc> {
         Utc.with_ymd_and_hms(2026, 12, d, h, m, 0).unwrap()
