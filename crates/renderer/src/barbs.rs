@@ -49,50 +49,11 @@ const WIND_BARB_SVGS: &[(&str, &str)] = &[
     ("190", include_str!("../assets/wind-barbs/190.svg")),
 ];
 
-/// Speed ranges in m/s for selecting the appropriate wind barb SVG (in knots)
-/// Based on the table from svg-wind-barbs README
-const SPEED_RANGES_MS: &[(f64, f64, &str)] = &[
-    (0.0, 1.0, "0"),
-    (1.0, 2.5, "2"),
-    (2.5, 5.0, "5"),
-    (5.0, 7.5, "10"),
-    (7.5, 10.0, "15"),
-    (10.0, 12.5, "20"),
-    (12.5, 15.0, "25"),
-    (15.0, 17.5, "30"),
-    (17.5, 20.0, "35"),
-    (20.0, 22.5, "40"),
-    (22.5, 25.0, "45"),
-    (25.0, 27.5, "50"),
-    (27.5, 30.0, "55"),
-    (30.0, 32.5, "60"),
-    (32.5, 35.0, "65"),
-    (35.0, 37.5, "70"),
-    (37.5, 40.0, "75"),
-    (40.0, 42.5, "80"),
-    (42.5, 45.0, "85"),
-    (45.0, 47.5, "90"),
-    (47.5, 50.0, "95"),
-    (50.0, 52.5, "100"),
-    (52.5, 55.0, "105"),
-    (55.0, 57.5, "110"),
-    (57.5, 60.0, "115"),
-    (60.0, 62.5, "120"),
-    (62.5, 65.0, "125"),
-    (65.0, 67.5, "130"),
-    (67.5, 70.0, "135"),
-    (70.0, 72.5, "140"),
-    (72.5, 75.0, "145"),
-    (75.0, 77.5, "150"),
-    (77.5, 80.0, "155"),
-    (80.0, 82.5, "160"),
-    (82.5, 85.0, "165"),
-    (85.0, 87.5, "170"),
-    (87.5, 90.0, "175"),
-    (90.0, 92.5, "180"),
-    (92.5, 95.0, "185"),
-    (95.0, 1000.0, "190"), // >= 95.0 m/s
-];
+/// Knots per metre per second (1 kt = 1852 m / 3600 s).
+const KNOTS_PER_MS: f64 = 3600.0 / 1852.0;
+
+/// Fastest glyph in the asset set (knots).
+const MAX_BARB_KNOTS: f64 = 190.0;
 
 /// Configuration for wind barb rendering
 #[derive(Debug, Clone)]
@@ -103,6 +64,9 @@ pub struct BarbConfig {
     pub spacing: u32,
     /// Color of the barb (hex format, e.g., "#000000")
     pub color: String,
+    /// Speed in knots below which the calm symbol (circle) is drawn instead of a
+    /// barb. The conventional value is 2.5 kt: everything that rounds to 0 kt.
+    pub calm_threshold_kt: f64,
 }
 
 impl Default for BarbConfig {
@@ -111,6 +75,7 @@ impl Default for BarbConfig {
             size: 108,
             spacing: 30,
             color: "#000000".to_string(),
+            calm_threshold_kt: 2.5,
         }
     }
 }
@@ -195,20 +160,31 @@ pub fn met_degrees_to_radians(degrees: f32) -> f64 {
     rad
 }
 
-/// Select appropriate wind barb SVG based on wind speed in m/s
-fn select_barb_svg(speed_ms: f64) -> &'static str {
-    for (min, max, knots) in SPEED_RANGES_MS {
-        if speed_ms >= *min && speed_ms < *max {
-            return knots;
-        }
+/// Select the wind barb glyph (its name is its speed in knots) for a speed in m/s.
+///
+/// WMO / NWS convention: the barb shows the speed rounded to the NEAREST 5 kt
+/// (half barb 5, full barb 10, pennant 50), with 1 kt = 1852 m / 3600 s.
+/// Speeds below `calm_threshold_kt` draw the calm circle; a speed at or above the
+/// calm threshold that still rounds to 0 kt draws the bare staff ("2" glyph), which
+/// only happens when a style lowers the threshold below 2.5 kt.
+fn select_barb_svg(speed_ms: f64, calm_threshold_kt: f64) -> &'static str {
+    let kt = speed_ms * KNOTS_PER_MS;
+    // NaN goes to the calm symbol as well.
+    if kt.is_nan() || kt < calm_threshold_kt || kt <= 0.0 {
+        return "0";
     }
-    // Fallback to highest speed if beyond range
-    "190"
+    let rounded = ((kt / 5.0).round() * 5.0).min(MAX_BARB_KNOTS);
+    if rounded < 5.0 {
+        return "2";
+    }
+    // WIND_BARB_SVGS is ["0", "2", "5", "10", ...]: 5 kt is entry 2.
+    let idx = (rounded / 5.0) as usize + 1;
+    WIND_BARB_SVGS[idx.min(WIND_BARB_SVGS.len() - 1)].0
 }
 
 /// Get SVG content for a specific wind barb
-fn get_barb_svg_content(speed_ms: f64) -> Option<&'static str> {
-    let knots = select_barb_svg(speed_ms);
+fn get_barb_svg_content(speed_ms: f64, config: &BarbConfig) -> Option<&'static str> {
+    let knots = select_barb_svg(speed_ms, config.calm_threshold_kt);
     WIND_BARB_SVGS
         .iter()
         .find(|(k, _)| *k == knots)
@@ -403,7 +379,7 @@ pub fn render_wind_barbs(
         let (speed_ms, direction_rad) = uv_to_speed_direction(u, v);
 
         // Get appropriate SVG for this wind speed
-        if let Some(svg_content) = get_barb_svg_content(speed_ms) {
+        if let Some(svg_content) = get_barb_svg_content(speed_ms, config) {
             // Render the SVG barb at this position with rotation
             render_barb_at_position(
                 &mut canvas,
@@ -477,7 +453,7 @@ pub fn render_wind_barbs_aligned(
         let (speed_ms, direction_rad) = uv_to_speed_direction(u, v);
 
         // Get appropriate SVG for this wind speed
-        if let Some(svg_content) = get_barb_svg_content(speed_ms) {
+        if let Some(svg_content) = get_barb_svg_content(speed_ms, config) {
             // Render the SVG barb at this position with rotation
             render_barb_at_position(
                 &mut canvas,
@@ -542,7 +518,7 @@ pub fn render_wind_barbs_from_speed_direction(
         let direction_rad = met_degrees_to_radians(direction_deg);
 
         // Get appropriate SVG for this wind speed
-        if let Some(svg_content) = get_barb_svg_content(speed_ms) {
+        if let Some(svg_content) = get_barb_svg_content(speed_ms, config) {
             // Render the SVG barb at this position with rotation
             render_barb_at_position(
                 &mut canvas,
@@ -614,7 +590,7 @@ pub fn render_wind_barbs_from_speed_direction_aligned(
         let direction_rad = met_degrees_to_radians(direction_deg);
 
         // Get appropriate SVG for this wind speed
-        if let Some(svg_content) = get_barb_svg_content(speed_ms) {
+        if let Some(svg_content) = get_barb_svg_content(speed_ms, config) {
             // Render the SVG barb at this position with rotation
             render_barb_at_position(
                 &mut canvas,
@@ -689,7 +665,7 @@ pub fn render_wind_barbs_from_speed_direction_mercator(
         let direction_rad = met_degrees_to_radians(direction_deg);
 
         // Get appropriate SVG for this wind speed
-        if let Some(svg_content) = get_barb_svg_content(speed_ms) {
+        if let Some(svg_content) = get_barb_svg_content(speed_ms, config) {
             // Render the SVG barb at this position with rotation
             render_barb_at_position(
                 &mut canvas,
@@ -911,12 +887,26 @@ mod tests {
 
     #[test]
     fn test_select_barb_svg() {
-        assert_eq!(select_barb_svg(0.0), "0");
-        assert_eq!(select_barb_svg(1.5), "2");
-        assert_eq!(select_barb_svg(3.0), "5");
-        assert_eq!(select_barb_svg(6.0), "10");
-        assert_eq!(select_barb_svg(26.0), "50");
-        assert_eq!(select_barb_svg(100.0), "190");
+        // nearest 5 kt, 1 kt = 0.514444 m/s
+        let sel = |kt: f64| select_barb_svg(kt / KNOTS_PER_MS, 2.5);
+        assert_eq!(sel(0.0), "0");
+        assert_eq!(sel(2.4), "0");
+        assert_eq!(sel(2.6), "5");
+        assert_eq!(sel(4.0), "5");
+        assert_eq!(sel(7.4), "5");
+        assert_eq!(sel(7.6), "10");
+        assert_eq!(sel(14.5), "15");
+        assert_eq!(sel(33.0), "35");
+        assert_eq!(sel(34.0), "35");
+        assert_eq!(sel(48.0), "50");
+        assert_eq!(sel(63.0), "65");
+        assert_eq!(sel(117.0), "115");
+        assert_eq!(sel(188.0), "190");
+        assert_eq!(sel(400.0), "190");
+        assert_eq!(select_barb_svg(f64::NAN, 2.5), "0");
+        // 10 m/s is 19.4 kt -> 20 kt barb, 26 m/s = 50.5 kt -> 50 kt
+        assert_eq!(select_barb_svg(10.0, 2.5), "20");
+        assert_eq!(select_barb_svg(26.0, 2.5), "50");
     }
 
     #[test]
@@ -1235,16 +1225,15 @@ mod tests {
     }
 
     #[test]
-    fn test_select_barb_svg_boundary_conditions() {
-        // Test at exact boundaries based on SPEED_RANGES_MS
-        // Boundaries: 0-1, 1-2.5, 2.5-5, 5-7.5, etc.
-        assert_eq!(select_barb_svg(0.0), "0");
-        assert_eq!(select_barb_svg(0.99), "0");
-        assert_eq!(select_barb_svg(1.0), "2"); // >= 1.0 is "2"
-        assert_eq!(select_barb_svg(2.49), "2");
-        assert_eq!(select_barb_svg(2.5), "5"); // >= 2.5 is "5"
-        assert_eq!(select_barb_svg(4.99), "5");
-        assert_eq!(select_barb_svg(5.0), "10"); // >= 5.0 is "10"
+    fn test_select_barb_svg_calm_threshold() {
+        // The style's calm threshold (knots) decides between circle and staff.
+        let sel = |kt: f64, calm: f64| select_barb_svg(kt / KNOTS_PER_MS, calm);
+        assert_eq!(sel(0.5, 1.0), "0");
+        assert_eq!(sel(1.5, 1.0), "2"); // bare staff: not calm, rounds to 0 kt
+        assert_eq!(sel(1.5, 2.5), "0");
+        assert_eq!(sel(2.6, 2.5), "5");
+        assert_eq!(sel(4.0, 5.0), "0"); // a wider calm band wins over rounding
+        assert_eq!(sel(0.0, 0.0), "0");
     }
 
     #[test]
@@ -1279,8 +1268,9 @@ mod tests {
     #[test]
     fn test_get_barb_svg_content_returns_some() {
         // Valid speeds should return Some SVG content
-        assert!(get_barb_svg_content(0.0).is_some());
-        assert!(get_barb_svg_content(10.0).is_some());
-        assert!(get_barb_svg_content(50.0).is_some());
+        let config = BarbConfig::default();
+        assert!(get_barb_svg_content(0.0, &config).is_some());
+        assert!(get_barb_svg_content(10.0, &config).is_some());
+        assert!(get_barb_svg_content(50.0, &config).is_some());
     }
 }

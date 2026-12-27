@@ -168,6 +168,7 @@ fn test_barb_config_custom() {
         size: 64,
         spacing: 50,
         color: "#FF0000".to_string(),
+        ..Default::default()
     };
 
     assert_eq!(config.size, 64);
@@ -388,6 +389,7 @@ fn test_barb_orientation_all_eight_compass_directions() {
         size: 108,
         spacing: n as u32,
         color: "#000000".to_string(),
+        ..Default::default()
     };
     let speed = 13.0f32; // 25 kt: two full feathers and a half one
     for from_deg in [0.0f64, 45.0, 90.0, 135.0, 180.0, 225.0, 270.0, 315.0] {
@@ -418,6 +420,7 @@ fn test_westerly_barb_staff_points_west() {
         size: 108,
         spacing: n as u32,
         color: "#000000".to_string(),
+        ..Default::default()
     };
     let px = render_wind_barbs(&vec![13.0; n * n], &vec![0.0; n * n], n, n, &cfg);
     let (mut min_x, mut max_x) = (n, 0usize);

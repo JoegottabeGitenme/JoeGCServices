@@ -15,6 +15,7 @@ fn main() {
         size: 40,
         spacing: 50,
         color: "#000000".to_string(),
+        ..Default::default()
     };
 
     let positions = calculate_barb_positions(width, height, config.spacing);

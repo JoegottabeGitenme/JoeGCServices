@@ -21,6 +21,7 @@ fn single_barb_uv(u: f32, v: f32, n: usize) -> Vec<u8> {
         size: 108,
         spacing: n as u32,
         color: "#000000".to_string(),
+        ..Default::default()
     };
     render_wind_barbs(&vec![u; n * n], &vec![v; n * n], n, n, &cfg)
 }
@@ -130,6 +131,7 @@ fn speed_direction_path_draws_the_same_barb_as_uv_path() {
         size: 108,
         spacing: n as u32,
         color: "#000000".to_string(),
+        ..Default::default()
     };
     for from_deg in [0.0f32, 60.0, 90.0, 200.0, 270.0, 330.0] {
         let speed = 13.0f32;
@@ -187,6 +189,7 @@ fn southern_hemisphere_barbs_are_mirrored_finding() {
         size: 108,
         spacing: 64, // 2.5 degrees on these boxes
         color: "#000000".to_string(),
+        ..Default::default()
     };
     let u = vec![0.0f32; n * n];
     let v = vec![-13.0f32; n * n]; // 25 kt from the north everywhere

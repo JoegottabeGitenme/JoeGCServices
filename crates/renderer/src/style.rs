@@ -221,6 +221,9 @@ impl WindBarbStyle {
             size: self.size as u32,
             spacing: self.spacing,
             color: self.color.clone(),
+            // `calm_threshold` is in display units, which are knots for every
+            // wind_barbs style (`units: "kt"`).
+            calm_threshold_kt: self.calm_threshold as f64,
         }
     }
 }

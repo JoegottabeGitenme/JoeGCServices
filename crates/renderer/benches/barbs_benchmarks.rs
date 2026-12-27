@@ -215,6 +215,7 @@ fn bench_render_wind_barbs(c: &mut Criterion) {
             size: 40,
             spacing,
             color: "#000000".to_string(),
+            ..Default::default()
         };
 
         // Count expected barbs for throughput
@@ -299,6 +300,7 @@ fn bench_barb_size_impact(c: &mut Criterion) {
             size,
             spacing: 50,
             color: "#000000".to_string(),
+            ..Default::default()
         };
 
         group.bench_with_input(BenchmarkId::new("size", size), &config, |b, cfg| {
@@ -411,6 +413,7 @@ fn bench_tile_expansion_comparison(c: &mut Criterion) {
         size: 108, // Default barb size
         spacing: 30,
         color: "#000000".to_string(),
+        ..Default::default()
     };
 
     // Benchmark 1: No expansion (baseline, has edge artifacts)
@@ -502,6 +505,7 @@ fn bench_tile_expansion_full_pipeline(c: &mut Criterion) {
         size: 108,
         spacing: 30,
         color: "#000000".to_string(),
+        ..Default::default()
     };
 
     // Full pipeline: render + crop + PNG encode
@@ -542,6 +546,7 @@ fn bench_buffer_size_comparison(c: &mut Criterion) {
         size: 108,
         spacing: 30,
         color: "#000000".to_string(),
+        ..Default::default()
     };
 
     // Test various buffer sizes: 30, 45, 60, 80, 100, 120
