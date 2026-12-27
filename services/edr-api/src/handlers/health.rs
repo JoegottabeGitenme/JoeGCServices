@@ -68,6 +68,10 @@ pub async fn ready_handler(Extension(state): Extension<Arc<AppState>>) -> Respon
 pub async fn metrics_handler(
     Extension(prometheus_handle): Extension<PrometheusHandle>,
 ) -> Response {
+    // Reads answered from a finer pyramid level because the chosen level's data object was
+    // not in the store (grid-processor keeps the count; it has no metrics dependency).
+    metrics::counter!("pyramid_level_fallbacks_total")
+        .absolute(grid_processor::pyramid_level_fallbacks());
     let metrics = prometheus_handle.render();
 
     Response::builder()
