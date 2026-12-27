@@ -887,6 +887,7 @@ fn finding_simple_packing_padding_bits_become_extra_values() {
          unpack_data() tail: {:?}",
         &ours[33..]
     );
+    report(compare_values("6-bit simple packing", &ours, &theirs));
 }
 
 // ---------------------------------------------------------------------------------------

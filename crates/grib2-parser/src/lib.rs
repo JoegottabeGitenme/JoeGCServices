@@ -193,16 +193,21 @@ impl Grib2Message {
                 .map_err(|e| Grib2Error::UnpackingError(format!("Failed to decode values: {}", e)))?
                 .collect();
 
-            // A bitmap (Section 6) is whole bytes, and the grib crate yields one value per bit,
-            // so when the grid's point count is not a multiple of 8 the padding bits come out as
-            // trailing NaNs: HRRR's simulated brightness temperature (1799 x 1059 = 1905141
-            // points, 3 bits of padding) decoded to 1905144 values and the ingester then refused
-            // it as a grid of the wrong size. Only trailing NaNs are dropped, never a real value.
+            // Sections 6 and 7 are whole octets, and the grib crate yields one value for
+            // everything it finds in them, so up to 7 surplus "values" are padding:
+            // - with a bitmap, one per padding bit, as trailing NaNs: HRRR's simulated
+            //   brightness temperature (1799 x 1059 = 1905141 points, 3 bits of padding)
+            //   decoded to 1905144 values;
+            // - without one, simple packing with fewer than 8 bits per value leaves room for
+            //   whole values in the last octet of Section 7; they decode to the reference
+            //   value, not NaN (35 points x 6 bits = 210 bits, padded to 216 = 36 values).
+            // Either way the ingester then refused the field as a grid of the wrong size.
+            // The grid has exactly Ni x Nj points; fewer than 8 extra are never data.
             let expected = self.grid_definition.num_points_longitude as usize
                 * self.grid_definition.num_points_latitude as usize;
             if expected > 0
                 && values.len() > expected
-                && values[expected..].iter().all(|v| v.is_nan())
+                && (values.len() - expected < 8 || values[expected..].iter().all(|v| v.is_nan()))
             {
                 values.truncate(expected);
             }
