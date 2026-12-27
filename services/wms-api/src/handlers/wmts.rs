@@ -22,9 +22,9 @@ use wms_common::{cache_control::TimeSelection, tile::wgs84_tile_to_latlon_bounds
 
 use super::common::{
     convert_png_to_jpeg, convert_png_to_webp, get_valid_styles_from_file,
-    get_wmts_styles_xml_from_file, layers_message, parse_layer_names, resolve_capabilities_filter,
-    wmts_exception, wmts_exception_with_locator, CapabilitiesDoc, DimensionParams,
-    WmtsDimensionParams,
+    get_wmts_styles_xml_from_file, layers_message, match_advertised_time, parse_iso8601_timestamp,
+    parse_layer_names, resolve_capabilities_filter, wmts_exception, wmts_exception_with_locator,
+    CapabilitiesDoc, DimensionParams, WmtsDimensionParams, OBSERVATION_TIME_TOLERANCE_SECS,
 };
 use crate::layer_config::LayerConfigRegistry;
 use crate::model_config::ModelDimensionRegistry;
@@ -98,10 +98,17 @@ impl WmtsKvpParams {
         params.tile_row = map.get("TILEROW").and_then(|v| v.parse().ok());
         params.tile_col = map.get("TILECOL").and_then(|v| v.parse().ok());
         params.format = map.get("FORMAT").cloned();
-        params.time = map.get("TIME").cloned();
-        params.run = map.get("RUN").cloned();
-        params.forecast = map.get("FORECAST").cloned();
-        params.elevation = map.get("ELEVATION").cloned();
+        // A WMTS dimension is requested under its identifier (WMTS 1.0.0
+        // 7.2.2.1). The WMS spelling `DIM_<name>` is accepted as well.
+        let dimension = |name: &str| {
+            map.get(name)
+                .or_else(|| map.get(&format!("DIM_{name}")))
+                .cloned()
+        };
+        params.time = dimension("TIME");
+        params.run = dimension("RUN");
+        params.forecast = dimension("FORECAST");
+        params.elevation = dimension("ELEVATION");
         params
     }
 }
@@ -329,131 +336,21 @@ pub async fn wmts_kvp_handler(
                 return e.into_response();
             }
 
-            let mut dimensions = DimensionParams {
-                time: params.time.clone(),
-                run: params.run.clone(),
-                forecast: params.forecast.clone(),
-                elevation: params.elevation.clone(),
-            };
-
-            let model = layer.split('_').next().unwrap_or("");
-            let parameter = layer
-                .split('_')
-                .skip(1)
-                .collect::<Vec<_>>()
-                .join("_")
-                .to_uppercase();
-
-            // Validate dimension values against advertised values
-            // Per WMTS 1.0.0 spec, "default" means use the advertised default value
-            use super::common::is_default_dimension_value;
-
-            if let Some(availability) = availability_for_validation(
+            let dimensions = match request_tile_dimensions(
                 &state,
-                model,
-                &parameter,
-                params.time.as_deref(),
-                params.run.as_deref(),
-                params.forecast.as_deref(),
-                params.elevation.as_deref(),
+                &layer,
+                DimensionParams {
+                    time: params.time.clone(),
+                    run: params.run.clone(),
+                    forecast: params.forecast.clone(),
+                    elevation: params.elevation.clone(),
+                },
             )
             .await
             {
-                // Validate elevation if provided (skip if "default")
-                if let Some(ref elev) = params.elevation {
-                    if !is_default_dimension_value(elev) && !availability.levels.is_empty() {
-                        let elev_normalized = elev.replace("_", " ");
-                        let is_valid = availability.levels.iter().any(|l| {
-                            l.eq_ignore_ascii_case(&elev_normalized) || l.eq_ignore_ascii_case(elev)
-                        });
-                        if !is_valid {
-                            return wmts_exception_with_locator(
-                                "InvalidParameterValue",
-                                &format!(
-                                    "ELEVATION '{}' is not valid for layer '{}'. Valid values: {}",
-                                    elev,
-                                    layer,
-                                    availability.levels.join(", ")
-                                ),
-                                Some("elevation"),
-                                StatusCode::BAD_REQUEST,
-                            );
-                        }
-                    }
-                }
-
-                // Validate forecast hour if provided (skip if "default")
-                if let Some(ref forecast) = params.forecast {
-                    if !is_default_dimension_value(forecast)
-                        && !availability.forecast_hours.is_empty()
-                    {
-                        if let Ok(fh) = forecast.parse::<i32>() {
-                            if !availability.forecast_hours.contains(&fh) {
-                                return wmts_exception_with_locator(
-                                    "InvalidParameterValue",
-                                    &format!("FORECAST '{}' is not valid for layer '{}'. Valid values: {:?}",
-                                        forecast, layer, availability.forecast_hours),
-                                    Some("forecast"),
-                                    StatusCode::BAD_REQUEST,
-                                );
-                            }
-                        }
-                    }
-                }
-
-                // Validate run/time if provided (skip if "default" or "latest")
-                if let Some(ref run) = params.run {
-                    if run != "latest"
-                        && !is_default_dimension_value(run)
-                        && !availability.times.is_empty()
-                    {
-                        let is_valid = availability.times.iter().any(|t| t == run);
-                        if !is_valid {
-                            return wmts_exception_with_locator(
-                                "InvalidParameterValue",
-                                &format!("RUN '{}' is not valid for layer '{}'", run, layer),
-                                Some("run"),
-                                StatusCode::BAD_REQUEST,
-                            );
-                        }
-                    }
-                }
-                if let Some(ref time) = params.time {
-                    if time != "latest"
-                        && !is_default_dimension_value(time)
-                        && !availability.times.is_empty()
-                    {
-                        let is_valid = availability.times.iter().any(|t| t == time);
-                        if !is_valid {
-                            // Snap to nearest available time within 2 minutes
-                            // (observation data like MRMS rotates every 2 min)
-                            if let Some(nearest) = find_nearest_time(
-                                time,
-                                &availability.times,
-                                chrono::Duration::minutes(2),
-                            ) {
-                                debug!(
-                                    requested = %time,
-                                    snapped = %nearest,
-                                    layer = %layer,
-                                    "TIME snapped to nearest available value"
-                                );
-                                dimensions.time = Some(nearest);
-                            } else {
-                                return wmts_exception_with_locator(
-                                    "InvalidParameterValue",
-                                    &format!("TIME '{}' is not valid for layer '{}' and no nearby time found within 2 minutes", time, layer),
-                                    Some("time"),
-                                    StatusCode::BAD_REQUEST,
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-
-            let (forecast_hour, observation_time, run) =
-                dimensions.parse_for_layer(model, &state.model_dimensions);
+                Ok(dimensions) => dimensions,
+                Err(e) => return e.into_response(),
+            };
 
             wmts_get_tile(
                 state,
@@ -463,10 +360,7 @@ pub async fn wmts_kvp_handler(
                 z,
                 tile_col,
                 tile_row,
-                forecast_hour,
-                observation_time,
-                run,
-                dimensions.effective_elevation(),
+                dimensions,
                 format,
             )
             .await
@@ -521,126 +415,21 @@ pub async fn wmts_rest_handler(
         return e.into_response();
     }
 
-    let mut dimensions = DimensionParams {
-        time: params.time.clone(),
-        run: params.run.clone(),
-        forecast: params.forecast.clone(),
-        elevation: params.elevation.clone(),
-    };
-
-    let model = layer.split('_').next().unwrap_or("");
-    let parameter = layer
-        .split('_')
-        .skip(1)
-        .collect::<Vec<_>>()
-        .join("_")
-        .to_uppercase();
-
-    // Validate dimension values against advertised values
-    // Per WMTS 1.0.0 spec, "default" means use the advertised default value
-    use super::common::is_default_dimension_value;
-
-    if let Some(availability) = availability_for_validation(
+    let dimensions = match request_tile_dimensions(
         &state,
-        model,
-        &parameter,
-        params.time.as_deref(),
-        params.run.as_deref(),
-        params.forecast.as_deref(),
-        params.elevation.as_deref(),
+        layer,
+        DimensionParams {
+            time: params.time,
+            run: params.run,
+            forecast: params.forecast,
+            elevation: params.elevation,
+        },
     )
     .await
     {
-        // Validate elevation if provided (skip if "default")
-        if let Some(ref elev) = params.elevation {
-            if !is_default_dimension_value(elev) && !availability.levels.is_empty() {
-                let elev_normalized = elev.replace("_", " ");
-                let is_valid = availability.levels.iter().any(|l| {
-                    l.eq_ignore_ascii_case(&elev_normalized) || l.eq_ignore_ascii_case(elev)
-                });
-                if !is_valid {
-                    return wmts_exception_with_locator(
-                        "InvalidParameterValue",
-                        &format!(
-                            "ELEVATION '{}' is not valid for layer '{}'. Valid values: {}",
-                            elev,
-                            layer,
-                            availability.levels.join(", ")
-                        ),
-                        Some("elevation"),
-                        StatusCode::BAD_REQUEST,
-                    );
-                }
-            }
-        }
-
-        // Validate forecast hour if provided (skip if "default")
-        if let Some(ref forecast) = params.forecast {
-            if !is_default_dimension_value(forecast) && !availability.forecast_hours.is_empty() {
-                if let Ok(fh) = forecast.parse::<i32>() {
-                    if !availability.forecast_hours.contains(&fh) {
-                        return wmts_exception_with_locator(
-                            "InvalidParameterValue",
-                            &format!(
-                                "FORECAST '{}' is not valid for layer '{}'. Valid values: {:?}",
-                                forecast, layer, availability.forecast_hours
-                            ),
-                            Some("forecast"),
-                            StatusCode::BAD_REQUEST,
-                        );
-                    }
-                }
-            }
-        }
-
-        // Validate run/time if provided (skip if "default" or "latest")
-        if let Some(ref run) = params.run {
-            if run != "latest" && !is_default_dimension_value(run) && !availability.times.is_empty()
-            {
-                let is_valid = availability.times.iter().any(|t| t == run);
-                if !is_valid {
-                    return wmts_exception_with_locator(
-                        "InvalidParameterValue",
-                        &format!("RUN '{}' is not valid for layer '{}'", run, layer),
-                        Some("run"),
-                        StatusCode::BAD_REQUEST,
-                    );
-                }
-            }
-        }
-        if let Some(ref time) = params.time {
-            if time != "latest"
-                && !is_default_dimension_value(time)
-                && !availability.times.is_empty()
-            {
-                let is_valid = availability.times.iter().any(|t| t == time);
-                if !is_valid {
-                    // Snap to nearest available time within 2 minutes
-                    if let Some(nearest) =
-                        find_nearest_time(time, &availability.times, chrono::Duration::minutes(2))
-                    {
-                        debug!(
-                            requested = %time,
-                            snapped = %nearest,
-                            layer = %layer,
-                            "TIME snapped to nearest available value (REST)"
-                        );
-                        dimensions.time = Some(nearest);
-                    } else {
-                        return wmts_exception_with_locator(
-                            "InvalidParameterValue",
-                            &format!("TIME '{}' is not valid for layer '{}' and no nearby time found within 2 minutes", time, layer),
-                            Some("time"),
-                            StatusCode::BAD_REQUEST,
-                        );
-                    }
-                }
-            }
-        }
-    }
-
-    let (forecast_hour, observation_time, run) =
-        dimensions.parse_for_layer(model, &state.model_dimensions);
+        Ok(dimensions) => dimensions,
+        Err(e) => return e.into_response(),
+    };
 
     // The format is the one the URL's extension names, i.e. the `format` of the
     // ResourceURL template the client used.
@@ -652,91 +441,258 @@ pub async fn wmts_rest_handler(
         z,
         col,
         row,
-        forecast_hour,
-        observation_time,
-        run,
-        dimensions.elevation.as_deref(),
+        dimensions,
         format,
     )
     .await
 }
 
 // ============================================================================
-// Dimension validation input
+// Request dimensions (one implementation for the KVP, REST and XYZ routes)
 // ============================================================================
 
-/// A dimension value the request names, or `None` when it is absent or one of
-/// the keywords that mean "the server picks" (`default`, `latest`): those are
-/// never validated against the catalog.
+/// A dimension value the request names, or `None` when it is absent, empty or
+/// one of the keywords that mean "the server picks" (`default`, `latest`,
+/// `current`): those are never validated against the catalog.
 fn named_dimension(value: Option<&str>) -> Option<&str> {
-    value.filter(|v| *v != "latest" && !super::common::is_default_dimension_value(v))
+    value.filter(|v| {
+        !v.is_empty()
+            && !v.eq_ignore_ascii_case("latest")
+            && !v.eq_ignore_ascii_case("current")
+            && !super::common::is_default_dimension_value(v)
+    })
 }
 
-/// Whether `availability` contains every dimension value the request names,
-/// by the rules of the validation in the KVP and REST handlers. Used to decide
-/// whether a memoised availability is good enough to validate this request or
-/// has to be refreshed first (a scan newer than the memo).
-fn availability_covers(
-    availability: &storage::ParameterAvailability,
-    time: Option<&str>,
-    run: Option<&str>,
-    forecast: Option<&str>,
-    elevation: Option<&str>,
-) -> bool {
-    let level_ok = named_dimension(elevation).is_none_or(|elev| {
-        let normalized = elev.replace('_', " ");
-        availability.levels.is_empty()
-            || availability
+/// A tile request rejected for one of its dimension values.
+#[derive(Debug, PartialEq, Eq)]
+struct TileDimensionError {
+    /// The WMTS parameter at fault (exception `locator`).
+    locator: &'static str,
+    message: String,
+}
+
+impl TileDimensionError {
+    fn into_response(self) -> Response {
+        wmts_exception_with_locator(
+            "InvalidParameterValue",
+            &self.message,
+            Some(self.locator),
+            StatusCode::BAD_REQUEST,
+        )
+    }
+}
+
+/// The dimensions of a tile request, resolved to what is rendered and keyed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TileDimensions {
+    /// `FORECAST` (forecast models).
+    forecast_hour: Option<u32>,
+    /// `TIME` (observation models): the advertised time the request matched.
+    observation_time: Option<chrono::DateTime<chrono::Utc>>,
+    /// `RUN` (forecast models): the model run to draw; `None` is the newest
+    /// run that has the forecast hour.
+    run: Option<chrono::DateTime<chrono::Utc>>,
+    /// `ELEVATION` as the catalog spells it; `None` is the layer's default.
+    elevation: Option<String>,
+}
+
+/// Resolve and validate the dimension parameters of a tile request for
+/// `layer` (of `model`), the same way for every route.
+///
+/// Always: values that cannot be read are an error (`FORECAST=six`,
+/// `RUN=yesterday`, `TIME=2026-12-01`), not a silent fall-back to the default
+/// ([`DimensionParams::validate_for_layer`], shared with WMS). `default` (and
+/// `latest` / `current` for a time) select the default. Dimensions the layer
+/// does not have are ignored.
+///
+/// With the layer's `availability`: a value must be one the capabilities
+/// advertise.
+/// - `ELEVATION`: an advertised level (case-insensitive, `_` for a space);
+///   resolved to the catalog's spelling, which is what the data lookup and the
+///   cache key need.
+/// - `FORECAST`: an advertised hour.
+/// - `RUN`: an advertised run, compared as instants. It then selects the
+///   dataset; it used to be validated and ignored.
+/// - `TIME` (observation layers): within
+///   [`OBSERVATION_TIME_TOLERANCE_SECS`] of an advertised time, and resolved
+///   to that time. The catalog lookup takes the nearest scan however far away
+///   it is, so an unbounded TIME drew some other scan with HTTP 200.
+fn resolve_tile_dimensions(
+    layer: &str,
+    model: &str,
+    registry: &ModelDimensionRegistry,
+    requested: &DimensionParams,
+    availability: Option<&ParameterAvailability>,
+) -> Result<TileDimensions, TileDimensionError> {
+    if let Err(e) = requested.validate_for_layer(model, registry) {
+        let locator = if e.message.starts_with("TIME") {
+            "time"
+        } else if e.message.starts_with("RUN") {
+            "run"
+        } else {
+            "forecast"
+        };
+        return Err(TileDimensionError {
+            locator,
+            message: e.message,
+        });
+    }
+
+    let (forecast_hour, observation_time, run) = requested.parse_for_layer(model, registry);
+    let mut dimensions = TileDimensions {
+        forecast_hour,
+        observation_time,
+        run,
+        elevation: named_dimension(requested.elevation.as_deref()).map(str::to_string),
+    };
+    let Some(availability) = availability else {
+        return Ok(dimensions);
+    };
+
+    if let Some(elevation) = dimensions.elevation.as_deref() {
+        if !availability.levels.is_empty() {
+            let normalized = elevation.replace('_', " ");
+            let level = availability
                 .levels
                 .iter()
-                .any(|l| l.eq_ignore_ascii_case(&normalized) || l.eq_ignore_ascii_case(elev))
-    });
-    let forecast_ok = named_dimension(forecast).is_none_or(|hour| {
-        availability.forecast_hours.is_empty()
-            || hour
-                .parse::<i32>()
-                .map_or(true, |h| availability.forecast_hours.contains(&h))
-    });
-    let run_ok = named_dimension(run).is_none_or(|run| {
-        availability.times.is_empty() || availability.times.iter().any(|t| t == run)
-    });
-    let time_ok = named_dimension(time).is_none_or(|time| {
-        availability.times.is_empty()
-            || availability.times.iter().any(|t| t == time)
-            || find_nearest_time(time, &availability.times, chrono::Duration::minutes(2)).is_some()
-    });
-    level_ok && forecast_ok && run_ok && time_ok
+                .find(|l| l.eq_ignore_ascii_case(&normalized) || l.eq_ignore_ascii_case(elevation));
+            match level {
+                Some(level) => dimensions.elevation = Some(level.clone()),
+                None => {
+                    return Err(TileDimensionError {
+                        locator: "elevation",
+                        message: format!(
+                            "ELEVATION '{}' is not valid for layer '{}'. Valid values: {}",
+                            elevation,
+                            layer,
+                            availability.levels.join(", ")
+                        ),
+                    })
+                }
+            }
+        }
+    }
+
+    if let Some(hour) = dimensions.forecast_hour {
+        let advertised =
+            i32::try_from(hour).is_ok_and(|hour| availability.forecast_hours.contains(&hour));
+        if !availability.forecast_hours.is_empty() && !advertised {
+            return Err(TileDimensionError {
+                locator: "forecast",
+                message: format!(
+                    "FORECAST '{}' is not valid for layer '{}'. Valid values: {:?}",
+                    hour, layer, availability.forecast_hours
+                ),
+            });
+        }
+    }
+
+    if let Some(requested_run) = dimensions.run {
+        let advertised = availability
+            .times
+            .iter()
+            .filter_map(|t| parse_iso8601_timestamp(t))
+            .any(|t| t == requested_run);
+        if !availability.times.is_empty() && !advertised {
+            return Err(TileDimensionError {
+                locator: "run",
+                message: format!(
+                    "RUN '{}' is not valid for layer '{}'",
+                    requested_run.format("%Y-%m-%dT%H:%M:%SZ"),
+                    layer
+                ),
+            });
+        }
+    }
+
+    if let Some(requested_time) = dimensions.observation_time {
+        if !availability.times.is_empty() {
+            match match_advertised_time(
+                requested_time,
+                &availability.times,
+                OBSERVATION_TIME_TOLERANCE_SECS,
+            ) {
+                Some(advertised) => dimensions.observation_time = Some(advertised),
+                None => {
+                    return Err(TileDimensionError {
+                        locator: "time",
+                        message: format!(
+                            "TIME '{}' is not valid for layer '{}' and no time within {} seconds of it is available",
+                            requested_time.format("%Y-%m-%dT%H:%M:%SZ"),
+                            layer,
+                            OBSERVATION_TIME_TOLERANCE_SECS
+                        ),
+                    })
+                }
+            }
+        }
+    }
+
+    Ok(dimensions)
 }
 
-/// The layer's available dimension values, for validating a tile request, or
-/// `None` when there is nothing to validate against.
+/// [`resolve_tile_dimensions`] for a request: fetches the layer's availability
+/// when (and only when) the request names a dimension value.
 ///
 /// No catalog access at all for a request that names no dimension (the usual
-/// map tile), and a per-layer memo ([`AvailabilityMemo`]) for the others, so a
-/// tile that is in the cache is not held up by an aggregate query per request.
-async fn availability_for_validation(
+/// map tile) or whose values are malformed, and a per-layer memo
+/// ([`AvailabilityMemo`]) for the others, so a tile that is in the cache is
+/// not held up by an aggregate query per request. The memo is refreshed before
+/// a value is rejected (a scan or run newer than the memo).
+async fn request_tile_dimensions(
     state: &AppState,
-    model: &str,
-    parameter: &str,
-    time: Option<&str>,
-    run: Option<&str>,
-    forecast: Option<&str>,
-    elevation: Option<&str>,
-) -> Option<Arc<storage::ParameterAvailability>> {
-    if [time, run, forecast, elevation]
-        .into_iter()
-        .all(|value| named_dimension(value).is_none())
-    {
-        return None;
+    layer: &str,
+    requested: DimensionParams,
+) -> Result<TileDimensions, TileDimensionError> {
+    let registry = &state.model_dimensions;
+    let model = layer.split('_').next().unwrap_or("");
+    // Syntax first; this is also the whole answer when nothing is named.
+    let unchecked = resolve_tile_dimensions(layer, model, registry, &requested, None)?;
+    let names_a_dimension = [
+        &requested.time,
+        &requested.run,
+        &requested.forecast,
+        &requested.elevation,
+    ]
+    .into_iter()
+    .any(|value| named_dimension(value.as_deref()).is_some());
+    if !names_a_dimension {
+        return Ok(unchecked);
     }
-    AvailabilityMemo::global()
+
+    // The catalog parameter whose datasets carry the layer's dimensions: the
+    // configured spelling of the parameter (mixed case for some NetCDF
+    // sources), or the first component of a composite layer.
+    let requested_parameter = layer
+        .split('_')
+        .skip(1)
+        .collect::<Vec<_>>()
+        .join("_")
+        .to_uppercase();
+    let parameter = if requested_parameter == crate::tile_version::WIND_BARBS_PARAMETER {
+        wind_barb_components(model)[0].to_string()
+    } else {
+        state
+            .layer_configs
+            .read()
+            .await
+            .get_layer_by_param(model, &requested_parameter)
+            .map(|layer| layer.parameter.clone())
+            .unwrap_or(requested_parameter)
+    };
+
+    let availability = AvailabilityMemo::global()
         .get(
             model,
-            parameter,
-            |availability| availability_covers(availability, time, run, forecast, elevation),
-            || state.catalog.get_parameter_availability(model, parameter),
+            &parameter,
+            |availability| {
+                resolve_tile_dimensions(layer, model, registry, &requested, Some(availability))
+                    .is_ok()
+            },
+            || state.catalog.get_parameter_availability(model, &parameter),
         )
-        .await
+        .await;
+    resolve_tile_dimensions(layer, model, registry, &requested, availability.as_deref())
 }
 
 /// The variables of the RESTful tile `ResourceURL` template, in the order the
@@ -962,16 +918,23 @@ pub async fn xyz_tile_handler(
         return e.into_response();
     }
 
-    let dimensions = DimensionParams {
-        time: params.time.clone(),
-        run: params.run.clone(),
-        forecast: params.forecast.clone(),
-        elevation: params.elevation.clone(),
+    // Same dimension rules as the KVP and REST routes (this route used to pass
+    // any value straight through).
+    let dimensions = match request_tile_dimensions(
+        &state,
+        &layer,
+        DimensionParams {
+            time: params.time,
+            run: params.run,
+            forecast: params.forecast,
+            elevation: params.elevation,
+        },
+    )
+    .await
+    {
+        Ok(dimensions) => dimensions,
+        Err(e) => return e.into_response(),
     };
-
-    let model = layer.split('_').next().unwrap_or("");
-    let (forecast_hour, observation_time, run) =
-        dimensions.parse_for_layer(model, &state.model_dimensions);
 
     // XYZ always uses WebMercatorQuad; the format follows the file extension
     wmts_get_tile(
@@ -982,10 +945,7 @@ pub async fn xyz_tile_handler(
         z,
         x,
         y_val,
-        forecast_hour,
-        observation_time,
-        run,
-        dimensions.elevation.as_deref(),
+        dimensions,
         format,
     )
     .await
@@ -1224,10 +1184,7 @@ async fn wmts_get_tile(
     z: u32,
     x: u32,
     y: u32,
-    forecast_hour: Option<u32>,
-    observation_time: Option<chrono::DateTime<chrono::Utc>>,
-    run: Option<chrono::DateTime<chrono::Utc>>,
-    elevation: Option<&str>,
+    dimensions: TileDimensions,
     format: &str,
 ) -> Response {
     use crate::metrics::Timer;
@@ -1266,7 +1223,13 @@ async fn wmts_get_tile(
     // We must NOT convert spaces to underscores here - that breaks catalog lookup.
     // A request without ELEVATION is a request for the layer's default level;
     // `ResolvedTileDims` carries that to the key and to neighbour prefetch.
-    let default_level: Option<String> = match elevation {
+    let TileDimensions {
+        forecast_hour,
+        observation_time,
+        run,
+        elevation: requested_elevation,
+    } = dimensions;
+    let default_level: Option<String> = match requested_elevation {
         Some(_) => None,
         None => {
             let configs = state.layer_configs.read().await;
@@ -1281,7 +1244,7 @@ async fn wmts_get_tile(
         observation_time,
         run,
         forecast_hour,
-        elevation,
+        requested_elevation.as_deref(),
         default_level.as_deref(),
     );
     let elevation = resolved_dims.elevation.as_deref();
@@ -1294,8 +1257,9 @@ async fn wmts_get_tile(
     // `tile_version` for the why.
     let dims = resolved_dims.dims();
 
-    // Resolve "latest" to the concrete dataset BEFORE building the key, so new
-    // data means a new key instead of an old tile served from "current". Only
+    // Resolve "latest" (or the named RUN) to the concrete dataset BEFORE
+    // building the key, so new data means a new key instead of an old tile
+    // served from "current", and a named run is keyed as that run. Only
     // for configured layers: an unknown layer name is rejected below without
     // touching the database, and must stay that way.
     let latest_version = if layer_configured && dims.needs_latest_lookup() {
@@ -1306,6 +1270,7 @@ async fn wmts_get_tile(
             &parameter,
             forecast_hour,
             elevation,
+            run,
         )
         .await
     } else {
@@ -1576,6 +1541,17 @@ async fn wmts_get_tile(
                 "MISS",
             )
         }
+        Err(e) if run.is_some() && e.starts_with("No data found") => {
+            // The named run is advertised but does not hold this forecast hour
+            // / level: a dimension-value error of the request, not a failure.
+            state.metrics.record_render(timer.elapsed_us(), false).await;
+            wmts_exception_with_locator(
+                "InvalidParameterValue",
+                &e,
+                Some("run"),
+                StatusCode::BAD_REQUEST,
+            )
+        }
         Err(e) => {
             state.metrics.record_render(timer.elapsed_us(), false).await;
             error!(layer = %layer, error = %e, "WMTS tile rendering failed");
@@ -1676,6 +1652,7 @@ pub(crate) async fn render_tile_png(
                 bbox_array,
                 dims.observation_time,
                 dims.forecast_hour,
+                dims.run,
                 elevation,
                 Some(style_file),
                 None, // Use default style
@@ -1691,6 +1668,7 @@ pub(crate) async fn render_tile_png(
                 256,
                 bbox_array,
                 dims.forecast_hour,
+                dims.run,
                 elevation,
                 Some(style_file),
                 None, // Use default style
@@ -1711,6 +1689,7 @@ pub(crate) async fn render_tile_png(
             "isolines",
             dims.forecast_hour,
             dims.observation_time,
+            dims.run,
             elevation,
             tile_rows.is_mercator(),
         )
@@ -1725,6 +1704,7 @@ pub(crate) async fn render_tile_png(
             parameter,
             dims.forecast_hour,
             dims.observation_time,
+            dims.run,
             elevation,
             256,
             256,
@@ -1879,6 +1859,7 @@ async fn prefetch_single_tile(state: Arc<AppState>, job: &PrefetchJob, coord: Ti
             &parameter,
             job.dims.forecast_hour,
             job.dims.elevation.as_deref(),
+            job.dims.run,
         )
         .await
     } else {
@@ -2259,49 +2240,6 @@ fn build_wmts_capabilities_xml_v2(
     }
 }
 
-/// Find the nearest available time within a tolerance window.
-///
-/// Observation data (MRMS, GOES) rotates continuously, so a client's cached
-/// time list can go stale between capabilities refreshes. Instead of rejecting
-/// with an error, snap to the nearest available time if it falls within
-/// `max_delta` of the requested value. Returns `None` if no time is within range.
-fn find_nearest_time(
-    requested: &str,
-    available_times: &[String],
-    max_delta: chrono::Duration,
-) -> Option<String> {
-    let requested_dt = chrono::DateTime::parse_from_rfc3339(requested)
-        .or_else(|_| {
-            // Also try the common "%Y-%m-%dT%H:%M:%SZ" format (no timezone offset)
-            chrono::NaiveDateTime::parse_from_str(requested, "%Y-%m-%dT%H:%M:%SZ")
-                .map(|ndt| ndt.and_utc().fixed_offset())
-        })
-        .ok()?;
-
-    let mut best: Option<(String, i64)> = None;
-
-    for t in available_times {
-        let dt = chrono::DateTime::parse_from_rfc3339(t)
-            .or_else(|_| {
-                chrono::NaiveDateTime::parse_from_str(t, "%Y-%m-%dT%H:%M:%SZ")
-                    .map(|ndt| ndt.and_utc().fixed_offset())
-            })
-            .ok();
-        if let Some(dt) = dt {
-            let diff = requested_dt.signed_duration_since(dt);
-            let delta_secs = diff.num_seconds().unsigned_abs() as i64;
-            let max_secs = max_delta.num_seconds().unsigned_abs() as i64;
-            if delta_secs <= max_secs {
-                if best.as_ref().map_or(true, |(_, bd)| delta_secs < *bd) {
-                    best = Some((t.clone(), delta_secs));
-                }
-            }
-        }
-    }
-
-    best.map(|(t, _)| t)
-}
-
 /// Build time dimension XML for a WMTS layer based on actual data availability.
 fn build_layer_time_dimensions_wmts(
     availability: &ParameterAvailability,
@@ -2442,60 +2380,188 @@ mod tests {
     use crate::tile_version::{LatestVersion, TileRequestDims};
     use wms_common::cache_control::LATEST_MAX_AGE_SECS;
 
-    // ---- Dimension validation input (WX-055) ----
+    // ---- Request dimensions (WX-055, WX-028, WX-031) ----
 
-    #[test]
-    fn availability_covers_follows_the_validation_rules() {
-        let a = ParameterAvailability {
-            times: vec!["2026-12-01T00:00:00Z".to_string()],
+    fn requested(
+        time: Option<&str>,
+        run: Option<&str>,
+        forecast: Option<&str>,
+        elevation: Option<&str>,
+    ) -> DimensionParams {
+        DimensionParams {
+            time: time.map(str::to_string),
+            run: run.map(str::to_string),
+            forecast: forecast.map(str::to_string),
+            elevation: elevation.map(str::to_string),
+        }
+    }
+
+    fn gfs_availability() -> ParameterAvailability {
+        ParameterAvailability {
+            times: vec![
+                "2026-12-01T06:00:00Z".to_string(),
+                "2026-12-01T00:00:00Z".to_string(),
+            ],
             forecast_hours: vec![0, 3],
-            levels: vec!["2 m above ground".to_string()],
+            levels: vec!["2 m above ground".to_string(), "500 mb".to_string()],
             bbox: wms_common::BoundingBox::new(-180.0, -90.0, 180.0, 90.0),
+        }
+    }
+
+    /// WX-028: RUN names the model run that is drawn. It must be an advertised
+    /// run, in any ISO spelling, on every route (they share this function).
+    #[test]
+    fn run_selects_an_advertised_model_run() {
+        let r = registry();
+        let a = gfs_availability();
+        let resolve = |run: Option<&str>, forecast: Option<&str>| {
+            resolve_tile_dimensions(
+                "gfs_TMP",
+                "gfs",
+                &r,
+                &requested(None, run, forecast, None),
+                Some(&a),
+            )
         };
-        // nothing named, or only "the server picks" keywords
-        assert!(availability_covers(&a, None, None, None, None));
-        assert!(availability_covers(
-            &a,
-            Some("latest"),
-            Some("default"),
-            Some("default"),
+        let older = chrono::DateTime::parse_from_rfc3339("2026-12-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        for spelling in [
+            "2026-12-01T00:00:00Z",
+            "2026-12-01T00:00:00.000Z",
+            "2026-12-01T01:00:00+01:00",
+        ] {
+            let d = resolve(Some(spelling), Some("3")).unwrap();
+            assert_eq!(
+                (d.run, d.forecast_hour),
+                (Some(older), Some(3)),
+                "{spelling}"
+            );
+        }
+        // no RUN, or a keyword: the server picks the newest run with the hour
+        for keyword in [None, Some("latest"), Some("default"), Some("")] {
+            assert_eq!(
+                resolve(keyword, Some("3")).unwrap().run,
+                None,
+                "{keyword:?}"
+            );
+        }
+        // not an advertised run
+        let e = resolve(Some("2026-11-30T18:00:00Z"), None).unwrap_err();
+        assert_eq!(e.locator, "run");
+        // not a run at all
+        let e = resolve(Some("yesterday"), None).unwrap_err();
+        assert_eq!(e.locator, "run");
+        // RUN on an observation layer is not one of its dimensions: ignored
+        let d = resolve_tile_dimensions(
+            "mrms_REFL",
+            "mrms",
+            &r,
+            &requested(None, Some("2026-11-30T18:00:00Z"), None, None),
+            Some(&a),
+        )
+        .unwrap();
+        assert_eq!(d.run, None);
+    }
+
+    /// WX-031 / WX-041: a FORECAST or ELEVATION value is checked, not dropped.
+    #[test]
+    fn forecast_and_elevation_values_are_validated() {
+        let r = registry();
+        let a = gfs_availability();
+        let resolve =
+            |forecast: Option<&str>, elevation: Option<&str>, a: Option<&ParameterAvailability>| {
+                resolve_tile_dimensions(
+                    "gfs_TMP",
+                    "gfs",
+                    &r,
+                    &requested(None, None, forecast, elevation),
+                    a,
+                )
+            };
+        // malformed FORECAST is rejected with or without the catalog (it used
+        // to skip validation and select the default hour)
+        for bad in ["six", "6.5", "-3", "PT6H"] {
+            for availability in [None, Some(&a)] {
+                let e = resolve(Some(bad), None, availability).unwrap_err();
+                assert_eq!(e.locator, "forecast", "FORECAST={bad}");
+            }
+        }
+        assert_eq!(
+            resolve(Some("3"), None, Some(&a)).unwrap().forecast_hour,
+            Some(3)
+        );
+        assert_eq!(
+            resolve(Some("default"), None, Some(&a))
+                .unwrap()
+                .forecast_hour,
             None
-        ));
+        );
+        assert_eq!(
+            resolve(Some("6"), None, Some(&a)).unwrap_err().locator,
+            "forecast"
+        );
+        // ELEVATION resolves to the catalog's spelling; `default` is the default
+        // level on every route (REST / XYZ used to pass the word to the catalog)
+        assert_eq!(
+            resolve(None, Some("2_M_above_ground"), Some(&a))
+                .unwrap()
+                .elevation
+                .as_deref(),
+            Some("2 m above ground")
+        );
+        for keyword in ["default", "DEFAULT", ""] {
+            assert_eq!(
+                resolve(None, Some(keyword), Some(&a)).unwrap().elevation,
+                None
+            );
+            assert_eq!(resolve(None, Some(keyword), None).unwrap().elevation, None);
+        }
+        assert_eq!(
+            resolve(None, Some("850 mb"), Some(&a)).unwrap_err().locator,
+            "elevation"
+        );
+        // nothing to validate against: values pass through
+        assert_eq!(
+            resolve(Some("6"), Some("850 mb"), None).unwrap(),
+            TileDimensions {
+                forecast_hour: Some(6),
+                observation_time: None,
+                run: None,
+                elevation: Some("850 mb".to_string()),
+            }
+        );
         assert_eq!(named_dimension(Some("latest")), None);
         assert_eq!(named_dimension(Some("3")), Some("3"));
-        // named and present
-        assert!(availability_covers(
-            &a,
-            None,
-            Some("2026-12-01T00:00:00Z"),
-            Some("3"),
-            Some("2_m_above_ground")
-        ));
-        // a time within the 2 minute snap
-        assert!(availability_covers(
-            &a,
-            Some("2026-12-01T00:01:00Z"),
-            None,
-            None,
-            None
-        ));
-        // named and absent: the memo must be refreshed before rejecting
-        assert!(!availability_covers(
-            &a,
-            Some("2026-12-01T06:00:00Z"),
-            None,
-            None,
-            None
-        ));
-        assert!(!availability_covers(
-            &a,
-            None,
-            Some("2026-12-02T00:00:00Z"),
-            None,
-            None
-        ));
-        assert!(!availability_covers(&a, None, None, Some("6"), None));
-        assert!(!availability_covers(&a, None, None, None, Some("500 mb")));
+    }
+
+    #[tokio::test]
+    async fn dimension_errors_are_400_invalid_parameter_value_with_a_locator() {
+        let resp = TileDimensionError {
+            locator: "run",
+            message: "RUN 'x' is not valid".to_string(),
+        }
+        .into_response();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(resp.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let text = String::from_utf8_lossy(&body);
+        assert!(
+            text.contains("InvalidParameterValue") && text.contains(r#"locator="run""#),
+            "{text}"
+        );
+    }
+
+    /// The KVP route reads a dimension under its identifier, and under the
+    /// WMS `DIM_` spelling.
+    #[test]
+    fn kvp_dimensions_accept_the_dim_prefix() {
+        let p = WmtsKvpParams::from_query_string("dim_run=2026-12-01T00:00:00Z&DIM_FORECAST=3");
+        assert_eq!(p.run.as_deref(), Some("2026-12-01T00:00:00Z"));
+        assert_eq!(p.forecast.as_deref(), Some("3"));
+        let p = WmtsKvpParams::from_query_string("run=latest&dim_run=2026-12-01T00:00:00Z");
+        assert_eq!(p.run.as_deref(), Some("latest"));
     }
 
     // ---- Neighbour prefetch (WX-053) ----
@@ -3118,16 +3184,25 @@ mod tests {
     }
 
     #[test]
-    fn model_tile_for_an_older_run_is_short_lived_because_the_newest_run_is_rendered() {
-        // GetTile discards RUN, so once a newer run has landed the URL returns
-        // that one and a long CDN lifetime would pin the wrong run.
-        let pinned = DimensionParams {
+    fn model_tile_for_an_older_run_is_that_run_and_keeps_its_long_ttl() {
+        // WX-028: RUN selects the dataset, so the version GetTile resolves for
+        // a pinned request is that run's own, whatever the newest run is.
+        let pinned = || DimensionParams {
             forecast: Some("6".to_string()),
-            run: Some("2023-11-14T22:13:20Z".to_string()),
+            run: Some("2023-11-14T22:13:20Z".to_string()), // 1_700_000_000
             ..Default::default()
         };
-        let newer = newest(1_700_021_600);
-        let plan = plan_for_request("gfs", pinned, Some(&newer));
+        let plan = plan_for_request("gfs", pinned(), Some(&newest(1_700_000_000)));
+        assert_eq!(plan.selection, TimeSelection::Explicit);
+        let latest = DimensionParams {
+            forecast: Some("6".to_string()),
+            ..Default::default()
+        };
+        let newest_plan = plan_for_request("gfs", latest, Some(&newest(1_700_021_600)));
+        assert_ne!(plan.dimension_suffix, newest_plan.dimension_suffix);
+
+        // a run whose dataset could not be resolved is never pinned for long
+        let plan = plan_for_request("gfs", pinned(), None);
         let resp = tile_response(
             vec![0],
             "image/png",
@@ -3136,6 +3211,7 @@ mod tests {
             "MISS",
         );
         assert_eq!(cache_control(&resp), "max-age=60");
+        assert!(plan.entry_ttl.is_some());
     }
 
     #[test]
@@ -3293,114 +3369,6 @@ mod tests {
         assert_eq!(active.load(Ordering::SeqCst), 0);
     }
 
-    // =========================================================================
-    // find_nearest_time tests
-    // =========================================================================
-
-    fn mrms_times() -> Vec<String> {
-        vec![
-            "2026-03-11T16:34:00Z".to_string(),
-            "2026-03-11T16:32:00Z".to_string(),
-            "2026-03-11T16:30:00Z".to_string(),
-            "2026-03-11T16:28:00Z".to_string(),
-            "2026-03-11T16:26:00Z".to_string(),
-            "2026-03-11T15:50:00Z".to_string(),
-            "2026-03-11T15:52:00Z".to_string(),
-        ]
-    }
-
-    #[test]
-    fn test_nearest_time_exact_match_returns_none() {
-        // Exact match should be handled by the caller before calling find_nearest_time,
-        // but if it does get called, it should still return the exact match.
-        let times = mrms_times();
-        let result =
-            find_nearest_time("2026-03-11T16:34:00Z", &times, chrono::Duration::minutes(2));
-        assert_eq!(result, Some("2026-03-11T16:34:00Z".to_string()));
-    }
-
-    #[test]
-    fn test_nearest_time_snaps_to_closest_within_tolerance() {
-        // 15:51 is 1 minute from both 15:50 and 15:52 — should pick one (first encountered)
-        let times = mrms_times();
-        let result =
-            find_nearest_time("2026-03-11T15:51:00Z", &times, chrono::Duration::minutes(2));
-        assert!(result.is_some(), "Should snap to a nearby time");
-        let snapped = result.unwrap();
-        assert!(
-            snapped == "2026-03-11T15:50:00Z" || snapped == "2026-03-11T15:52:00Z",
-            "Should snap to 15:50 or 15:52, got {}",
-            snapped
-        );
-    }
-
-    #[test]
-    fn test_nearest_time_prefers_closer() {
-        // 16:33 is 1 min from 16:34 and 1 min from 16:32 — equidistant, picks first scanned.
-        // 16:33:30 is 30s from 16:34 and 90s from 16:32 — should prefer 16:34.
-        let times = mrms_times();
-        let result =
-            find_nearest_time("2026-03-11T16:33:30Z", &times, chrono::Duration::minutes(2));
-        assert_eq!(result, Some("2026-03-11T16:34:00Z".to_string()));
-    }
-
-    #[test]
-    fn test_nearest_time_outside_tolerance_returns_none() {
-        // 15:00 is far from any available time (closest is 15:50, 50 min away)
-        let times = mrms_times();
-        let result =
-            find_nearest_time("2026-03-11T15:00:00Z", &times, chrono::Duration::minutes(2));
-        assert!(
-            result.is_none(),
-            "Should return None for times far from any available"
-        );
-    }
-
-    #[test]
-    fn test_nearest_time_exactly_at_tolerance_boundary() {
-        // 16:36 is exactly 2 minutes from 16:34 — should be within tolerance
-        let times = mrms_times();
-        let result =
-            find_nearest_time("2026-03-11T16:36:00Z", &times, chrono::Duration::minutes(2));
-        assert_eq!(result, Some("2026-03-11T16:34:00Z".to_string()));
-    }
-
-    #[test]
-    fn test_nearest_time_just_beyond_tolerance() {
-        // 16:36:01 is 2 min 1 sec from 16:34 — just beyond 2-minute tolerance
-        let times = mrms_times();
-        let result =
-            find_nearest_time("2026-03-11T16:36:01Z", &times, chrono::Duration::minutes(2));
-        assert!(
-            result.is_none(),
-            "Should return None when just beyond tolerance"
-        );
-    }
-
-    #[test]
-    fn test_nearest_time_empty_available() {
-        let result = find_nearest_time("2026-03-11T16:34:00Z", &[], chrono::Duration::minutes(2));
-        assert!(result.is_none());
-    }
-
-    #[test]
-    fn test_nearest_time_invalid_requested_format() {
-        let times = mrms_times();
-        let result = find_nearest_time("not-a-timestamp", &times, chrono::Duration::minutes(2));
-        assert!(
-            result.is_none(),
-            "Should return None for unparseable requested time"
-        );
-    }
-
-    #[test]
-    fn test_nearest_time_single_available() {
-        let times = vec!["2026-03-11T16:00:00Z".to_string()];
-        // 15:59 is 1 min away — within tolerance
-        let result =
-            find_nearest_time("2026-03-11T15:59:00Z", &times, chrono::Duration::minutes(2));
-        assert_eq!(result, Some("2026-03-11T16:00:00Z".to_string()));
-    }
     // ------------------------------------------------------------------
     // GetCapabilities layer filter (`layer=` / `layers=`)
     // ------------------------------------------------------------------

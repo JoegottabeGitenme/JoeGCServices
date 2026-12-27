@@ -172,6 +172,7 @@ pub async fn render_wind_barbs_tile_with_level(
         height,
         bbox,
         forecast_hour,
+        None,
         level,
         style_file,
         style_name,
@@ -195,6 +196,7 @@ pub async fn render_wind_barbs_uv(
     height: u32,
     bbox: [f32; 4],
     forecast_hour: Option<u32>,
+    run: Option<chrono::DateTime<chrono::Utc>>,
     level: Option<&str>,
     style_file: Option<&str>,
     style_name: Option<&str>,
@@ -202,8 +204,8 @@ pub async fn render_wind_barbs_uv(
     use wms_common::tile::TileBufferConfig;
 
     // Get the catalog entries for wind components
-    let u_entry = get_wind_entry(catalog, model, "UGRD", forecast_hour, level).await?;
-    let v_entry = get_wind_entry(catalog, model, "VGRD", forecast_hour, level).await?;
+    let u_entry = get_wind_entry(catalog, model, "UGRD", forecast_hour, run, level).await?;
+    let v_entry = get_wind_entry(catalog, model, "VGRD", forecast_hour, run, level).await?;
 
     // Ensure both entries have Zarr metadata
     if u_entry.zarr_metadata.is_none() {
@@ -360,12 +362,13 @@ pub async fn render_wind_barbs_layer(
     height: u32,
     bbox: Option<[f32; 4]>,
     forecast_hour: Option<u32>,
+    run: Option<chrono::DateTime<chrono::Utc>>,
     style_file: Option<&str>,
     style_name: Option<&str>,
 ) -> Result<Vec<u8>, String> {
     // Get catalog entries for U and V components
-    let u_entry = get_wind_entry(catalog, model, "UGRD", forecast_hour, None).await?;
-    let v_entry = get_wind_entry(catalog, model, "VGRD", forecast_hour, None).await?;
+    let u_entry = get_wind_entry(catalog, model, "UGRD", forecast_hour, run, None).await?;
+    let v_entry = get_wind_entry(catalog, model, "VGRD", forecast_hour, run, None).await?;
 
     // Ensure both entries have Zarr metadata
     if u_entry.zarr_metadata.is_none() {
@@ -625,8 +628,13 @@ pub(crate) async fn get_wind_entry(
     model: &str,
     parameter: &str, // "UGRD" or "VGRD"
     forecast_hour: Option<u32>,
+    run: Option<chrono::DateTime<chrono::Utc>>,
     level: Option<&str>,
 ) -> Result<CatalogEntry, String> {
+    if let Some(run) = run {
+        // The model run the request names (RUN dimension)
+        return super::find_run_entry(catalog, model, parameter, run, forecast_hour, level).await;
+    }
     match (forecast_hour, level) {
         (Some(hour), Some(lev)) => catalog
             .find_by_forecast_hour_and_level(model, parameter, hour, lev)
@@ -888,6 +896,7 @@ pub async fn render_wind_barbs_from_speed_direction_tile(
     bbox: [f32; 4],
     observation_time: Option<chrono::DateTime<chrono::Utc>>,
     forecast_hour: Option<u32>,
+    run: Option<chrono::DateTime<chrono::Utc>>,
     level: Option<&str>,
     style_file: Option<&str>,
     style_name: Option<&str>,
@@ -903,6 +912,7 @@ pub async fn render_wind_barbs_from_speed_direction_tile(
         bbox,
         observation_time,
         forecast_hour,
+        run,
         level,
         style_file,
         style_name,
@@ -925,6 +935,7 @@ pub async fn render_wind_barbs_speed_direction(
     bbox: [f32; 4],
     observation_time: Option<chrono::DateTime<chrono::Utc>>,
     forecast_hour: Option<u32>,
+    run: Option<chrono::DateTime<chrono::Utc>>,
     level: Option<&str>,
     style_file: Option<&str>,
     style_name: Option<&str>,
@@ -944,6 +955,7 @@ pub async fn render_wind_barbs_speed_direction(
         speed_param,
         observation_time,
         forecast_hour,
+        run,
         level,
     )
     .await?;
@@ -953,6 +965,7 @@ pub async fn render_wind_barbs_speed_direction(
         "WDIR",
         observation_time,
         forecast_hour,
+        run,
         level,
     )
     .await?;
@@ -1081,8 +1094,13 @@ async fn get_speed_direction_entry(
     parameter: &str, // "WSPD" or "WDIR"
     observation_time: Option<chrono::DateTime<chrono::Utc>>,
     forecast_hour: Option<u32>,
+    run: Option<chrono::DateTime<chrono::Utc>>,
     level: Option<&str>,
 ) -> Result<CatalogEntry, String> {
+    if let (None, Some(run)) = (observation_time, run) {
+        // The model run the request names (RUN dimension)
+        return super::find_run_entry(catalog, model, parameter, run, forecast_hour, level).await;
+    }
     // Prefer observation_time for NDFD-style models
     match (observation_time, forecast_hour, level) {
         // Observation time with level

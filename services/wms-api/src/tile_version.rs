@@ -4,10 +4,10 @@
 //! # Why
 //!
 //! A tile requested without a time resolves to the newest dataset the catalog
-//! holds: the newest radar scan or satellite image, or for a model layer the
-//! newest run (the RUN dimension is parsed but never honoured by GetTile, so
-//! even a tile with an explicit FORECAST hour comes from the newest run that
-//! has that hour). The tile cache key used to carry no trace of that choice, so
+//! holds: the newest radar scan or satellite image, or for a model layer
+//! without `RUN` the newest run that has the requested FORECAST hour. (A tile
+//! WITH `RUN` is drawn from that run; its dataset is resolved the same way, so
+//! its key names the run too.) The tile cache key used to carry no trace of that choice, so
 //! a request without a time was keyed with the literal `current` and the entry
 //! lived for the full L1 (5 min) / L2 Redis (1 h) TTL. After new data arrived,
 //! the server kept answering with the old tile ("x-cache: L2-HIT") for up to
@@ -294,8 +294,9 @@ pub struct TileCachePlan {
 
 impl TileRequestDims<'_> {
     /// Whether the dataset must be looked up to build the key: the request left
-    /// it to the server (no `TIME` on an observation layer; any forecast-model
-    /// layer, whose run GetTile never pins).
+    /// it to the server (no `TIME` on an observation layer), or it is a
+    /// forecast-model layer, whose key always carries the resolved run and
+    /// hour (the newest run without `RUN`, the named run with it).
     pub fn needs_latest_lookup(&self) -> bool {
         if self.is_observation {
             self.observation_time.is_none()
@@ -310,20 +311,21 @@ impl TileRequestDims<'_> {
     /// [`Self::needs_latest_lookup`] is false.
     ///
     /// - Observation layer: explicit exactly when `TIME` was given.
-    /// - Forecast layer: GetTile discards RUN (the catalog picks the newest run
-    ///   that has the hour), so a tile is latest by default. It is explicit
-    ///   when RUN was given AND the dataset resolved is that very run: then the
-    ///   URL names what it returns, and a long CDN lifetime is as correct as
-    ///   for a pinned scan. When a newer run has landed the tile shows that
-    ///   newer run, so it is latest again. (The memo can lag the catalog by
-    ///   [`VERSION_MEMO_TTL`], so for that long after a run lands a request for
-    ///   the previous run may still be classified explicit while rendering the
-    ///   new one; before this change such a URL was cached for an hour
-    ///   regardless.)
+    /// - Forecast layer: without RUN the catalog picks the newest run that has
+    ///   the hour, so the tile is latest. With RUN the renderer draws that run
+    ///   (`rendering::find_run_dataset`) and `latest` must be the version of
+    ///   that run's dataset ([`resolve_latest_version`] with the same `run`):
+    ///   the tile is explicit when the resolved dataset is from the requested
+    ///   run, i.e. the URL names what it returns, and a long CDN lifetime is
+    ///   as correct as for a pinned scan. A RUN whose dataset could not be
+    ///   resolved (not in the catalog, or the catalog is unreachable) is
+    ///   short-lived.
     ///
     /// The version token is appended to the key whenever a lookup was made,
     /// even for an explicit RUN, so a RUN-pinned request and the plain latest
-    /// request share one entry only while they really are the same tile.
+    /// request share one entry exactly while they are the same dataset. An
+    /// unresolved RUN-pinned request still names its run in the key, so its
+    /// short-lived entry is never read for another run.
     /// [`TILE_GEOMETRY`] ends every key.
     pub fn cache_plan(&self, latest: Option<&LatestVersion>) -> TileCachePlan {
         let looked_up = self.needs_latest_lookup();
@@ -338,18 +340,20 @@ impl TileRequestDims<'_> {
             TimeSelection::from_explicit(run_matches)
         };
 
-        let version = if looked_up {
-            Some(latest.map_or(UNRESOLVED_VERSION, |v| v.token.as_str()))
-        } else {
-            None
-        };
+        let version: Option<String> = looked_up.then(|| match (latest, self.run) {
+            (Some(resolved), _) => resolved.token.clone(),
+            (None, Some(run)) if !self.is_observation => {
+                format!("{UNRESOLVED_VERSION}-r{}", run.timestamp())
+            }
+            (None, _) => UNRESOLVED_VERSION.to_string(),
+        });
         let unresolved = looked_up && latest.is_none();
 
         let dimensions = tile_dimension_suffix(
             self.forecast_hour,
             self.observation_time,
             self.elevation,
-            version,
+            version.as_deref(),
         );
         TileCachePlan {
             selection,
@@ -537,6 +541,8 @@ struct MemoKey {
     parameter: String,
     forecast_hour: Option<u32>,
     level: Option<String>,
+    /// Explicit `RUN`; `None` is "the newest run".
+    run: Option<DateTime<Utc>>,
 }
 
 /// One memoised lookup.
@@ -881,10 +887,12 @@ impl AvailabilityMemo {
     }
 }
 
-/// Resolve the dataset a latest tile request will be rendered from into a
-/// version, or `None` when it cannot be resolved (see module docs).
+/// Resolve the dataset a tile request without an observation time will be
+/// rendered from into a version, or `None` when it cannot be resolved (see
+/// module docs).
 ///
-/// `forecast_hour` and `level` are the values GetTile passes to the renderer,
+/// `forecast_hour`, `level` and `run` (an explicit `RUN`; `None` = the newest
+/// run) are the values GetTile passes to the renderer,
 /// and the lookup mirrors the renderer's no-observation-time branch
 /// (`rendering::render_weather_data`, `rendering::wind::get_wind_entry`) so the
 /// token names the dataset that will actually be drawn. Keep them in step.
@@ -895,10 +903,17 @@ pub async fn resolve_latest_version(
     parameter: &str,
     forecast_hour: Option<u32>,
     level: Option<&str>,
+    run: Option<DateTime<Utc>>,
 ) -> Option<LatestVersion> {
-    resolve_with(memo, model, parameter, forecast_hour, level, |parameter| {
-        lookup_default_entry(catalog, model, parameter, forecast_hour, level)
-    })
+    resolve_with(
+        memo,
+        model,
+        parameter,
+        forecast_hour,
+        level,
+        run,
+        |parameter| lookup_default_entry(catalog, model, parameter, forecast_hour, level, run),
+    )
     .await
 }
 
@@ -911,6 +926,7 @@ async fn resolve_with<'a, F, Fut>(
     parameter: &'a str,
     forecast_hour: Option<u32>,
     level: Option<&str>,
+    run: Option<DateTime<Utc>>,
     lookup: F,
 ) -> Option<LatestVersion>
 where
@@ -923,6 +939,7 @@ where
             parameter: parameter.to_string(),
             forecast_hour,
             level: level.map(str::to_string),
+            run,
         };
         let lookup = &lookup;
         async move { memo.resolve(&key, || lookup(parameter)).await }
@@ -937,14 +954,27 @@ where
     }
 }
 
-/// The catalog's default dataset for a request with no observation time.
+/// The catalog's dataset for a request with no observation time: of the named
+/// `run`, or the default (newest run) without one.
 async fn lookup_default_entry(
     catalog: &Catalog,
     model: &str,
     parameter: &str,
     forecast_hour: Option<u32>,
     level: Option<&str>,
+    run: Option<DateTime<Utc>>,
 ) -> WmsResult<Option<CatalogEntry>> {
+    if let Some(run) = run {
+        return crate::rendering::find_run_dataset(
+            catalog,
+            model,
+            parameter,
+            run,
+            forecast_hour,
+            level,
+        )
+        .await;
+    }
     match (forecast_hour, level) {
         (Some(hour), Some(lev)) => {
             catalog
@@ -1134,6 +1164,111 @@ mod tests {
         };
         let new = new_run.cache_plan(Some(&version(1_700_021_600, 6)));
         assert_ne!(old.dimension_suffix, new.dimension_suffix);
+    }
+
+    /// WX-028: an explicit RUN is part of the request. Resolved, its key is the
+    /// key of that run's dataset (shared with the latest request exactly while
+    /// that run IS the latest) and the tile is explicit; unresolved, the key
+    /// still names the run and the entry is short-lived.
+    #[test]
+    fn an_explicit_run_is_keyed_by_the_run_it_names() {
+        let older = TileRequestDims {
+            run: Some(at(1_700_000_000)),
+            forecast_hour: Some(6),
+            ..dims(false)
+        };
+        let latest = TileRequestDims {
+            forecast_hour: Some(6),
+            ..dims(false)
+        };
+        let older_plan = older.cache_plan(Some(&version(1_700_000_000, 6)));
+        assert_eq!(older_plan.selection, TimeSelection::Explicit);
+        assert_eq!(older_plan.entry_ttl, None);
+        assert!(older_plan
+            .dimension_suffix
+            .as_deref()
+            .unwrap()
+            .contains("@r1700000000f6m0"));
+        // the latest request, while a newer run is the newest: another key
+        let newest = latest.cache_plan(Some(&version(1_700_021_600, 6)));
+        assert_ne!(older_plan.dimension_suffix, newest.dimension_suffix);
+        assert_eq!(newest.selection, TimeSelection::Latest);
+        // ... and the same entry while the named run is the newest
+        assert_eq!(
+            older_plan.dimension_suffix,
+            latest
+                .cache_plan(Some(&version(1_700_000_000, 6)))
+                .dimension_suffix
+        );
+
+        // nothing resolved: short-lived, and never shared between runs or
+        // with the unresolved latest request
+        let unresolved = older.cache_plan(None);
+        assert_eq!(unresolved.selection, TimeSelection::Latest);
+        assert_eq!(unresolved.entry_ttl, Some(unresolved_ttl()));
+        let suffix = unresolved.dimension_suffix.unwrap();
+        assert!(suffix.contains("@unresolved-r1700000000"), "{suffix}");
+        let other_run = TileRequestDims {
+            run: Some(at(1_700_021_600)),
+            ..older
+        };
+        assert_ne!(
+            Some(&suffix),
+            other_run.cache_plan(None).dimension_suffix.as_ref()
+        );
+        assert_ne!(
+            Some(&suffix),
+            latest.cache_plan(None).dimension_suffix.as_ref()
+        );
+    }
+
+    /// WX-028: the version of a named run is looked up (and memoised) for that
+    /// run, not answered from the memo of the newest run.
+    #[tokio::test]
+    async fn a_named_run_is_resolved_separately_from_the_newest_run() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let memo = fast_memo(Duration::from_secs(60));
+        let calls = AtomicUsize::new(0);
+        let (older, newest) = (at(1_700_000_000), at(1_700_021_600));
+        let lookup_for = |run: DateTime<Utc>| {
+            let calls = &calls;
+            move |_parameter: &str| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                async move { Ok(Some(entry(run, 6, 0))) }
+            }
+        };
+        let latest = resolve_with(&memo, "gfs", "TMP", Some(6), None, None, lookup_for(newest))
+            .await
+            .unwrap();
+        let pinned = resolve_with(
+            &memo,
+            "gfs",
+            "TMP",
+            Some(6),
+            None,
+            Some(older),
+            lookup_for(older),
+        )
+        .await
+        .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(latest.run, Some(newest));
+        assert_eq!(pinned.run, Some(older));
+        assert_ne!(latest.token, pinned.token);
+        // memoised under its own key
+        let again = resolve_with(
+            &memo,
+            "gfs",
+            "TMP",
+            Some(6),
+            None,
+            Some(older),
+            lookup_for(newest),
+        )
+        .await
+        .unwrap();
+        assert_eq!(again, pinned);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 
     #[test]
@@ -1358,6 +1493,7 @@ mod tests {
             parameter: "REFL".to_string(),
             forecast_hour: hour,
             level: None,
+            run: None,
         }
     }
 
@@ -1815,9 +1951,17 @@ mod tests {
             }
         };
 
-        let version = resolve_with(&memo, "hrrr", "WIND_BARBS", Some(6), None, lookup(&asked))
-            .await
-            .expect("wind barbs must get a version from U/V");
+        let version = resolve_with(
+            &memo,
+            "hrrr",
+            "WIND_BARBS",
+            Some(6),
+            None,
+            None,
+            lookup(&asked),
+        )
+        .await
+        .expect("wind barbs must get a version from U/V");
         let mut queried = asked.lock().unwrap().clone();
         queried.sort();
         assert_eq!(queried, ["UGRD", "VGRD"]);
@@ -1829,8 +1973,26 @@ mod tests {
         // NBM and NDFD are drawn from speed/direction.
         asked.lock().unwrap().clear();
         let memo = fast_memo(Duration::from_secs(60));
-        resolve_with(&memo, "nbm_conus", "WIND_BARBS", None, None, lookup(&asked)).await;
-        resolve_with(&memo, "ndfd", "WIND_BARBS", None, None, lookup(&asked)).await;
+        resolve_with(
+            &memo,
+            "nbm_conus",
+            "WIND_BARBS",
+            None,
+            None,
+            None,
+            lookup(&asked),
+        )
+        .await;
+        resolve_with(
+            &memo,
+            "ndfd",
+            "WIND_BARBS",
+            None,
+            None,
+            None,
+            lookup(&asked),
+        )
+        .await;
         let mut queried = asked.lock().unwrap().clone();
         queried.sort();
         assert_eq!(queried, ["WDIR", "WDIR", "WIND", "WSPD"]);
@@ -1848,13 +2010,13 @@ mod tests {
             };
             std::future::ready(Ok(Some(entry(at(run), 6, 0))))
         };
-        let lagging = resolve_with(&memo, "hrrr", "WIND_BARBS", Some(6), None, lookup)
+        let lagging = resolve_with(&memo, "hrrr", "WIND_BARBS", Some(6), None, None, lookup)
             .await
             .unwrap();
 
         // V catches up: the key must change even though U did not.
         let caught_up = |_: &str| std::future::ready(Ok(Some(entry(at(1_700_021_600), 6, 0))));
-        let current = resolve_with(&memo, "hrrr", "WIND_BARBS", Some(6), None, caught_up)
+        let current = resolve_with(&memo, "hrrr", "WIND_BARBS", Some(6), None, None, caught_up)
             .await
             .unwrap();
         assert_ne!(lagging.token, current.token);
@@ -1876,8 +2038,8 @@ mod tests {
                 std::future::ready(Ok(Some(entry(at(1_700_000_000), 0, 0))))
             }
         };
-        resolve_with(&memo, "mrms", "REFL", None, Some("0"), &lookup).await;
-        resolve_with(&memo, "mrms", "REFL", None, Some("0"), &lookup).await;
+        resolve_with(&memo, "mrms", "REFL", None, Some("0"), None, &lookup).await;
+        resolve_with(&memo, "mrms", "REFL", None, Some("0"), None, &lookup).await;
         assert_eq!(*asked.lock().unwrap(), ["REFL"]);
     }
 

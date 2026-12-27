@@ -774,20 +774,38 @@ pub fn write_chunk(out: &mut Vec<u8>, name: &[u8; 4], data: &[u8]) {
 // WMTS Dimension Query Parameters
 // ============================================================================
 
-/// Query parameters for WMTS RESTful tile requests (dimensions)
+/// Query parameters for WMTS RESTful tile requests (dimensions).
+///
+/// Each dimension is also accepted with the WMS `DIM_` prefix (`dim_run`,
+/// `DIM_FORECAST`, ...), so a URL built by the WMS rule works here too.
 #[derive(Debug, Deserialize, Default)]
 pub struct WmtsDimensionParams {
     /// TIME dimension - for observation layers (GOES, MRMS) - ISO8601 datetime
-    #[serde(rename = "time", alias = "TIME")]
+    #[serde(
+        rename = "time",
+        alias = "TIME",
+        alias = "dim_time",
+        alias = "DIM_TIME"
+    )]
     pub time: Option<String>,
     /// RUN dimension - for forecast models (GFS, HRRR) - ISO8601 model run time
-    #[serde(rename = "run", alias = "RUN")]
+    #[serde(rename = "run", alias = "RUN", alias = "dim_run", alias = "DIM_RUN")]
     pub run: Option<String>,
     /// FORECAST dimension - for forecast models - forecast hour offset from RUN
-    #[serde(rename = "forecast", alias = "FORECAST")]
+    #[serde(
+        rename = "forecast",
+        alias = "FORECAST",
+        alias = "dim_forecast",
+        alias = "DIM_FORECAST"
+    )]
     pub forecast: Option<String>,
     /// ELEVATION dimension - vertical level (e.g., "500 mb", "2 m above ground")
-    #[serde(rename = "elevation", alias = "ELEVATION")]
+    #[serde(
+        rename = "elevation",
+        alias = "ELEVATION",
+        alias = "dim_elevation",
+        alias = "DIM_ELEVATION"
+    )]
     pub elevation: Option<String>,
 }
 

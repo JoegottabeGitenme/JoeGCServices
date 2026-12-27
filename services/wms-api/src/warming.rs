@@ -253,6 +253,7 @@ async fn warm_single_tile(
             &parameter,
             Some(forecast_hour),
             resolved_dims.elevation.as_deref(),
+            resolved_dims.run,
         )
         .await
     } else {

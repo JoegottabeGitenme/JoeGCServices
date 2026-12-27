@@ -339,6 +339,12 @@ impl WmsParams {
 
         let get_u32 = |key: &str| -> Option<u32> { ci_map.get(key).and_then(|s| s.parse().ok()) };
 
+        // WMS 1.3.0 C.3.3: a dimension other than TIME and ELEVATION is
+        // requested as `DIM_<name>` (`DIM_RUN`, `DIM_FORECAST`). The bare names
+        // this server has always read stay accepted, and the prefix is accepted
+        // on TIME / ELEVATION too; the standard spelling wins if both are sent.
+        let get_dim = |standard: &str, other: &str| get_str(standard).or_else(|| get_str(other));
+
         WmsParams {
             service: get_str("SERVICE"),
             request: get_str("REQUEST"),
@@ -352,10 +358,10 @@ impl WmsParams {
             width: get_u32("WIDTH"),
             height: get_u32("HEIGHT"),
             format: get_str("FORMAT"),
-            time: get_str("TIME"),
-            run: get_str("RUN"),
-            forecast: get_str("FORECAST"),
-            elevation: get_str("ELEVATION"),
+            time: get_dim("TIME", "DIM_TIME"),
+            run: get_dim("DIM_RUN", "RUN"),
+            forecast: get_dim("DIM_FORECAST", "FORECAST"),
+            elevation: get_dim("ELEVATION", "DIM_ELEVATION"),
             transparent: get_str("TRANSPARENT"),
             bgcolor: get_str("BGCOLOR"),
             query_layers: get_str("QUERY_LAYERS"),
@@ -1230,8 +1236,19 @@ async fn wms_get_feature_info(state: Arc<AppState>, params: WmsParams) -> Respon
 
         // Resolve the dimensions for this layer's model exactly as GetMap does
         let model = layer.split('_').next().unwrap_or(layer);
-        let (forecast_hour, valid_time, _reference_time) =
+        let (forecast_hour, valid_time, reference_time) =
             dimensions.parse_for_feature_info(model, &state.model_dimensions);
+
+        // An explicit RUN must be a run the layer has (as in GetMap)
+        if let Some(run) = reference_time {
+            let parameter = layer_configs
+                .get_layer_by_param(model, &layer[model.len() + 1..].to_uppercase())
+                .map(|lc| lc.parameter.clone())
+                .unwrap_or_else(|| layer[model.len() + 1..].to_uppercase());
+            if let Err(e) = check_run_is_advertised(&state, layer, model, &parameter, run).await {
+                return wms_exception(e.code(), &e.message(), e.status_code());
+            }
+        }
 
         // An explicit observation TIME must be one the layer has (as in GetMap)
         let valid_time = match valid_time {
@@ -1262,6 +1279,7 @@ async fn wms_get_feature_info(state: Arc<AppState>, params: WmsParams) -> Respon
             crs,
             forecast_hour,
             valid_time,
+            reference_time,
             effective_elevation.as_deref(),
         )
         .await
@@ -1375,8 +1393,14 @@ async fn render_weather_data(
     }
 
     // Parse dimensions based on layer type
-    let (forecast_hour, observation_time, _reference_time) =
+    let (forecast_hour, observation_time, reference_time) =
         dimensions.parse_for_layer(model, &state.model_dimensions);
+
+    // An explicit RUN (forecast layers) must be a run the layer advertises;
+    // the renderers below then draw that run, not the newest one.
+    if let Some(run) = reference_time {
+        check_run_is_advertised(state, layer, model, &parameter, run).await?;
+    }
 
     // An explicit observation TIME must be one the layer has (within tolerance)
     let observation_time = match observation_time {
@@ -1424,6 +1448,7 @@ async fn render_weather_data(
                 parsed_bbox.unwrap_or([-180.0, -90.0, 180.0, 90.0]),
                 observation_time,
                 forecast_hour,
+                reference_time,
                 level.as_deref(),
                 Some(&wind_style_file),
                 None, // Use default style
@@ -1439,6 +1464,7 @@ async fn render_weather_data(
                 height,
                 parsed_bbox,
                 forecast_hour,
+                reference_time,
                 Some(&wind_style_file),
                 None, // Use default style
             )
@@ -1489,6 +1515,7 @@ async fn render_weather_data(
             "isolines",
             forecast_hour,
             observation_time,
+            reference_time,
             level.as_deref(),
             use_mercator,
         )
@@ -1513,6 +1540,7 @@ async fn render_weather_data(
         &parameter,
         forecast_hour,
         observation_time,
+        reference_time,
         level.as_deref(),
         width,
         height,
@@ -1579,6 +1607,61 @@ fn observation_time_for_layer(
             OBSERVATION_TIME_TOLERANCE_SECS
         ))
     })
+}
+
+/// Check an explicit RUN against the runs the layer advertises (WX-028).
+///
+/// `InvalidDimensionValue` when the layer has data but none from that run. If
+/// the availability cannot be determined (no data at all, catalog error) the
+/// run is passed through and the data lookup reports the outcome. A composite
+/// layer (WIND_BARBS) is checked against its first component.
+async fn check_run_is_advertised(
+    state: &Arc<AppState>,
+    layer: &str,
+    model: &str,
+    parameter: &str,
+    requested: chrono::DateTime<chrono::Utc>,
+) -> Result<(), WmsError> {
+    let lookup_parameter = if parameter == crate::tile_version::WIND_BARBS_PARAMETER {
+        crate::tile_version::wind_barb_components(model)[0]
+    } else {
+        parameter
+    };
+    match state
+        .catalog
+        .get_parameter_availability(model, lookup_parameter)
+        .await
+    {
+        Ok(Some(a)) if !a.times.is_empty() => run_for_layer(layer, requested, &a.times),
+        Ok(_) => Ok(()),
+        Err(e) => {
+            tracing::warn!(error = %e, layer = %layer, "could not read layer runs; RUN not checked");
+            Ok(())
+        }
+    }
+}
+
+/// Pure part of [`check_run_is_advertised`]: `requested` must be one of the
+/// advertised RUN values (compared as instants, so any ISO 8601 spelling of an
+/// advertised run is accepted).
+fn run_for_layer(
+    layer: &str,
+    requested: chrono::DateTime<chrono::Utc>,
+    advertised: &[String],
+) -> Result<(), WmsError> {
+    let is_advertised = advertised
+        .iter()
+        .filter_map(|t| super::common::parse_iso8601_timestamp(t))
+        .any(|t| t == requested);
+    if is_advertised {
+        Ok(())
+    } else {
+        Err(WmsError::InvalidDimensionValue(format!(
+            "RUN '{}' is not available for layer '{}'",
+            requested.format("%Y-%m-%dT%H:%M:%SZ"),
+            layer
+        )))
+    }
 }
 
 /// Render a CITE test layer
@@ -2623,6 +2706,47 @@ mod tests {
             assert!(!doc.xml.contains("injected"), "{requested:?}");
             assert_eq!(doc.xml, build(None).xml, "one document for every client");
         }
+    }
+
+    /// WX-028: an explicit RUN must be one of the advertised runs.
+    #[test]
+    fn an_explicit_run_must_be_an_advertised_run() {
+        let advertised = vec![
+            "2026-12-01T06:00:00Z".to_string(),
+            "2026-12-01T00:00:00Z".to_string(),
+        ];
+        let at = |s: &str| super::super::common::parse_iso8601_timestamp(s).unwrap();
+        assert!(run_for_layer("gfs_TMP", at("2026-12-01T00:00:00Z"), &advertised).is_ok());
+        // same instant, another spelling
+        assert!(run_for_layer("gfs_TMP", at("2026-12-01T01:00:00+01:00"), &advertised).is_ok());
+        let err = run_for_layer("gfs_TMP", at("2026-11-30T18:00:00Z"), &advertised).unwrap_err();
+        assert_eq!(err.code(), "InvalidDimensionValue");
+        assert!(err.message().contains("2026-11-30T18:00:00Z"));
+    }
+
+    /// WX-028 (F-OGC-08): `DIM_RUN` / `DIM_FORECAST` are the standard request
+    /// parameters for the advertised RUN / FORECAST dimensions.
+    #[test]
+    fn dim_prefixed_dimension_parameters_are_read() {
+        let p = WmsParams::from_query_pairs([
+            ("dim_run", "2026-12-01T00:00:00Z"),
+            ("Dim_Forecast", "6"),
+            ("DIM_TIME", "2026-12-01T00:10:00Z"),
+            ("dim_elevation", "500 mb"),
+        ]);
+        assert_eq!(p.run.as_deref(), Some("2026-12-01T00:00:00Z"));
+        assert_eq!(p.forecast.as_deref(), Some("6"));
+        assert_eq!(p.time.as_deref(), Some("2026-12-01T00:10:00Z"));
+        assert_eq!(p.elevation.as_deref(), Some("500 mb"));
+        // the bare names keep working; the standard spelling wins
+        let p = WmsParams::from_query_pairs([("RUN", "latest"), ("FORECAST", "3")]);
+        assert_eq!(
+            (p.run.as_deref(), p.forecast.as_deref()),
+            (Some("latest"), Some("3"))
+        );
+        let p =
+            WmsParams::from_query_pairs([("RUN", "latest"), ("DIM_RUN", "2026-12-01T00:00:00Z")]);
+        assert_eq!(p.run.as_deref(), Some("2026-12-01T00:00:00Z"));
     }
 
     #[test]

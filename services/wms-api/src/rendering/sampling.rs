@@ -39,6 +39,7 @@ use grid_processor::GridProcessorFactory;
 /// - `crs`: Coordinate reference system (e.g., "EPSG:4326", "EPSG:3857")
 /// - `forecast_hour`: Optional forecast hour for forecast models (e.g., GFS, HRRR)
 /// - `valid_time`: Optional valid time for observation data (e.g., GOES satellite)
+/// - `run`: Optional model run (RUN dimension); `None` is the newest run with the hour
 /// - `level`: Optional vertical level/elevation (e.g., "500 mb", "2 m above ground")
 ///
 /// # Returns
@@ -57,6 +58,7 @@ pub async fn query_point_value(
     crs: &str,
     forecast_hour: Option<u32>,
     valid_time: Option<chrono::DateTime<chrono::Utc>>,
+    run: Option<chrono::DateTime<chrono::Utc>>,
     level: Option<&str>,
 ) -> Result<Vec<wms_protocol::FeatureInfo>, String> {
     use wms_protocol::{pixel_to_lonlat, FeatureInfo, Location};
@@ -102,6 +104,7 @@ pub async fn query_point_value(
             lat,
             forecast_hour,
             valid_time,
+            run,
             level,
         )
         .await;
@@ -122,6 +125,9 @@ pub async fn query_point_value(
             .await
             .map_err(|e| format!("Catalog query failed: {}", e))?
             .ok_or_else(|| format!("No data found for {}/{} at time {}", model, parameter, vt))?
+    } else if let Some(run) = run {
+        // The model run the request names (RUN dimension), as GetMap draws it
+        super::find_run_entry(catalog, model, &parameter, run, forecast_hour, level).await?
     } else {
         // Use forecast_hour for forecast models, or fall back to latest
         match (forecast_hour, level) {
@@ -296,8 +302,12 @@ async fn find_wind_component(
     component: &str,
     forecast_hour: Option<u32>,
     valid_time: Option<chrono::DateTime<chrono::Utc>>,
+    run: Option<chrono::DateTime<chrono::Utc>>,
     level: Option<&str>,
 ) -> Result<storage::CatalogEntry, String> {
+    if let (None, Some(run)) = (valid_time, run) {
+        return super::find_run_entry(catalog, model, component, run, forecast_hour, level).await;
+    }
     let failed = |e| format!("Failed to get {}: {}", component, e);
     if let Some(vt) = valid_time {
         let found = match level {
@@ -365,15 +375,32 @@ pub async fn query_wind_barbs_value(
     lat: f64,
     forecast_hour: Option<u32>,
     valid_time: Option<chrono::DateTime<chrono::Utc>>,
+    run: Option<chrono::DateTime<chrono::Utc>>,
     level: Option<&str>,
 ) -> Result<Vec<wms_protocol::FeatureInfo>, String> {
     use wms_protocol::{FeatureInfo, Location};
 
     // Load U and V components for the same time / level selection the map uses
-    let u_entry =
-        find_wind_component(catalog, model, "UGRD", forecast_hour, valid_time, level).await?;
-    let v_entry =
-        find_wind_component(catalog, model, "VGRD", forecast_hour, valid_time, level).await?;
+    let u_entry = find_wind_component(
+        catalog,
+        model,
+        "UGRD",
+        forecast_hour,
+        valid_time,
+        run,
+        level,
+    )
+    .await?;
+    let v_entry = find_wind_component(
+        catalog,
+        model,
+        "VGRD",
+        forecast_hour,
+        valid_time,
+        run,
+        level,
+    )
+    .await?;
 
     // Ensure both components have Zarr metadata
     if u_entry.zarr_metadata.is_none() {

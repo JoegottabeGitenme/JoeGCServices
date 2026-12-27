@@ -18,8 +18,9 @@ use resampling::{
     is_direction_parameter, resample_grid_for_bbox_at_level, resample_scalar_or_direction,
 };
 use std::time::Instant;
-use storage::Catalog;
+use storage::{Catalog, CatalogEntry};
 use tracing::info;
+use wms_common::{WmsError, WmsResult};
 
 // Re-export functions for internal use
 pub(crate) use colorscales::render_with_style_file_indexed;
@@ -33,6 +34,80 @@ pub use wind::{
     render_wind_barbs_speed_direction, render_wind_barbs_tile, render_wind_barbs_tile_with_level,
     render_wind_barbs_uv,
 };
+
+/// The dataset of one model run (`RUN` / `DIM_RUN` dimension): `run` at
+/// `forecast_hour`, or the run's first forecast when no hour is given (the
+/// same "earliest hour" rule the default run uses), optionally at `level`.
+/// `Ok(None)` when that run holds no such dataset.
+///
+/// Every reader of a forecast dataset (map and tile rendering, wind barbs,
+/// isolines, GetFeatureInfo) and the tile cache's version lookup go through
+/// this when the request names a run, so the pixels, the point value and the
+/// cache key all come from the run the URL names. They used to ignore RUN and
+/// take the newest run that had the hour.
+pub(crate) async fn find_run_dataset(
+    catalog: &Catalog,
+    model: &str,
+    parameter: &str,
+    run: chrono::DateTime<chrono::Utc>,
+    forecast_hour: Option<u32>,
+    level: Option<&str>,
+) -> WmsResult<Option<CatalogEntry>> {
+    match forecast_hour {
+        Some(hour) => match catalog
+            .find_by_run_and_forecast_hour(model, parameter, run, hour as i32, level)
+            .await
+        {
+            Ok(entry) => Ok(Some(entry)),
+            Err(WmsError::DataNotAvailable(_)) => Ok(None),
+            Err(e) => Err(e),
+        },
+        None => {
+            catalog
+                .find_run_first_forecast(model, parameter, run, level)
+                .await
+        }
+    }
+}
+
+/// The message for "that run has no such dataset". Starts with `No data found`,
+/// which the WMS and WMTS handlers classify as a dimension-value error.
+pub(crate) fn run_not_found_message(
+    model: &str,
+    parameter: &str,
+    run: chrono::DateTime<chrono::Utc>,
+    forecast_hour: Option<u32>,
+    level: Option<&str>,
+) -> String {
+    let mut message = format!(
+        "No data found for {}/{} in run {}",
+        model,
+        parameter,
+        run.format("%Y-%m-%dT%H:%M:%SZ")
+    );
+    if let Some(hour) = forecast_hour {
+        message.push_str(&format!(" at hour {}", hour));
+    }
+    if let Some(level) = level {
+        message.push_str(&format!(" level {}", level));
+    }
+    message
+}
+
+/// [`find_run_dataset`] for the renderers: a missing dataset is an error.
+pub(crate) async fn find_run_entry(
+    catalog: &Catalog,
+    model: &str,
+    parameter: &str,
+    run: chrono::DateTime<chrono::Utc>,
+    forecast_hour: Option<u32>,
+    level: Option<&str>,
+) -> Result<CatalogEntry, String> {
+    find_run_dataset(catalog, model, parameter, run, forecast_hour, level)
+        .await
+        .map_err(|e| format!("Catalog query failed: {}", e))?
+        .ok_or_else(|| run_not_found_message(model, parameter, run, forecast_hour, level))
+}
 
 /// Render weather data with optional style configuration and level.
 ///
@@ -79,6 +154,7 @@ pub async fn render_weather_data_with_level(
         parameter,
         forecast_hour,
         None,
+        None,
         level,
         width,
         height,
@@ -106,6 +182,8 @@ pub async fn render_weather_data_with_level(
 /// - `parameter`: Parameter name
 /// - `forecast_hour`: Optional forecast hour for forecast models
 /// - `observation_time`: Optional observation time (ISO8601) for observation data
+/// - `run`: Optional model run (RUN dimension) for forecast models; `None` is
+///   the newest run that has the forecast hour
 /// - `level`: Optional vertical level
 /// - `width`: Output image width
 /// - `height`: Output image height
@@ -122,6 +200,7 @@ pub async fn render_weather_data(
     parameter: &str,
     forecast_hour: Option<u32>,
     observation_time: Option<chrono::DateTime<chrono::Utc>>,
+    run: Option<chrono::DateTime<chrono::Utc>>,
     level: Option<&str>,
     width: u32,
     height: u32,
@@ -159,6 +238,9 @@ pub async fn render_weather_data(
                 "Found observation dataset"
             );
             entry
+        } else if let Some(run) = run {
+            // Forecast mode, the run the request names
+            find_run_entry(catalog, model, parameter, run, forecast_hour, level).await?
         } else {
             // Forecast mode: use forecast_hour and level
             match (forecast_hour, level) {
