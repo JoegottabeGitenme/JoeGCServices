@@ -401,7 +401,10 @@ fn build_coverage_json(
 }
 
 /// Add a timestamp parameter (Unix seconds) to the coverage.
-fn add_timestamp_parameter(
+///
+/// Written as an integer range (`dataType: "integer"`), exactly: an f32 near 1.8e9 has values
+/// 128 s apart, which is larger than the error of the sunrise algorithm itself (WX-083).
+pub fn add_timestamp_parameter(
     coverage: CoverageJson,
     name: &str,
     label: &str,
@@ -424,22 +427,12 @@ fn add_timestamp_parameter(
     };
 
     if values.len() == 1 {
-        // Single value
-        if let Some(v) = values[0] {
-            coverage.with_parameter(name, param, v as f32)
-        } else {
-            coverage.with_parameter_null(name, param)
-        }
+        // Single value: a scalar range, as the float parameters of a single point are
+        coverage.with_integer_array(name, param, values, vec![], vec![])
     } else {
         // Array of values (with nulls)
-        let float_values: Vec<Option<f32>> = values.iter().map(|v| v.map(|x| x as f32)).collect();
-        coverage.with_parameter_array_nullable(
-            name,
-            param,
-            float_values,
-            vec![values.len()],
-            vec!["t".to_string()],
-        )
+        let len = values.len();
+        coverage.with_integer_array(name, param, values, vec![len], vec!["t".to_string()])
     }
 }
 

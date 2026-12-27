@@ -13,7 +13,7 @@
 
 use chrono::{DateTime, NaiveDate, TimeZone, Utc};
 use edr_api::astro::{compute_lunar, compute_solar, compute_sunrise_sunset, MoonPhase};
-use edr_protocol::{coverage_json::CovJsonParameter, CoverageJson};
+use edr_protocol::CoverageJson;
 
 fn utc(y: i32, mo: u32, d: u32, h: u32, mi: u32) -> DateTime<Utc> {
     Utc.with_ymd_and_hms(y, mo, d, h, mi, 0).unwrap()
@@ -231,22 +231,24 @@ fn bug_unix_timestamps_do_not_survive_the_f32_range() {
     );
     let rise = rise.unwrap();
 
-    // exactly what add_timestamp_parameter does with a single value
-    let coverage = CoverageJson::point(
-        -104.9903,
-        39.7392,
-        Some("2026-06-21T18:00:00Z".to_string()),
-        None,
-    )
-    .with_parameter(
+    // the handler's own function, with a single value
+    let coverage = edr_api::handlers::astro::add_timestamp_parameter(
+        CoverageJson::point(
+            -104.9903,
+            39.7392,
+            Some("2026-06-21T18:00:00Z".to_string()),
+            None,
+        ),
         "sunrise_time",
-        CovJsonParameter::new("sunrise_time"),
-        rise as f32,
+        "Sunrise Time",
+        "Sunrise",
+        vec![Some(rise)],
     );
     let json = serde_json::to_value(&coverage).unwrap();
+    assert_eq!(json["ranges"]["sunrise_time"]["dataType"], "integer");
     let served = json["ranges"]["sunrise_time"]["values"][0]
-        .as_f64()
-        .unwrap() as i64;
+        .as_i64()
+        .expect("an integer in the JSON, not a float");
 
     eprintln!(
         "computed {rise} ({}) served {served} ({})",
