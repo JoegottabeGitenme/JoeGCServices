@@ -119,7 +119,15 @@ impl Default for BarbConfig {
 ///
 /// Returns (speed_ms, direction_rad) where:
 /// - speed_ms: Wind speed in meters per second
-/// - direction_rad: Direction FROM which wind blows in radians (0 = North, π/2 = East)
+/// - direction_rad: the direction the wind blows FROM, as a **math angle**
+///   (0 = east, π/2 = north, π = west, 3π/2 = south; counter-clockwise), in `[0, 2π)`.
+///   The meteorological FROM bearing is `90° - direction_rad` (0° = N, 90° = E, clockwise).
+///
+/// `u` is the eastward and `v` the northward component (GRIB UGRD/VGRD), so a
+/// westerly (wind FROM the west) has `u > 0, v = 0` and returns `π`.
+///
+/// This is the same convention [`met_degrees_to_radians`] returns and the one the
+/// barb rasteriser consumes.
 pub fn uv_to_speed_direction(u: f32, v: f32) -> (f64, f64) {
     let u = u as f64;
     let v = v as f64;
@@ -739,11 +747,24 @@ fn render_barb_at_position(
     // Center of SVG (in SVG coordinates)
     let svg_center = svg_width / 2.0;
 
-    // Convert direction from radians to degrees
-    // SVG barbs point upward (North) by default
-    // direction_rad is in math convention (0=East, π/2=North, π=West, 3π/2=South)
-    // Adjust by -90 degrees since SVG points up but our 0 is East
-    let angle_deg = ((direction_rad - PI / 2.0) * 180.0 / PI) as f32;
+    // Rotation of the glyph (convention verified end to end for WX-007):
+    //
+    // * The SVG glyph has the station at its centre and the staff going UP
+    //   (north), with the feathers at the far (upper) end on the right-hand side.
+    // * `direction_rad` is the math angle (0 = east, counter-clockwise) of the
+    //   direction the wind comes FROM - what both `uv_to_speed_direction` and
+    //   `met_degrees_to_radians` return. The callers in
+    //   `services/wms-api/src/rendering/wind.rs` pass raw u/v (m/s, u eastward,
+    //   v northward) or speed + meteorological degrees to the `render_wind_barbs*`
+    //   functions, which do that conversion themselves.
+    // * The staff must point INTO the wind, i.e. towards the meteorological FROM
+    //   bearing `90° - direction` (0 = N, clockwise).
+    // * tiny-skia's `post_rotate(+a)` turns CLOCKWISE on screen (y axis down).
+    //
+    // So the up-pointing glyph is turned clockwise by the meteorological FROM
+    // bearing: a westerly (u > 0, v = 0; direction = π) is rotated by 270°, its
+    // staff points west and the feathers sit at the western (upwind) end.
+    let angle_deg = (90.0 - direction_rad.to_degrees()).rem_euclid(360.0) as f32;
 
     // Build transform to:
     // 1. Move SVG center to origin
