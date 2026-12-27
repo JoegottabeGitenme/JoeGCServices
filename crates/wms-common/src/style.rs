@@ -150,7 +150,9 @@ impl GradientConfig {
 
         // Check stops are in ascending order (a NaN stop value fails this too)
         for i in 1..self.stops.len() {
-            if !(self.stops[i].value > self.stops[i - 1].value) {
+            let ascending = self.stops[i].value.partial_cmp(&self.stops[i - 1].value)
+                == Some(std::cmp::Ordering::Greater);
+            if !ascending {
                 return Err("Color stops must be in ascending value order".to_string());
             }
         }
