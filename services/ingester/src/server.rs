@@ -408,7 +408,37 @@ async fn run_ingest(
     file_path: &str,
     options: IngestOptions,
 ) -> (StatusCode, Json<IngestResponse>) {
-    match state.ingester.ingest_file(file_path, options).await {
+    // Ingestion logs and skips a grid it could not upload or register and still returns Ok, so
+    // its result alone cannot tell "nothing wanted in this file" from "MinIO/Postgres was down".
+    // The write-failure counters of the two clients can.
+    let put_failures_before = state.ingester.storage().put_failure_count();
+    let register_failures_before = state.ingester.catalog().register_failure_count();
+
+    let outcome = state.ingester.ingest_file(file_path, options).await;
+
+    let put_failures = state
+        .ingester
+        .storage()
+        .put_failure_count()
+        .saturating_sub(put_failures_before);
+    let register_failures = state
+        .ingester
+        .catalog()
+        .register_failure_count()
+        .saturating_sub(register_failures_before);
+
+    let outcome = match outcome {
+        Ok(result) => {
+            match write_failure_message(result.datasets_registered, put_failures, register_failures)
+            {
+                None => Ok(result),
+                Some(message) => Err((StatusCode::SERVICE_UNAVAILABLE, message)),
+            }
+        }
+        Err(e) => Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
+    };
+
+    match outcome {
         Ok(result) => {
             info!(
                 id = %id,
@@ -430,12 +460,12 @@ async fn run_ingest(
 
             (StatusCode::OK, Json(IngestResponse::from(result)))
         }
-        Err(e) => {
-            error!(id = %id, error = %e, "Ingestion failed");
+        Err((status, e)) => {
+            error!(id = %id, error = %e, status = %status, "Ingestion failed");
 
             state
                 .tracker
-                .complete(id, false, 0, vec![], Some(e.to_string()))
+                .complete(id, false, 0, vec![], Some(e.clone()))
                 .await;
 
             let response = IngestResponse {
@@ -447,9 +477,34 @@ async fn run_ingest(
                 parameters: vec![],
             };
 
-            (StatusCode::INTERNAL_SERVER_ERROR, Json(response))
+            (status, Json(response))
         }
     }
+}
+
+/// Why an ingest that returned `Ok` must still be answered with an error, if it must.
+///
+/// `put_failures` / `register_failures` are the object-store writes and catalog upserts that
+/// failed while the file was being ingested. Any of them means a wanted grid is missing, so the
+/// caller has to keep the source file and send it again (registration is an upsert, so a repeat
+/// is harmless). With no write failure the result stands, including zero datasets: a file whose
+/// messages are all unwanted or undecodable would not do better on a retry.
+///
+/// The counters belong to the clients, not to one request, so a failure in one of several
+/// concurrent ingests fails all of them. That errs on the side of keeping files.
+fn write_failure_message(
+    datasets_registered: usize,
+    put_failures: u64,
+    register_failures: u64,
+) -> Option<String> {
+    if put_failures == 0 && register_failures == 0 {
+        return None;
+    }
+    Some(format!(
+        "{} object-store write(s) and {} catalog registration(s) failed during this ingest \
+         ({} dataset(s) registered); keep the file and retry",
+        put_failures, register_failures, datasets_registered
+    ))
 }
 
 /// POST /ingest/observations - Ingest observation data (METAR, etc.)
@@ -1523,6 +1578,24 @@ mod tests {
     // =========================================================================
     // IngestResponse tests
     // =========================================================================
+
+    #[test]
+    fn ingest_with_failed_writes_is_an_error_and_an_empty_file_is_not() {
+        // Nothing wanted in the file, nothing failed: success, the downloader may delete it.
+        assert_eq!(write_failure_message(0, 0, 0), None);
+        assert_eq!(write_failure_message(12, 0, 0), None);
+
+        // MinIO down: every upload failed, nothing registered.
+        let msg = write_failure_message(0, 40, 0).expect("object-store outage is an error");
+        assert!(msg.contains("40 object-store write(s)"), "{msg}");
+
+        // Postgres down: grids uploaded, none registered.
+        assert!(write_failure_message(0, 0, 40).is_some());
+
+        // A partial ingest (some grids stored, some lost) must be retried as well.
+        assert!(write_failure_message(30, 1, 0).is_some());
+        assert!(write_failure_message(30, 0, 1).is_some());
+    }
 
     #[test]
     fn test_ingest_response_from_result() {
