@@ -56,6 +56,24 @@ const NEWEST_RUNS_WITH_HOUR_COUNTS_SQL: &str = "SELECT reference_time, COUNT(*) 
      GROUP BY reference_time \
      ORDER BY reference_time DESC";
 
+/// Key of the ingest time (epoch seconds) inside a dataset's `zarr_metadata`.
+pub const INGESTED_AT_KEY: &str = "ingested_at";
+
+/// `zarr_metadata` as it is stored: the caller's, with the ingest time added (objects only).
+fn stamp_ingest_revision(
+    zarr_metadata: Option<&serde_json::Value>,
+    ingested_at: DateTime<Utc>,
+) -> Option<serde_json::Value> {
+    let mut stamped = zarr_metadata?.clone();
+    if let serde_json::Value::Object(map) = &mut stamped {
+        map.insert(
+            INGESTED_AT_KEY.to_string(),
+            serde_json::Value::from(ingested_at.timestamp()),
+        );
+    }
+    Some(stamped)
+}
+
 /// (rows stored at path `$1`, how many of them are not `expired`).
 const PATH_EXPIRY_STATE_SQL: &str = "SELECT COUNT(*), \
      COALESCE(SUM(CASE WHEN status = 'expired' THEN 0 ELSE 1 END), 0)::bigint \
@@ -448,6 +466,10 @@ impl Catalog {
     /// Register a new ingested dataset.
     pub async fn register_dataset(&self, entry: &CatalogEntry) -> WmsResult<Uuid> {
         let id = Uuid::new_v4();
+        // One instant for the column and for the copy inside zarr_metadata, which is what
+        // readers of a `CatalogEntry` see (`CatalogEntry::ingest_revision`, WX-141)
+        let ingested_at = Utc::now();
+        let zarr_metadata = stamp_ingest_revision(entry.zarr_metadata.as_ref(), ingested_at);
 
         sqlx::query(
             r#"
@@ -486,9 +508,9 @@ impl Catalog {
         .bind(entry.bbox.max_y)
         .bind(&entry.storage_path)
         .bind(entry.file_size as i64)
-        .bind(Utc::now())
+        .bind(ingested_at)
         .bind("available")
-        .bind(&entry.zarr_metadata)
+        .bind(&zarr_metadata)
         .bind(entry.forecast_minute as i16)
         .execute(&self.pool)
         .await
@@ -2238,6 +2260,31 @@ impl CatalogEntry {
             + chrono::Duration::minutes(self.forecast_minute as i64)
     }
 
+    /// When this dataset was (last) ingested, epoch seconds: the `ingested_at` that
+    /// [`Catalog::register_dataset`] stamps into `zarr_metadata` on every registration.
+    /// `None` for rows registered before that stamp existed or without zarr metadata.
+    pub fn ingest_revision(&self) -> Option<i64> {
+        self.zarr_metadata.as_ref()?.get(INGESTED_AT_KEY)?.as_i64()
+    }
+
+    /// Identifies this dataset AND this ingest of it (WX-141): run, forecast hour, minute
+    /// and, when known, the ingest revision. Re-ingesting the same run and hour (corrected
+    /// or re-downloaded data) upserts the same catalog key, so a token of run/hour/minute
+    /// alone stays the same and caches keep serving the old data; this one changes.
+    /// Contains no `:` or glob characters (safe in L1 and Redis keys).
+    pub fn version_token(&self) -> String {
+        let base = format!(
+            "r{}f{}m{}",
+            self.reference_time.timestamp(),
+            self.forecast_hour,
+            self.forecast_minute
+        );
+        match self.ingest_revision() {
+            Some(revision) => format!("{base}i{revision}"),
+            None => base,
+        }
+    }
+
     pub fn layer_id(&self) -> LayerId {
         LayerId::new(format!("{}:{}", self.model, self.parameter))
     }
@@ -3162,6 +3209,44 @@ mod tests {
             highest,
             (1..=highest).all(|n| sql.contains(&format!("${n}"))),
         )
+    }
+
+    #[test]
+    fn re_ingesting_a_dataset_changes_its_version_token() {
+        // WX-141
+        let entry = |zarr_metadata: Option<serde_json::Value>| CatalogEntry {
+            model: "hrrr".to_string(),
+            parameter: "TMP".to_string(),
+            level: "2 m above ground".to_string(),
+            reference_time: Utc.with_ymd_and_hms(2026, 12, 26, 12, 0, 0).unwrap(),
+            forecast_hour: 3,
+            forecast_minute: 0,
+            bbox: BoundingBox::new(-130.0, 20.0, -60.0, 55.0),
+            storage_path: "grids/hrrr/20261226_12z/tmp_2_m_above_ground_f003.zarr".to_string(),
+            file_size: 1,
+            zarr_metadata,
+        };
+        let metadata = serde_json::json!({"shape": [10, 10]});
+        let first_ingest = Utc.with_ymd_and_hms(2026, 12, 26, 13, 5, 0).unwrap();
+        let second_ingest = Utc.with_ymd_and_hms(2026, 12, 26, 14, 40, 0).unwrap();
+        // what register_dataset stores for two ingests of the same run and hour
+        let first = entry(stamp_ingest_revision(Some(&metadata), first_ingest));
+        let second = entry(stamp_ingest_revision(Some(&metadata), second_ingest));
+        assert_eq!(first.ingest_revision(), Some(first_ingest.timestamp()));
+        assert_eq!(
+            first.zarr_metadata.as_ref().unwrap()["shape"],
+            metadata["shape"]
+        );
+        assert_ne!(first.version_token(), second.version_token());
+        assert_eq!(
+            first.version_token(),
+            format!("r1798286400f3m0i{}", first_ingest.timestamp())
+        );
+        assert!(!first.version_token().contains([':', '*', '?', '[']));
+        // rows from before the stamp, or without metadata: the old token
+        assert_eq!(entry(Some(metadata)).version_token(), "r1798286400f3m0");
+        assert_eq!(entry(None).version_token(), "r1798286400f3m0");
+        assert_eq!(stamp_ingest_revision(None, first_ingest), None);
     }
 
     #[test]
