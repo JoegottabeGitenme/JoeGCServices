@@ -126,10 +126,13 @@ async fn bug_region_cells_are_reported_half_a_cell_south_east_of_their_grid_poin
     let mut worst: Option<(f64, f64, f32, f32)> = None;
     for row in 0..region.height {
         for col in 0..region.width {
-            // the handlers' formula (area.rs:1050-1054, 1128-1131; radius.rs:667-671, 734-738;
-            // cube.rs likewise)
-            let lon = region.bbox.min_lon + (col as f64 + 0.5) * region.resolution.0;
-            let lat = region.bbox.max_lat - (row as f64 + 0.5) * region.resolution.1;
+            // WX-063: the handlers' formula for a region read from a lat/lon grid is now
+            // `RegionGeometry::grid_points` (services/edr-api/src/handlers/mod.rs): the cell is ON
+            // its grid point. It was `(col + 0.5)` / `(row + 0.5)`. Repeated here because this
+            // crate cannot call edr-api; the handlers' code itself is tested against the real
+            // reader in services/edr-api/tests/verif_edr_region_axes.rs.
+            let lon = region.bbox.min_lon + col as f64 * region.resolution.0;
+            let lat = region.bbox.max_lat - row as f64 * region.resolution.1;
             let value = region.data[row * region.width + col];
             let truth = field(lon, lat);
             if (value - truth).abs() > 1e-3 && worst.is_none() {

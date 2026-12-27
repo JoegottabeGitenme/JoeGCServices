@@ -150,12 +150,16 @@ async fn ok_the_grid_is_where_the_test_says_it_is() {
 async fn f_edr_15_area_and_radius_axes_put_each_value_at_its_own_grid_point() {
     let (_dir, processor, region) = read().await;
 
-    // area.rs:1050-1055 / radius.rs:681-686
+    // WX-063: the handlers now label a region read from a lat/lon grid with
+    // `edr_api::handlers::RegionGeometry::grid_points(..)`: column i at `bbox.min_lon + i * res`,
+    // row j at `bbox.max_lat - j * res` (they used `(i + 0.5)`, the convention of a RESAMPLED
+    // region). This crate cannot call edr-api, so the formula is repeated here; the handlers' own
+    // code is run against the real reader in `services/edr-api/tests/verif_edr_region_axes.rs`.
     let x_values: Vec<f64> = (0..region.width)
-        .map(|i| region.bbox.min_lon + (i as f64 + 0.5) * region.resolution.0)
+        .map(|i| region.bbox.min_lon + i as f64 * region.resolution.0)
         .collect();
     let y_values: Vec<f64> = (0..region.height)
-        .map(|j| region.bbox.max_lat - (j as f64 + 0.5) * region.resolution.1)
+        .map(|j| region.bbox.max_lat - j as f64 * region.resolution.1)
         .collect();
 
     let mut worst = (0.0f64, 0.0f64);
