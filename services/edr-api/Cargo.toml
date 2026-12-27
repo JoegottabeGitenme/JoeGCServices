@@ -48,6 +48,9 @@ sunrise-sunset-calculator = "1.0"
 [dev-dependencies]
 tokio-test = { workspace = true }
 tempfile = { workspace = true }
+# verif_edr_region_axes.rs writes a synthetic lat/lon Zarr grid and reads it with the real reader
+zarrs = { workspace = true }
+zarrs_filesystem = { workspace = true }
 criterion = { version = "0.5", features = ["html_reports"] }
 test-utils = { path = "../../crates/test-utils", features = ["containers"] }
 serde_json = { workspace = true }
