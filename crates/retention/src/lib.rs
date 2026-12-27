@@ -982,7 +982,17 @@ impl CleanupTask {
                 expired_paths,
                 self.config.delete_concurrency,
                 DB_DELETE_BATCH_SIZE,
-                |path| async move { delete_storage_path(storage, &path).await },
+                |path| async move {
+                    // WX-137: the list of expired paths is a snapshot that can be hours old
+                    // by the time a path's turn comes; a file re-ingested since then has an
+                    // `available` row again and must keep its objects.
+                    delete_if_still_expired(
+                        path,
+                        |p| async move { catalog.is_path_still_expired(&p).await },
+                        |p| async move { delete_storage_path(storage, &p).await },
+                    )
+                    .await
+                },
                 |paths| async move { Ok(catalog.delete_expired_by_paths(&paths).await?) },
             )
             .await?;
@@ -1274,6 +1284,43 @@ struct PurgeOutcome {
     delete_errors: u64,
     /// Database rows deleted.
     records_deleted: u64,
+}
+
+/// Delete a path's files unless one of its catalog rows is no longer `expired` (WX-137).
+///
+/// Retention deletes from a snapshot of expired paths, and a purge of tens of thousands of
+/// paths takes a long time. If the downloader's pending-file retry re-ingests a file in the
+/// meantime, the upsert makes its row `available` again and rewrites its objects; deleting
+/// the path then would leave that row pointing at nothing. So the row state is read again
+/// immediately before the delete: a revived path is left alone (`Ok(0)`: nothing deleted,
+/// and `delete_expired_by_paths` afterwards removes expired rows only, so the revived row
+/// stays). If the state cannot be read the path is not deleted either (`Err`: counted and
+/// retried next cycle).
+///
+/// What remains is the instant between this check and the delete itself (milliseconds
+/// instead of hours); closing it completely needs a row-level claim in the catalog.
+async fn delete_if_still_expired<C, CF, CE, D, DF>(
+    path: String,
+    still_expired: C,
+    delete: D,
+) -> Result<u64>
+where
+    C: FnOnce(String) -> CF,
+    CF: Future<Output = std::result::Result<bool, CE>>,
+    CE: Display,
+    D: FnOnce(String) -> DF,
+    DF: Future<Output = Result<u64>>,
+{
+    match still_expired(path.clone()).await {
+        Ok(true) => delete(path).await,
+        Ok(false) => {
+            info!(path = %path, "Expired path was re-ingested meanwhile; keeping its files");
+            Ok(0)
+        }
+        Err(e) => Err(anyhow::anyhow!(
+            "could not confirm that {path} is still expired: {e}"
+        )),
+    }
 }
 
 /// Delete expired storage paths concurrently and their database rows
@@ -2748,6 +2795,68 @@ retention:
         (0..n)
             .map(|i| format!("grids/hrrr/20261029_12z/p{:03}.zarr", i))
             .collect()
+    }
+
+    /// WX-137: a path re-ingested after the expired-path snapshot keeps its files and its
+    /// (revived) row; only paths that are still expired are deleted.
+    #[tokio::test]
+    async fn a_path_re_ingested_during_the_purge_keeps_its_files_and_its_row() {
+        // p001 was re-ingested (row `available` again) while the purge worked on p000
+        let revived = "grids/hrrr/20261029_12z/p001.zarr";
+        let deleted_from_storage: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        let row_batches: Mutex<Vec<Vec<String>>> = Mutex::new(Vec::new());
+        let outcome = purge_expired_paths(
+            paths(3),
+            1,
+            10,
+            |path: String| {
+                let deleted = &deleted_from_storage;
+                async move {
+                    delete_if_still_expired(
+                        path,
+                        |p| async move { Ok::<bool, String>(p != revived) },
+                        |p| async move {
+                            deleted.lock().unwrap().push(p);
+                            Ok(7)
+                        },
+                    )
+                    .await
+                }
+            },
+            |batch: Vec<String>| {
+                let row_batches = &row_batches;
+                async move {
+                    // like Catalog::delete_expired_by_paths: only rows still `expired` go
+                    let rows = batch.iter().filter(|p| *p != revived).count() as u64;
+                    row_batches.lock().unwrap().push(batch);
+                    Ok(rows)
+                }
+            },
+        )
+        .await
+        .unwrap();
+        let deleted = deleted_from_storage.into_inner().unwrap();
+        assert_eq!(deleted.len(), 2);
+        assert!(!deleted.iter().any(|p| p == revived), "{deleted:?}");
+        assert_eq!(outcome.objects_deleted, 14);
+        assert_eq!(outcome.records_deleted, 2, "the revived row is not deleted");
+        assert_eq!(outcome.delete_errors, 0);
+    }
+
+    #[tokio::test]
+    async fn a_path_whose_state_cannot_be_read_is_not_deleted() {
+        let deleted = AtomicUsize::new(0);
+        let result = delete_if_still_expired(
+            "grids/hrrr/20261029_12z/p000.zarr".to_string(),
+            |_| async { Err::<bool, String>("connection refused".to_string()) },
+            |_| async {
+                deleted.fetch_add(1, SeqCst);
+                Ok(1)
+            },
+        )
+        .await;
+        assert!(result.is_err());
+        assert_eq!(deleted.load(SeqCst), 0);
     }
 
     /// `purge_expired_paths` with a storage that fails every path containing "bad", and a row

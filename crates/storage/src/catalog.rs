@@ -56,6 +56,16 @@ const NEWEST_RUNS_WITH_HOUR_COUNTS_SQL: &str = "SELECT reference_time, COUNT(*) 
      GROUP BY reference_time \
      ORDER BY reference_time DESC";
 
+/// (rows stored at path `$1`, how many of them are not `expired`).
+const PATH_EXPIRY_STATE_SQL: &str = "SELECT COUNT(*), \
+     COALESCE(SUM(CASE WHEN status = 'expired' THEN 0 ELSE 1 END), 0)::bigint \
+     FROM datasets WHERE storage_path = $1";
+
+/// A path may be purged only while it has rows and all of them are `expired`.
+fn path_is_still_expired(rows: i64, not_expired: i64) -> bool {
+    rows > 0 && not_expired == 0
+}
+
 /// Columns of [`DatasetRow`], for `SELECT`s over `datasets d`.
 const DATASET_COLUMNS_D: &str = "d.model, d.parameter, d.level, d.reference_time, \
      d.forecast_hour, d.forecast_minute, \
@@ -1044,6 +1054,20 @@ impl Catalog {
                 .map_err(|e| WmsError::DatabaseError(format!("Delete failed: {}", e)))?;
 
         Ok(result.rows_affected())
+    }
+
+    /// Whether every dataset row stored at `path` is still marked `expired` (WX-137).
+    ///
+    /// `false` as soon as one row of the path is `available` again (a re-ingest upserted it)
+    /// and also when the path has no row left. Retention asks this immediately before it
+    /// deletes the path's objects.
+    pub async fn is_path_still_expired(&self, path: &str) -> WmsResult<bool> {
+        let (rows, not_expired) = sqlx::query_as::<_, (i64, i64)>(PATH_EXPIRY_STATE_SQL)
+            .bind(path)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(|e| WmsError::DatabaseError(format!("Query failed: {}", e)))?;
+        Ok(path_is_still_expired(rows, not_expired))
     }
 
     /// Get count of expired datasets.
@@ -3138,6 +3162,20 @@ mod tests {
             highest,
             (1..=highest).all(|n| sql.contains(&format!("${n}"))),
         )
+    }
+
+    #[test]
+    fn a_path_is_purgeable_only_while_all_of_its_rows_are_expired() {
+        // WX-137 (the SQL itself is not run here)
+        assert!(path_is_still_expired(1, 0));
+        assert!(path_is_still_expired(3, 0));
+        assert!(!path_is_still_expired(1, 1), "re-ingested: available again");
+        assert!(!path_is_still_expired(3, 1));
+        assert!(
+            !path_is_still_expired(0, 0),
+            "no row left: nothing to purge for"
+        );
+        assert!(PATH_EXPIRY_STATE_SQL.contains("storage_path = $1"));
     }
 
     #[test]
