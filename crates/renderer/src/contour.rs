@@ -297,70 +297,87 @@ fn interpolate_edge(x1: f32, y1: f32, x2: f32, y2: f32, val1: f32, val2: f32, le
 
 /// Connect line segments into continuous polylines
 ///
-/// Takes a collection of unordered segments and tries to connect them
-/// into continuous contour lines.
+/// Takes a collection of unordered segments and connects them into continuous
+/// contour lines. A chain is grown from BOTH ends of its seed segment, so an open
+/// isoline whose first-scanned segment lies in its middle still comes back as one
+/// polyline (it used to be returned in two pieces, which pinned a kink at the split
+/// when smoothing and spaced labels per piece). Endpoints are matched through a hash
+/// of their quantised coordinates, so the work is linear in the number of segments.
 pub fn connect_segments(segments: Vec<Segment>) -> Vec<Contour> {
+    use std::collections::{HashMap, VecDeque};
+
     if segments.is_empty() {
         return vec![];
     }
 
-    let mut contours = Vec::new();
+    // Marching squares computes a crossing shared by two cells from identical
+    // inputs, so shared endpoints are bit-identical; 1/1024 px buckets are ample.
+    let key = |p: Point| -> (i64, i64) {
+        (
+            (p.x as f64 * 1024.0).round() as i64,
+            (p.y as f64 * 1024.0).round() as i64,
+        )
+    };
+
+    let mut by_endpoint: HashMap<(i64, i64), Vec<usize>> = HashMap::with_capacity(segments.len());
+    for (i, seg) in segments.iter().enumerate() {
+        by_endpoint.entry(key(seg.start)).or_default().push(i);
+        let (ks, ke) = (key(seg.start), key(seg.end));
+        if ke != ks {
+            by_endpoint.entry(ke).or_default().push(i);
+        }
+    }
+
     let mut used = vec![false; segments.len()];
-    let epsilon = 0.001; // Tolerance for point matching
+
+    // The far end of an unused segment touching `at`, if any.
+    let next_from = |at: Point, used: &mut [bool]| -> Option<Point> {
+        let k = key(at);
+        let candidates = by_endpoint.get(&k)?;
+        for &i in candidates {
+            if used[i] {
+                continue;
+            }
+            used[i] = true;
+            let seg = &segments[i];
+            return Some(if key(seg.start) == k {
+                seg.end
+            } else {
+                seg.start
+            });
+        }
+        None
+    };
+
+    let mut contours = Vec::new();
 
     for start_idx in 0..segments.len() {
         if used[start_idx] {
             continue;
         }
-
-        let mut points = vec![segments[start_idx].start, segments[start_idx].end];
         used[start_idx] = true;
 
-        let mut changed = true;
-        while changed {
-            changed = false;
-            let current_end = *points.last().unwrap();
+        let mut points: VecDeque<Point> = VecDeque::new();
+        points.push_back(segments[start_idx].start);
+        points.push_back(segments[start_idx].end);
 
-            // Try to find a segment that starts where we ended
-            for i in 0..segments.len() {
-                if used[i] {
-                    continue;
-                }
-
-                let seg = &segments[i];
-                let dist_start = ((seg.start.x - current_end.x).powi(2)
-                    + (seg.start.y - current_end.y).powi(2))
-                .sqrt();
-                let dist_end = ((seg.end.x - current_end.x).powi(2)
-                    + (seg.end.y - current_end.y).powi(2))
-                .sqrt();
-
-                if dist_start < epsilon {
-                    points.push(seg.end);
-                    used[i] = true;
-                    changed = true;
-                    break;
-                } else if dist_end < epsilon {
-                    points.push(seg.start);
-                    used[i] = true;
-                    changed = true;
-                    break;
-                }
-            }
+        // Grow from the tail ...
+        while let Some(p) = next_from(*points.back().unwrap(), &mut used) {
+            points.push_back(p);
+        }
+        // ... and from the head (nothing left to find there if the chain closed).
+        while let Some(p) = next_from(*points.front().unwrap(), &mut used) {
+            points.push_front(p);
         }
 
-        // Check if contour is closed
-        let first = points[0];
-        let last = *points.last().unwrap();
-        let closed = ((first.x - last.x).powi(2) + (first.y - last.y).powi(2)).sqrt() < epsilon;
+        let points: Vec<Point> = points.into();
+        let closed = points.len() > 2 && key(points[0]) == key(*points.last().unwrap());
 
-        if points.len() >= 2 {
-            contours.push(Contour {
-                level: 0.0, // Level will be set by caller
-                points,
-                closed,
-            });
-        }
+        contours.push(Contour {
+            level: 0.0, // Level will be set by caller
+            points,
+            closed,
+        });
     }
 
     contours
@@ -413,7 +430,14 @@ pub fn smooth_contour(contour: &Contour, iterations: u32) -> Contour {
     }
 }
 
-/// Render contours to an RGBA canvas using tiny-skia.
+/// Offset from a sample index to the pixel coordinate of that sample: the contoured
+/// grid has one sample per pixel centre.
+const SAMPLE_TO_PIXEL_OFFSET: f32 = 0.5;
+
+/// Render contours to an RGBA canvas using tiny-skia
+///
+/// `contours` are in sample-index coordinates of a `width` x `height` grid whose
+/// sample `(i, j)` is the centre of pixel `(i, j)`; they are drawn at `+0.5` px..
 ///
 /// Returns straight (non-premultiplied) RGBA, 4 bytes per pixel.
 pub fn render_contours_to_canvas(
@@ -429,6 +453,12 @@ pub fn render_contours_to_canvas(
 
     // Fill with transparent
     pixmap.fill(Color::TRANSPARENT);
+
+    // Contour coordinates are SAMPLE INDICES of the grid that was contoured, and the
+    // callers hand over one sample per pixel CENTRE (sample i sits at i + 0.5 px).
+    // Drawing sample coordinates as pixel coordinates put every isoline half a pixel
+    // up/left of the gradient layer of the same field.
+    let sample_to_pixel = Transform::from_translate(SAMPLE_TO_PIXEL_OFFSET, SAMPLE_TO_PIXEL_OFFSET);
 
     // Collect label positions to avoid overlaps
     let mut label_positions: Vec<LabelPosition> = Vec::new();
@@ -468,7 +498,7 @@ pub fn render_contours_to_canvas(
         }
 
         if let Some(path) = pb.finish() {
-            pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+            pixmap.stroke_path(&path, &paint, &stroke, sample_to_pixel, None);
         }
 
         // Collect label positions along this contour
@@ -554,8 +584,9 @@ fn collect_label_positions(
         // Check if this segment contains our next label position
         while accumulated_length + segment_length >= next_label_at && label_count < num_labels {
             let t = (next_label_at - accumulated_length) / segment_length;
-            let x = p1.x + t * dx;
-            let y = p1.y + t * dy;
+            // sample-index -> pixel coordinates (see `render_contours_to_canvas`)
+            let x = p1.x + t * dx + SAMPLE_TO_PIXEL_OFFSET;
+            let y = p1.y + t * dy + SAMPLE_TO_PIXEL_OFFSET;
 
             // Check if position is within bounds (with margin)
             if x > margin
