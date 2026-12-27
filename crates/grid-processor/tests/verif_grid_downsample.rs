@@ -47,6 +47,7 @@ fn verif_blocks_are_aligned_to_cell_0_and_odd_remainders_are_dropped() {
                     DownsampleMethod::Mean => block.iter().sum::<f32>() / 4.0,
                     DownsampleMethod::Max => block.iter().cloned().fold(f32::MIN, f32::max),
                     DownsampleMethod::Nearest => block[0],
+                    other => unreachable!("{other:?} is not one of the methods looped over"),
                 };
                 assert_eq!(out[j * ow + k], want, "{method:?} ({k},{j})");
             }

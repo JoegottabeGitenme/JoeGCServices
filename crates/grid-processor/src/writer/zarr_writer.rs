@@ -529,6 +529,11 @@ impl ZarrWriter {
         let store = Arc::new(storage);
         let chunk_size = self.config.zarr_chunk_size;
 
+        // A direction (WDIR, WVDIR, ...) is never reduced arithmetically, whatever was asked for
+        // (the model configs say `mean`): its levels are built on the circle, and the metadata
+        // records that, which is how readers tell them from the arithmetic levels of older grids.
+        let downsample_method = DownsampleMethod::for_dataset(parameter, downsample_method);
+
         // Calculate native resolution (the bbox spans first to last grid point)
         let native_resolution = (
             crate::types::point_spacing(bbox.width(), width),

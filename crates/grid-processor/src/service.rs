@@ -180,7 +180,14 @@ impl GridDataService {
 
         // Read the region
         if let (Some(ms_meta), Some(out_size)) = (multiscale_meta, output_size) {
-            if ms_meta.num_levels() > 1 {
+            // Overview levels that hold something else than the parameter's values (codes of
+            // other cells, arithmetic means of directions) are never read.
+            if ms_meta.num_levels() > 1
+                && crate::downsample::overviews_usable(
+                    &zarr_meta.parameter,
+                    &ms_meta.downsample_method,
+                )
+            {
                 // Use pyramid-aware loading
                 let ms_factory = MultiscaleGridProcessorFactory::new(
                     store,

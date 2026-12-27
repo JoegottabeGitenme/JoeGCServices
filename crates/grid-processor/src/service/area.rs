@@ -191,9 +191,14 @@ where
 {
     // A parameter of codes or flags is never answered from an overview level: those hold the
     // codes of other cells, or (for grids ingested before the flags were categorical) fractions.
-    let overview_size = options
-        .output_size
-        .filter(|_| !is_categorical_parameter(&metadata.parameter));
+    // Nor is a direction from levels built by arithmetic mean (grids ingested before directions
+    // were reduced on the circle).
+    let overview_size = options.output_size.filter(|_| {
+        !is_categorical_parameter(&metadata.parameter)
+            && multiscale.as_ref().is_some_and(|m| {
+                crate::downsample::overviews_usable(&metadata.parameter, &m.downsample_method)
+            })
+    });
     // A dataset with only its native level has nothing to choose from
     let multiscale = multiscale.filter(|m| m.num_levels() > 1);
 
