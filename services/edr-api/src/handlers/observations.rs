@@ -21,6 +21,7 @@ use chrono::{DateTime, Duration, Utc};
 use edr_protocol::{
     locations::{LocationGeometry, LocationProperties},
     responses::ExceptionResponse,
+    types::Link,
     LocationFeature, LocationFeatureCollection,
 };
 use serde::{Deserialize, Serialize};
@@ -37,10 +38,155 @@ use crate::state::AppState;
 pub struct ObsLocationsListParams {
     /// Output format.
     pub f: Option<String>,
-    /// Limit number of results
+    /// Page size (default [`DEFAULT_STATION_PAGE`], at most [`MAX_STATION_PAGE`]).
     pub limit: Option<i64>,
+    /// Index of the first station of the page in the (id-ordered) matched list.
+    pub offset: Option<i64>,
+    /// Only stations inside `west,south,east,north` (lon/lat degrees; west > east crosses the
+    /// antimeridian).
+    pub bbox: Option<String>,
     /// Filter by observation source
     pub source: Option<String>,
+}
+
+/// Stations per page of a station list when `limit` is not given.
+pub const DEFAULT_STATION_PAGE: usize = 1000;
+/// The largest page a client may ask for; a larger `limit` is served as this.
+pub const MAX_STATION_PAGE: usize = 10_000;
+
+/// One page of a station list.
+#[derive(Debug, PartialEq)]
+pub struct StationPage<T> {
+    /// The stations of this page
+    pub items: Vec<T>,
+    /// Stations matching the filter, over all pages
+    pub number_matched: usize,
+    /// The page size applied
+    pub limit: usize,
+    /// Index of the first item in the matched list
+    pub offset: usize,
+    /// `offset` of the next page, when there is one
+    pub next_offset: Option<usize>,
+    /// `offset` of the previous page, when there is one
+    pub prev_offset: Option<usize>,
+}
+
+/// The `bbox`, `limit` and `offset` of a station-list request, validated.
+///
+/// `limit` must be at least 1 (larger than [`MAX_STATION_PAGE`] is served as that, as OGC API
+/// Features allows); `offset` must not be negative.
+pub fn station_list_window(
+    bbox: Option<&str>,
+    limit: Option<i64>,
+    offset: Option<i64>,
+) -> Result<(Option<edr_protocol::queries::BboxQuery>, usize, usize), String> {
+    let bbox = match bbox.map(str::trim).filter(|b| !b.is_empty()) {
+        Some(text) => Some(
+            edr_protocol::queries::BboxQuery::parse(text)
+                .map_err(|e| format!("Invalid bbox '{text}': {e}"))?,
+        ),
+        None => None,
+    };
+    let limit = match limit {
+        None => DEFAULT_STATION_PAGE,
+        Some(n) if n < 1 => return Err(format!("Invalid limit {n}: must be at least 1")),
+        Some(n) => (n as u64).min(MAX_STATION_PAGE as u64) as usize,
+    };
+    let offset = match offset {
+        None => 0,
+        Some(n) if n < 0 => return Err(format!("Invalid offset {n}: must not be negative")),
+        Some(n) => usize::try_from(n).unwrap_or(usize::MAX),
+    };
+    Ok((bbox, limit, offset))
+}
+
+/// Whether a station at (`lon`, `lat`) is inside `bbox`, edges included. `west > east` is a box
+/// across the antimeridian.
+pub fn bbox_contains(bbox: &edr_protocol::queries::BboxQuery, lon: f64, lat: f64) -> bool {
+    if !(bbox.south..=bbox.north).contains(&lat) {
+        return false;
+    }
+    if bbox.west <= bbox.east {
+        (bbox.west..=bbox.east).contains(&lon)
+    } else {
+        lon >= bbox.west || lon <= bbox.east
+    }
+}
+
+/// The page `offset..offset + limit` of the stations inside `bbox`, in the order given (the
+/// catalog returns them ordered by id, so pages are stable). Nothing is silently cut off:
+/// `number_matched` counts every match and `next_offset` says where the rest starts.
+pub fn page_of_stations<T>(
+    stations: Vec<T>,
+    lon_lat: impl Fn(&T) -> (f64, f64),
+    bbox: Option<&edr_protocol::queries::BboxQuery>,
+    limit: usize,
+    offset: usize,
+) -> StationPage<T> {
+    let matched: Vec<T> = stations
+        .into_iter()
+        .filter(|station| {
+            bbox.is_none_or(|bbox| {
+                let (lon, lat) = lon_lat(station);
+                bbox_contains(bbox, lon, lat)
+            })
+        })
+        .collect();
+    let number_matched = matched.len();
+    let end = offset.saturating_add(limit).min(number_matched);
+    let items: Vec<T> = matched.into_iter().skip(offset).take(limit).collect();
+    StationPage {
+        items,
+        number_matched,
+        limit,
+        offset,
+        next_offset: (end < number_matched).then_some(end),
+        prev_offset: (offset > 0).then(|| offset.saturating_sub(limit)),
+    }
+}
+
+/// `self`, `next` and `prev` links of a station-list page (OGC API - Features paging: a client
+/// follows `next` until there is none).
+pub fn station_page_links<T>(
+    base_url: &str,
+    collection_id: &str,
+    params: &ObsLocationsListParams,
+    page: &StationPage<T>,
+) -> Vec<Link> {
+    let href = |offset: usize| {
+        let mut url = format!(
+            "{}/collections/{}/locations?limit={}&offset={}",
+            base_url, collection_id, page.limit, offset
+        );
+        if let Some(bbox) = params
+            .bbox
+            .as_deref()
+            .map(str::trim)
+            .filter(|b| !b.is_empty())
+        {
+            url.push_str("&bbox=");
+            url.push_str(&bbox.replace(' ', ""));
+        }
+        for (key, value) in [("source", &params.source), ("f", &params.f)] {
+            if let Some(value) = value {
+                if value
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "-_.+/".contains(c))
+                {
+                    url.push_str(&format!("&{key}={value}"));
+                }
+            }
+        }
+        url
+    };
+    let mut links = vec![Link::new(href(page.offset), "self").with_type("application/geo+json")];
+    if let Some(next) = page.next_offset {
+        links.push(Link::new(href(next), "next").with_type("application/geo+json"));
+    }
+    if let Some(prev) = page.prev_offset {
+        links.push(Link::new(href(prev), "prev").with_type("application/geo+json"));
+    }
+    links
 }
 
 /// Query parameters for observation location data query.
@@ -249,6 +395,17 @@ pub async fn obs_locations_list_handler(
         );
     }
 
+    let (bbox, limit, offset) =
+        match station_list_window(params.bbox.as_deref(), params.limit, params.offset) {
+            Ok(window) => window,
+            Err(message) => {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    ExceptionResponse::bad_request(message),
+                )
+            }
+        };
+
     // Get locations based on data type
     let locations = if model_config.data_type.is_point_forecast() {
         // TAF: Get locations with TAF forecasts
@@ -288,12 +445,20 @@ pub async fn obs_locations_list_handler(
         }
     };
 
-    // Apply limit
-    let limit = params.limit.unwrap_or(1000) as usize;
-    let locations: Vec<_> = locations.into_iter().take(limit).collect();
+    // The page asked for: stations inside `bbox`, `limit` of them from `offset`. (The list used
+    // to be cut at 1000 stations in id order with nothing saying so: WX-085.)
+    let page = page_of_stations(
+        locations,
+        |loc| (loc.lon, loc.lat),
+        bbox.as_ref(),
+        limit,
+        offset,
+    );
+    let links = station_page_links(&state.base_url, &collection_id, &params, &page);
 
     // Convert to GeoJSON FeatureCollection
-    let features: Vec<LocationFeature> = locations
+    let features: Vec<LocationFeature> = page
+        .items
         .iter()
         .map(|loc| location_to_feature(loc, &state.base_url, &collection_id))
         .collect();
@@ -301,7 +466,9 @@ pub async fn obs_locations_list_handler(
     let fc = LocationFeatureCollection {
         collection_type: "FeatureCollection".to_string(),
         features,
-        number_returned: Some(locations.len()),
+        number_returned: Some(page.items.len()),
+        number_matched: Some(page.number_matched),
+        links: Some(links),
     };
 
     let json = match serde_json::to_string_pretty(&fc) {
@@ -1182,5 +1349,140 @@ mod tests {
     fn test_parse_bbox() {
         let bbox = parse_bbox("-100,30,-90,40").unwrap();
         assert_eq!(bbox, (-100.0, 30.0, -90.0, 40.0));
+    }
+
+    // ---- WX-085: the station list honours bbox and is paged, never silently cut ----
+
+    /// 2500 stations in id order, like the catalog returns them: (id, lon, lat).
+    fn many_stations() -> Vec<(String, f64, f64)> {
+        (0..2500)
+            .map(|i| {
+                (
+                    format!("K{i:04}"),
+                    -125.0 + (i % 50) as f64,
+                    25.0 + (i / 50) as f64 * 0.5,
+                )
+            })
+            .collect()
+    }
+
+    fn page(
+        bbox: Option<&str>,
+        limit: Option<i64>,
+        offset: Option<i64>,
+    ) -> StationPage<(String, f64, f64)> {
+        let (bbox, limit, offset) = station_list_window(bbox, limit, offset).unwrap();
+        page_of_stations(
+            many_stations(),
+            |s| (s.1, s.2),
+            bbox.as_ref(),
+            limit,
+            offset,
+        )
+    }
+
+    #[test]
+    fn the_default_page_says_there_is_more_instead_of_silently_stopping_at_1000() {
+        let first = page(None, None, None);
+        assert_eq!(first.items.len(), DEFAULT_STATION_PAGE);
+        assert_eq!(first.number_matched, 2500);
+        assert_eq!(first.next_offset, Some(1000));
+        assert_eq!(first.prev_offset, None);
+    }
+
+    #[test]
+    fn following_next_visits_every_station_exactly_once() {
+        let mut seen = Vec::new();
+        let mut offset = Some(0usize);
+        let mut pages = 0;
+        while let Some(at) = offset {
+            let p = page(None, Some(700), Some(at as i64));
+            seen.extend(p.items.iter().map(|s| s.0.clone()));
+            offset = p.next_offset;
+            pages += 1;
+            assert!(pages < 10);
+        }
+        let all: Vec<String> = many_stations().into_iter().map(|s| s.0).collect();
+        assert_eq!(seen, all);
+        assert_eq!(pages, 4);
+        // the last page links back
+        assert_eq!(page(None, Some(700), Some(2100)).prev_offset, Some(1400));
+        // an offset past the end is an empty page, not an error
+        let past = page(None, Some(700), Some(9000));
+        assert!(past.items.is_empty());
+        assert_eq!(past.next_offset, None);
+    }
+
+    #[test]
+    fn bbox_keeps_only_the_stations_inside_it() {
+        let p = page(Some("-105.5,39,-104.5,40.2"), None, None);
+        assert!(!p.items.is_empty());
+        assert_eq!(p.items.len(), p.number_matched);
+        assert!(p.next_offset.is_none());
+        for (_, lon, lat) in &p.items {
+            assert!((-105.5..=-104.5).contains(lon) && (39.0..=40.2).contains(lat));
+        }
+        let expected = many_stations()
+            .into_iter()
+            .filter(|s| (-105.5..=-104.5).contains(&s.1) && (39.0..=40.2).contains(&s.2))
+            .count();
+        assert_eq!(p.number_matched, expected);
+        // the six-value form is accepted, its vertical bounds ignored
+        assert_eq!(
+            page(Some("-105.5,39,0,-104.5,40.2,9000"), None, None).number_matched,
+            expected
+        );
+    }
+
+    #[test]
+    fn a_bbox_across_the_antimeridian_matches_both_sides() {
+        let bbox = edr_protocol::queries::BboxQuery::parse("170,50,-170,60").unwrap();
+        assert!(bbox_contains(&bbox, 179.0, 52.0)); // Shemya side
+        assert!(bbox_contains(&bbox, -176.6, 51.9)); // Adak
+        assert!(!bbox_contains(&bbox, -150.0, 55.0));
+        assert!(!bbox_contains(&bbox, 0.0, 55.0));
+        assert!(!bbox_contains(&bbox, 179.0, 61.0));
+    }
+
+    #[test]
+    fn bad_paging_parameters_are_refused_and_a_huge_limit_is_capped() {
+        assert!(station_list_window(None, Some(0), None).is_err());
+        assert!(station_list_window(None, Some(-5), None).is_err());
+        assert!(station_list_window(None, None, Some(-1)).is_err());
+        assert!(station_list_window(Some("1,2,3"), None, None).is_err());
+        assert!(station_list_window(Some("a,b,c,d"), None, None).is_err());
+        assert!(station_list_window(Some("nan,0,1,1"), None, None).is_err());
+        let (_, limit, _) = station_list_window(None, Some(i64::MAX), None).unwrap();
+        assert_eq!(limit, MAX_STATION_PAGE);
+        // an empty bbox parameter is no filter
+        assert!(station_list_window(Some(" "), None, None)
+            .unwrap()
+            .0
+            .is_none());
+    }
+
+    #[test]
+    fn page_links_carry_the_filter_to_the_next_page() {
+        let params = ObsLocationsListParams {
+            bbox: Some("-130,20,-60,55".to_string()),
+            limit: Some(1000),
+            ..Default::default()
+        };
+        let p = page(params.bbox.as_deref(), params.limit, None);
+        let links = station_page_links("https://x.test/edr", "metar", &params, &p);
+        let rel = |r: &str| links.iter().find(|l| l.rel == r).map(|l| l.href.clone());
+        assert_eq!(
+            rel("next").unwrap(),
+            "https://x.test/edr/collections/metar/locations?limit=1000&offset=1000&bbox=-130,20,-60,55"
+        );
+        assert!(rel("self").unwrap().contains("offset=0"));
+        assert!(rel("prev").is_none());
+        // the last page has no `next`
+        let last = page(params.bbox.as_deref(), params.limit, Some(2000));
+        let links = station_page_links("https://x.test/edr", "metar", &params, &last);
+        assert!(links.iter().all(|l| l.rel != "next"));
+        assert!(links
+            .iter()
+            .any(|l| l.rel == "prev" && l.href.contains("offset=1000")));
     }
 }

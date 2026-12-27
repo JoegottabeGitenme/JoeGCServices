@@ -1256,10 +1256,36 @@ paths:
       description: |
         Returns all locations with data available in this collection.
         
-        For observation collections (metar, taf), returns stations with recent data.
+        For observation collections (metar, taf), returns stations with recent data, ordered by
+        id and paged: `numberMatched` is the number of stations matching the request,
+        `numberReturned` the number in this page, and `links` has a `next` link while more
+        remain (follow it until there is none). `bbox` restricts the list to a box.
         For gridded collections, returns configured named locations.
       parameters:
         - $ref: '#/components/parameters/collectionId'
+        - name: bbox
+          in: query
+          description: |
+            Station lists only: `west,south,east,north` in degrees (CRS84). West greater than
+            east is a box across the antimeridian.
+          schema:
+            type: string
+          example: "-106,39,-104,41"
+        - name: limit
+          in: query
+          description: Station lists only. Page size (default 1000, at most 10000).
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 10000
+            default: 1000
+        - name: offset
+          in: query
+          description: Station lists only. Index of the first station of the page.
+          schema:
+            type: integer
+            minimum: 0
+            default: 0
       responses:
         '200':
           description: GeoJSON FeatureCollection of locations

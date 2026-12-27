@@ -63,6 +63,8 @@ pub struct LocationsListParams {
     pub min_population: Option<i64>,
     pub bbox: Option<String>,
     pub limit: Option<i64>,
+    /// Station lists (METAR, TAF, ...): index of the first station of the page.
+    pub offset: Option<i64>,
     /// Populated-places free-text name search (and optional state constraint).
     pub q: Option<String>,
     pub state: Option<String>,
@@ -123,7 +125,9 @@ pub async fn locations_list_handler(
                 // Dispatch to observation handler for both point observations and point forecasts
                 let obs_params = ObsLocationsListParams {
                     f: params.f.clone(),
-                    limit: None,
+                    limit: params.limit,
+                    offset: params.offset,
+                    bbox: params.bbox.clone(),
                     source: None,
                 };
                 return obs_locations_list_handler(
