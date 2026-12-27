@@ -241,16 +241,18 @@ pub fn calculate_barb_positions_geographic(
     let first_lon = (min_lon / spacing_degrees).floor() * spacing_degrees;
     let first_lat = (min_lat / spacing_degrees).floor() * spacing_degrees;
 
-    // Iterate through global grid positions that fall within this tile
-    // Use inclusive min bounds and exclusive max bounds to prevent
-    // duplicate barbs at tile boundaries (each barb belongs to one tile only)
+    // Iterate through global grid positions that fall within this tile.
+    // Each station belongs to exactly one tile (half-open box, see below).
     let mut lat = first_lat;
     while lat < max_lat + spacing_degrees {
         let mut lon = first_lon;
         while lon < max_lon + spacing_degrees {
-            // Check if this position is within the tile bbox
-            // Inclusive on min side, exclusive on max side to avoid duplicates
-            if lon >= min_lon && lon < max_lon && lat >= min_lat && lat < max_lat {
+            // West edge inclusive, east edge exclusive; NORTH edge inclusive, south
+            // edge exclusive. Pixel rows grow southwards, so the latitude rule has to
+            // be the mirror image of the longitude rule: a station exactly on the
+            // north edge is row 0 of this box, while one exactly on the south edge
+            // would be row `height` (outside) and belongs to the box below.
+            if lon >= min_lon && lon < max_lon && lat > min_lat && lat <= max_lat {
                 // Convert geographic position to pixel position
                 let x = ((lon - min_lon) / lon_range * width as f32) as usize;
                 let y = ((max_lat - lat) / lat_range * height as f32) as usize; // Y is inverted
@@ -305,8 +307,9 @@ pub fn calculate_barb_positions_mercator(
     while lat < max_lat + spacing_degrees {
         let mut lon = first_lon;
         while lon < max_lon + spacing_degrees {
-            // Check if this position is within the tile bbox
-            if lon >= min_lon && lon < max_lon && lat >= min_lat && lat < max_lat {
+            // Same half-open box as the geographic lattice: west and north edges
+            // inclusive, east and south edges exclusive.
+            if lon >= min_lon && lon < max_lon && lat > min_lat && lat <= max_lat {
                 // Convert longitude to pixel X (linear)
                 let x = ((lon - min_lon) / lon_range * width as f32) as usize;
 
@@ -786,11 +789,13 @@ fn composite_barb_onto_canvas(
     center_y: usize,
     size: usize,
 ) {
-    let half_size = size / 2;
+    let half_size = (size / 2) as isize;
 
-    // Calculate bounds
-    let start_x = center_x.saturating_sub(half_size);
-    let start_y = center_y.saturating_sub(half_size);
+    // Top-left corner of the icon on the canvas. It is NEGATIVE when the station is
+    // closer to the left/top edge than half the icon: the icon is then clipped, not
+    // moved (a saturating subtraction here used to pile such barbs up at x/y = 0).
+    let start_x = center_x as isize - half_size;
+    let start_y = center_y as isize - half_size;
 
     // Use actual pixmap dimensions for correct indexing
     let pixmap_width = pixmap.width() as usize;
@@ -799,13 +804,18 @@ fn composite_barb_onto_canvas(
     // Composite each pixel
     for py in 0..pixmap_height.min(size) {
         for px in 0..pixmap_width.min(size) {
-            let canvas_x = start_x + px;
-            let canvas_y = start_y + py;
+            let canvas_x = start_x + px as isize;
+            let canvas_y = start_y + py as isize;
 
-            // Check bounds
-            if canvas_x >= canvas_width || canvas_y >= canvas_height {
+            // Clip against all four canvas edges
+            if canvas_x < 0
+                || canvas_y < 0
+                || canvas_x >= canvas_width as isize
+                || canvas_y >= canvas_height as isize
+            {
                 continue;
             }
+            let (canvas_x, canvas_y) = (canvas_x as usize, canvas_y as usize);
 
             // Get pixel from source pixmap (RGBA premultiplied)
             // Use pixmap_width for correct row stride

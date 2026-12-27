@@ -338,3 +338,28 @@ fn geographic_lattice_is_shared_by_adjacent_tiles() {
         }
     }
 }
+
+/// WX-010 (related): a station exactly on a box edge is drawn by exactly one of the two
+/// boxes sharing that edge, also in the north-south direction (it used to pass the
+/// `lat >= min_lat` test of the upper box, land on row `height` and be dropped, while
+/// the lower box excluded it with `lat < max_lat`).
+#[test]
+fn station_on_a_shared_horizontal_edge_belongs_to_exactly_one_box() {
+    use renderer::barbs::calculate_barb_positions_mercator;
+    let upper = calculate_barb_positions_geographic(256, 256, [0.0, 10.0, 10.0, 20.0], 5.0);
+    let lower = calculate_barb_positions_geographic(256, 256, [0.0, 0.0, 10.0, 10.0], 5.0);
+    let both = calculate_barb_positions_geographic(256, 512, [0.0, 0.0, 10.0, 20.0], 5.0);
+    // 2 longitudes (0, 5) x 4 latitudes (5, 10, 15, 20)
+    assert_eq!(both.len(), 8, "merged box: {both:?}");
+    assert_eq!(upper.len() + lower.len(), both.len());
+    assert!(
+        lower.iter().any(|&(_, y)| y == 0),
+        "the lat-10 station is row 0 of the lower box: {lower:?}"
+    );
+
+    let upper = calculate_barb_positions_mercator(256, 256, [0.0, 10.0, 10.0, 20.0], 5.0);
+    let lower = calculate_barb_positions_mercator(256, 256, [0.0, 0.0, 10.0, 10.0], 5.0);
+    assert_eq!(upper.len(), 4, "{upper:?}");
+    assert_eq!(lower.len(), 4, "{lower:?}");
+    assert!(lower.iter().any(|&(_, y)| y == 0));
+}
