@@ -1848,45 +1848,51 @@ function buildGetFeatureInfoUrl(layer, bounds, width, height, x, y) {
     const sw = bounds.getSouthWest();
     const ne = bounds.getNorthEast();
     
-    // Determine CRS based on protocol
-    const crs = selectedProtocol === 'wmts' ? 'EPSG:3857' : 'EPSG:4326';
-    
-    // Convert bounds to bbox string based on CRS
-    let bbox;
-    if (crs === 'EPSG:3857') {
-        // Convert lat/lng to Web Mercator
-        const swMerc = latLngToWebMercator(sw.lat, sw.lng);
-        const neMerc = latLngToWebMercator(ne.lat, ne.lng);
-        bbox = `${swMerc.x},${swMerc.y},${neMerc.x},${neMerc.y}`;
-    } else {
-        bbox = `${sw.lng},${sw.lat},${ne.lng},${ne.lat}`;
-    }
-    
-    // Determine TIME parameter based on layer mode
-    let timeValue;
-    if (layerTimeMode === 'observation') {
-        timeValue = currentObservationTime || '';
-    } else {
-        timeValue = currentForecastHour.toString();
-    }
-    
+    // The click is a pixel of the Leaflet map, which is drawn in Web Mercator in
+    // both protocol modes (WMS GetMap is requested with CRS=EPSG:3857 as well), so
+    // the query describes that same map: EPSG:3857 and a BBOX in metres. With
+    // VERSION=1.3.0 + CRS=EPSG:4326 the BBOX would have to be lat,lon ordered (the
+    // lon,lat BBOX sent before named a different place), and a pixel row would be
+    // mapped linearly in latitude instead of along the Mercator axis.
+    const crs = 'EPSG:3857';
+    const swMerc = latLngToWebMercator(sw.lat, sw.lng);
+    const neMerc = latLngToWebMercator(ne.lat, ne.lng);
+    const bbox = `${swMerc.x},${swMerc.y},${neMerc.x},${neMerc.y}`;
+
     const params = new URLSearchParams({
         SERVICE: 'WMS',
         REQUEST: 'GetFeatureInfo',
         VERSION: '1.3.0',
         LAYERS: layer,
         QUERY_LAYERS: layer,
-        STYLES: selectedStyle || 'default',
+        STYLES: selectedStyle || '',
         CRS: crs,
         BBOX: bbox,
         WIDTH: width.toString(),
         HEIGHT: height.toString(),
         I: x.toString(),
         J: y.toString(),
-        INFO_FORMAT: 'application/json',
-        TIME: timeValue
+        INFO_FORMAT: 'application/json'
     });
-    
+
+    // The same dimension parameters as the GetMap / GetTile that drew the map
+    // (see buildWmsUrl): TIME for observation layers, RUN + FORECAST for forecast
+    // layers. (TIME=<hour> on a forecast layer is a legacy form the server still
+    // reads, but it cannot name the run.)
+    if (layerTimeMode === 'observation') {
+        if (currentObservationTime) {
+            params.set('TIME', currentObservationTime);
+        }
+    } else {
+        if (currentRun) {
+            params.set('RUN', currentRun);
+        }
+        const forecastHour = (currentForecastHour !== undefined && currentForecastHour !== null)
+            ? currentForecastHour
+            : 0;
+        params.set('FORECAST', forecastHour.toString());
+    }
+
     // Add elevation if set
     if (currentElevation) {
         params.set('ELEVATION', currentElevation);
