@@ -12,8 +12,10 @@ use projection::{Geostationary, LambertConformal, Mercator, PolarStereographic};
 use storage::Catalog;
 use tracing::info;
 
-use super::loaders::{load_grid_data, query_point_from_zarr};
-use super::resampling::bilinear_interpolate;
+use super::loaders::{
+    load_grid_data, query_point_from_zarr, query_point_from_zarr_sampled, PointSampling,
+};
+use super::resampling::{bilinear_interpolate, is_direction_parameter};
 use super::types::GoesProjectionParams;
 use crate::layer_config::LayerConfigRegistry;
 use crate::metrics::MetricsCollector;
@@ -199,7 +201,15 @@ pub async fn query_point_value(
         )?
     } else {
         // Use Zarr for efficient point query (reads only one chunk)
-        match query_point_from_zarr(grid_processor_factory, &entry, lon, lat).await? {
+        match query_point_from_zarr_sampled(
+            grid_processor_factory,
+            &entry,
+            lon,
+            lat,
+            point_sampling_for(&parameter),
+        )
+        .await?
+        {
             Some(v) => v,
             None => {
                 // Point outside grid or fill value - return no-data response
@@ -281,6 +291,23 @@ pub async fn query_point_value(
         reference_time: Some(entry.reference_time.to_rfc3339()),
         level: Some(entry.level.clone()),
     }])
+}
+
+/// How GetFeatureInfo reads the value of `parameter` at a point.
+///
+/// A direction (WDIR, wave directions, ...) lives on a circle. The grid
+/// processor's point query blends the four surrounding cells as plain numbers,
+/// so between a 350 degree cell and a 10 degree cell it answered 180: the
+/// opposite of what the map, which interpolates directions as unit vectors
+/// (`resampling::resample_direction_with`), draws there. A direction is
+/// therefore read from the nearest cell, which is always a direction the
+/// field holds. Everything else stays bilinear.
+pub fn point_sampling_for(parameter: &str) -> PointSampling {
+    if is_direction_parameter(parameter) {
+        PointSampling::Nearest
+    } else {
+        PointSampling::Bilinear
+    }
 }
 
 /// True when a sampled grid value means "no data at this point".
@@ -907,6 +934,29 @@ fn get_parameter_display_name(parameter: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// WX-049: GetFeatureInfo must not blend direction cells as scalars.
+    #[test]
+    fn directions_are_read_from_the_nearest_cell_not_blended() {
+        for direction in ["WDIR", "wdir", "WVDIR", "SWDIR", "DIRPW", "DIRSW", "DIRC"] {
+            assert_eq!(
+                point_sampling_for(direction),
+                PointSampling::Nearest,
+                "{direction}"
+            );
+        }
+        for scalar in ["TMP", "WIND", "WSPD", "UGRD", "REFL", "HTSGW"] {
+            assert_eq!(
+                point_sampling_for(scalar),
+                PointSampling::Bilinear,
+                "{scalar}"
+            );
+        }
+        // what the scalar blend does to a northerly wind: 350 and 10 -> 180
+        let row = [350.0_f32, 10.0, 350.0, 10.0];
+        let blended = bilinear_interpolate(&row, 2, 2, 0.5, 0.5, false).unwrap();
+        assert!((blended - 180.0).abs() < 1e-3, "{blended}");
+    }
 
     /// WX-037 / F-REND-08: only NaN is "no data"; large negative values are data.
     #[test]

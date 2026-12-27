@@ -437,6 +437,28 @@ pub async fn query_point_from_zarr(
     lon: f64,
     lat: f64,
 ) -> Result<Option<f32>, String> {
+    query_point_from_zarr_sampled(factory, entry, lon, lat, PointSampling::Bilinear).await
+}
+
+/// How a point query takes its value from the grid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PointSampling {
+    /// Bilinear interpolation between the four surrounding cells.
+    Bilinear,
+    /// The value of the nearest cell, unblended. For fields where a weighted
+    /// mean of neighbours is not a value of the field: directions (350 and 10
+    /// degrees average to 180, the opposite direction).
+    Nearest,
+}
+
+/// [`query_point_from_zarr`] with the sampling chosen by the caller.
+pub async fn query_point_from_zarr_sampled(
+    factory: &GridProcessorFactory,
+    entry: &CatalogEntry,
+    lon: f64,
+    lat: f64,
+    sampling: PointSampling,
+) -> Result<Option<f32>, String> {
     use grid_processor::{GridProcessor, ZarrGridProcessor, ZarrMetadata};
 
     // Parse zarr_metadata from catalog entry
@@ -515,7 +537,11 @@ pub async fn query_point_from_zarr(
 
     // Query the point value (reads only the chunk containing this point)
     let start = Instant::now();
-    let value = processor.read_point(query_lon, lat).await.map_err(|e| {
+    let read = match sampling {
+        PointSampling::Bilinear => processor.read_point(query_lon, lat).await,
+        PointSampling::Nearest => processor.read_point_nearest(query_lon, lat).await,
+    };
+    let value = read.map_err(|e| {
         error!(error = %e, lon = query_lon, lat = lat, "Failed to read point from Zarr");
         format!("Failed to read point: {}", e)
     })?;
