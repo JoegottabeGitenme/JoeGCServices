@@ -251,10 +251,13 @@ impl Geostationary {
             return None; // Behind Earth from satellite's perspective
         }
 
-        // Calculate scan angles
-        let s_xy = sx.hypot(sy);
-        let y_rad = sz.atan2(s_xy);
-        let x_rad = (-sy).atan2(sx);
+        // Scan angles for the GOES-R fixed grid (sweep_angle_axis = "x"),
+        // PUG vol. 4 section 4.2.8.2. This is the exact inverse of `scan_to_geo`
+        // (sx = rs cos x cos y, sy = -rs sin x, sz = rs cos x sin y).
+        // NOTE: y = atan2(sz, hypot(sx, sy)), x = atan2(-sy, sx) is the sweep = y
+        // (Meteosat/Himawari) convention and is wrong for GOES-R by up to ~600 urad.
+        let y_rad = (sz / sx).atan();
+        let x_rad = (-sy / (sx * sx + sy * sy + sz * sz).sqrt()).asin();
 
         Some((x_rad, y_rad))
     }
@@ -488,17 +491,17 @@ mod tests {
                 j
             );
 
-            // Test roundtrip - allow 0.15 degree tolerance due to projection approximations
-            // and grid discretization effects
+            // Forward and inverse are exact inverses (both sweep = x): the round trip
+            // must hold to float precision.
             if let Some((lat2, lon2)) = proj.grid_to_geo(i, j) {
                 assert!(
-                    (lat - lat2).abs() < 0.15,
+                    (lat - lat2).abs() < 1e-9,
                     "Latitude roundtrip failed: {} vs {}",
                     lat,
                     lat2
                 );
                 assert!(
-                    (lon - lon2).abs() < 0.15,
+                    (lon - lon2).abs() < 1e-9,
                     "Longitude roundtrip failed: {} vs {}",
                     lon,
                     lon2
@@ -812,8 +815,8 @@ mod tests {
                         "Full Disk roundtrip ({:.0}, {:.0}): lat={:.2}, lon={:.2} -> ({:.2}, {:.2}) err=({:.2}, {:.2})",
                         i, j, lat, lon, i_back, j_back, i_err, j_err
                     );
-                    assert!(i_err < 1.0, "i roundtrip error too large: {}", i_err);
-                    assert!(j_err < 1.0, "j roundtrip error too large: {}", j_err);
+                    assert!(i_err < 1e-6, "i roundtrip error too large: {}", i_err);
+                    assert!(j_err < 1e-6, "j roundtrip error too large: {}", j_err);
                 }
             }
         }

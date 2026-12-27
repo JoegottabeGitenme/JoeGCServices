@@ -106,9 +106,8 @@ impl GoesProjection {
         let rs = (-b - discriminant.sqrt()) / (2.0 * a);
 
         // 3D coordinates (satellite-centered, Earth-fixed)
-        // Note: sy uses negative sin(x) to match forward transform where x = atan2(-sy, sx)
         let sx = rs * cos_x * cos_y;
-        let sy = -rs * sin_x; // Negative because x = atan2(-sy, sx), so sy = -rs*sin(x)
+        let sy = -rs * sin_x;
         let sz = rs * cos_x * sin_y;
 
         // Convert to geodetic coordinates
@@ -157,10 +156,11 @@ impl GoesProjection {
             return None; // Behind Earth from satellite's perspective
         }
 
-        // Calculate scan angles using atan2 for correct quadrant
-        let s_xy = sx.hypot(sy);
-        let y_rad = sz.atan2(s_xy);
-        let x_rad = (-sy).atan2(sx); // Negative sy to match inverse formula sign convention
+        // Scan angles for the GOES-R fixed grid (sweep_angle_axis = "x"),
+        // PUG vol. 4 section 4.2.8.2; exact inverse of `to_geographic`.
+        // (atan2(sz, hypot(sx, sy)) / atan2(-sy, sx) would be the sweep = y convention.)
+        let y_rad = (sz / sx).atan();
+        let x_rad = (-sy / (sx * sx + sy * sy + sz * sz).sqrt()).asin();
 
         Some((x_rad, y_rad))
     }
@@ -174,29 +174,46 @@ mod tests {
     fn test_goes_projection_roundtrip() {
         let proj = GoesProjection::goes19();
 
-        // Test a point near the center of CONUS
-        let (lon, lat) = (-95.0, 35.0);
+        // Forward and inverse are exact inverses of each other (both sweep = x), so the
+        // round trip must hold to float precision everywhere, not just near the nadir.
+        for (lon, lat) in [
+            (-95.0, 35.0),
+            (-122.3, 47.6),
+            (-110.0, 50.0),
+            (-80.2, 25.8),
+            (-60.0, -30.0),
+        ] {
+            let (x, y) = proj.from_geographic(lon, lat).expect("visible");
+            let (lon2, lat2) = proj.to_geographic(x, y).expect("on disk");
+            assert!(
+                (lon - lon2).abs() < 1e-9 && (lat - lat2).abs() < 1e-9,
+                "round trip moved ({lon}, {lat}) to ({lon2}, {lat2})"
+            );
+        }
+    }
 
-        if let Some((x, y)) = proj.from_geographic(lon, lat) {
-            if let Some((lon2, lat2)) = proj.to_geographic(x, y) {
-                // Allow ~0.1 degree tolerance due to float precision and projection approximations
-                assert!(
-                    (lon - lon2).abs() < 0.15,
-                    "Longitude mismatch: {} vs {}",
-                    lon,
-                    lon2
-                );
-                assert!(
-                    (lat - lat2).abs() < 0.15,
-                    "Latitude mismatch: {} vs {}",
-                    lat,
-                    lat2
-                );
-            } else {
-                panic!("Failed to convert back to geographic");
-            }
-        } else {
-            panic!("Failed to convert to geostationary");
+    /// GOES-R PUG vol. 4 section 4.2.8.2 (sweep_angle_axis = "x"), reference values from
+    /// pyproj `+proj=geos +sweep=x +h=35786023 +a=6378137 +b=6356752.31414 +lon_0=-75`
+    /// divided by h. The sweep = y formula is off by up to ~600 urad at these points.
+    #[test]
+    fn test_from_geographic_matches_pyproj_sweep_x() {
+        let proj = GoesProjection {
+            longitude_origin: -75.0,
+            ..Default::default()
+        };
+        for (lon, lat, x_ref, y_ref) in [
+            (-122.3, 47.6, -0.07995096478657643, 0.11887467463513617),
+            (-95.0, 35.0, -0.04776177905461212, 0.09735430125314425),
+            (-120.0, 50.0, -0.07329458444852015, 0.12323518926584691),
+            (-45.0, -40.0, 0.06404436875043644, -0.10711060050743582),
+            (-75.0, 45.0, 0.0, 0.11863699622590472),
+            (-55.0, 0.0, 0.06023698557638898, 0.0),
+        ] {
+            let (x, y) = proj.from_geographic(lon, lat).expect("visible");
+            assert!(
+                (x - x_ref).abs() < 1e-9 && (y - y_ref).abs() < 1e-9,
+                "({lon}, {lat}): got ({x}, {y}), pyproj sweep=x ({x_ref}, {y_ref})"
+            );
         }
     }
 
