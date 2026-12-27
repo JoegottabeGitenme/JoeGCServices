@@ -688,7 +688,8 @@ impl GribIndex {
             }
             // best (preference, position) per valid time; lines whose time cannot be parsed
             // are each their own group, so none is dropped on a guess
-            let mut best: Vec<(Option<u32>, (u32, bool, u32), usize)> = Vec::new();
+            type Best = (Option<u32>, (u32, bool, u32), usize);
+            let mut best: Vec<Best> = Vec::new();
             for (i, entry) in self.entries.iter().enumerate() {
                 let Some(preference) = filter.preference(entry) else {
                     continue;

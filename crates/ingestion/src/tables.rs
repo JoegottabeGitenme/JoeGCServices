@@ -603,6 +603,58 @@ pub fn build_filter_for_model(model: &str) -> Result<Arc<IngestionFilter>, Inges
     Ok(Arc::new(filter))
 }
 
+/// Keys of a `parameters:` entry of a model config that some service reads. A key outside
+/// this list is almost certainly a typo (`acumulation`, `time_rnage`) and is logged: the
+/// loader reads raw YAML, so it would otherwise be ignored without a trace.
+const PARAMETER_KEYS: &[&str] = &[
+    "name",
+    "description",
+    "grib2",
+    "fallback_grib2",
+    "levels",
+    "units",
+    "display_units",
+    "conversion",
+    "valid_range",
+    "downsample",
+    "accumulation",
+    "time_range",
+    "product_kind",
+    "idx_name",
+    "cf_name",
+    "band",
+    "requires",
+    "renderer",
+    "product",
+    "fallback_product",
+    "file",
+];
+
+/// Keys of a `levels:` entry (see [`PARAMETER_KEYS`]).
+const LEVEL_KEYS: &[&str] = &[
+    "type",
+    "level_code",
+    "value",
+    "values",
+    "display",
+    "display_template",
+    "idx_level",
+];
+
+/// The keys of a YAML mapping that are not in `known`.
+fn unknown_keys(mapping: &serde_yaml::Value, known: &[&str]) -> Vec<String> {
+    mapping
+        .as_mapping()
+        .map(|m| {
+            m.keys()
+                .filter_map(|k| k.as_str())
+                .filter(|k| !known.contains(k))
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// Load ingestion filter criteria from a model config file.
 fn load_filter_from_config(
     path: &Path,
@@ -622,11 +674,17 @@ fn load_filter_from_config(
         })?;
 
     // `ingest: { lead_time_from_messages: true }` opts a model into per-message lead times
-    filter.lead_time_from_messages = yaml
+    filter.lead_time_from_messages = match yaml
         .get("ingest")
         .and_then(|i| i.get("lead_time_from_messages"))
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
+    {
+        None => false,
+        Some(v) => v.as_bool().ok_or_else(|| {
+            IngestionError::InvalidConfig(format!(
+                "ingest.lead_time_from_messages in {path:?} must be true or false, not {v:?}"
+            ))
+        })?,
+    };
 
     // Track parameters missing valid_range for error reporting
     let mut missing_valid_range: Vec<String> = Vec::new();
@@ -638,16 +696,26 @@ fn load_filter_from_config(
         };
 
         // Parse valid_range: [min, max] - required for sentinel value conversion
+        for key in unknown_keys(param, PARAMETER_KEYS) {
+            warn!(parameter = %name, key = %key, config = ?path, "Unknown key in a parameter of the model config (ignored)");
+        }
         let mut entry_valid_range = None;
-        if let Some(valid_range) = param.get("valid_range").and_then(|v| v.as_sequence()) {
-            if valid_range.len() >= 2 {
-                let min = valid_range[0].as_f64().map(|v| v as f32);
-                let max = valid_range[1].as_f64().map(|v| v as f32);
-                if let (Some(min), Some(max)) = (min, max) {
-                    entry_valid_range = Some(ValidRange::new(min, max));
-                    filter.set_valid_range(name.clone(), ValidRange::new(min, max));
-                }
-            }
+        if let Some(valid_range) = param.get("valid_range") {
+            // present but unreadable is an error: without it nothing would be masked
+            let bounds = valid_range
+                .as_sequence()
+                .filter(|s| s.len() == 2)
+                .and_then(|s| Some((s[0].as_f64()?, s[1].as_f64()?)))
+                .filter(|(min, max)| min <= max)
+                .ok_or_else(|| {
+                    IngestionError::InvalidConfig(format!(
+                        "Parameter {name} in {path:?}: valid_range {valid_range:?} is not \
+                         [min, max]"
+                    ))
+                })?;
+            let range = ValidRange::new(bounds.0 as f32, bounds.1 as f32);
+            entry_valid_range = Some(range);
+            filter.set_valid_range(name.clone(), range);
         } else {
             // Track missing valid_range (only add once per param name)
             if !missing_valid_range.contains(&name) {
@@ -697,26 +765,50 @@ fn load_filter_from_config(
         let mut entry_levels: HashMap<u8, Option<HashSet<u32>>> = HashMap::new();
 
         for level in levels {
-            let level_code = match level.get("level_code").and_then(|v| v.as_u64()) {
-                Some(code) => code as u8,
-                None => continue, // Skip levels without level_code
+            let level_error = |what: String| {
+                IngestionError::InvalidConfig(format!("Parameter {name} in {path:?}: {what}"))
+            };
+            for key in unknown_keys(level, LEVEL_KEYS) {
+                warn!(parameter = %name, key = %key, config = ?path, "Unknown key in a level entry of the model config (ignored)");
+            }
+            // A level value the loader cannot read must not silently widen the entry to
+            // "every value of this level type" (`value: 0.5`, `value: "2"`, `values: [a]`)
+            let whole = |v: &serde_yaml::Value| {
+                v.as_u64()
+                    .and_then(|n| u32::try_from(n).ok())
+                    .ok_or_else(|| {
+                        level_error(format!(
+                            "level value {v:?} is not a non-negative whole number (the scaled \
+                             value as encoded in the GRIB2 message)"
+                        ))
+                    })
+            };
+            let level_code = match level.get("level_code") {
+                Some(code) => code
+                    .as_u64()
+                    .and_then(|c| u8::try_from(c).ok())
+                    .ok_or_else(|| level_error(format!("level_code {code:?} is not 0-255")))?,
+                // Levels without level_code are how non-GRIB parameters are written; on a
+                // GRIB2 parameter the entry would simply never match
+                None if codes.is_empty() => continue,
+                None => return Err(level_error("a level entry has no level_code".to_string())),
             };
 
             // Check for single value or array of values
-            let allowed_values = if let Some(value) = level.get("value").and_then(|v| v.as_u64()) {
+            let allowed_values = if let Some(value) = level.get("value") {
                 // Single value: value: 2
-                Some(HashSet::from([value as u32]))
-            } else if let Some(values) = level.get("values").and_then(|v| v.as_sequence()) {
+                Some(HashSet::from([whole(value)?]))
+            } else if let Some(values) = level.get("values") {
                 // Array of values: values: [1000, 850, 500]
-                let set: HashSet<u32> = values
-                    .iter()
-                    .filter_map(|v| v.as_u64().map(|n| n as u32))
-                    .collect();
-                if set.is_empty() {
-                    None
-                } else {
-                    Some(set)
-                }
+                let list = values
+                    .as_sequence()
+                    .filter(|l| !l.is_empty())
+                    .ok_or_else(|| level_error("'values' must be a non-empty list".to_string()))?;
+                Some(
+                    list.iter()
+                        .map(whole)
+                        .collect::<Result<HashSet<u32>, _>>()?,
+                )
             } else {
                 // No value specified = accept all values for this level type
                 None
@@ -1800,6 +1892,11 @@ parameters:
 #[cfg(test)]
 mod integration_tests {
     use super::*;
+    use tempfile::tempdir;
+
+    fn create_test_config(dir: &Path, name: &str, content: &str) {
+        fs::write(dir.join(format!("{name}.yaml")), content).unwrap();
+    }
 
     #[test]
     fn test_hrrr_filter_from_real_config() {
@@ -2144,6 +2241,130 @@ mod integration_tests {
         let by_name = f.get_valid_range("TMP").unwrap();
         assert_eq!((by_name.min, by_name.max), (220.0, 330.0));
         assert!(!by_name.is_valid(195.0));
+    }
+
+    #[test]
+    fn a_level_value_the_loader_cannot_read_is_an_error_not_every_value() {
+        // WX-126: `value: 0.5` used to be dropped, which widened the entry to every value
+        // of the level type; a level without level_code on a GRIB2 parameter never matched
+        let load = |body: &str| {
+            let dir = tempdir().unwrap();
+            let config = format!(
+                "parameters:\n  - name: TMP\n    grib2: {{ discipline: 0, category: 0, number: 0 }}\n    valid_range: [150, 350]\n{body}"
+            );
+            create_test_config(dir.path(), "test", &config);
+            let mut filter = IngestionFilter::new();
+            load_filter_from_config(&dir.path().join("test.yaml"), &mut filter)
+                .map(|_| filter)
+                .map_err(|e| e.to_string())
+        };
+        let ok = load("    levels:\n      - { level_code: 103, value: 2 }\n").unwrap();
+        assert!(ok.should_ingest("TMP", 103, 2) && !ok.should_ingest("TMP", 103, 10));
+        for (body, why) in [
+            (
+                "    levels:\n      - { level_code: 103, value: 0.5 }\n",
+                "whole number",
+            ),
+            (
+                "    levels:\n      - { level_code: 103, value: \"2\" }\n",
+                "whole number",
+            ),
+            (
+                "    levels:\n      - { level_code: 100, values: [50000, 850.5] }\n",
+                "whole number",
+            ),
+            (
+                "    levels:\n      - { level_code: 100, values: [] }\n",
+                "non-empty",
+            ),
+            (
+                "    levels:\n      - { level_code: 100, values: 500 }\n",
+                "non-empty",
+            ),
+            (
+                "    levels:\n      - { level_code: 999, value: 2 }\n",
+                "0-255",
+            ),
+            (
+                "    levels:\n      - { type: surface, display: surface }\n",
+                "no level_code",
+            ),
+        ] {
+            let err = load(body).expect_err(body);
+            assert!(err.contains(why), "{body}: {err}");
+        }
+        // a malformed valid_range is an error too (it used to mean "no range")
+        let dir = tempdir().unwrap();
+        for range in ["[150]", "[350, 150]", "[a, b]", "150"] {
+            let config = format!(
+                "parameters:\n  - name: TMP\n    valid_range: {range}\n    levels:\n      - {{ level_code: 1 }}\n"
+            );
+            create_test_config(dir.path(), "test", &config);
+            let err =
+                load_filter_from_config(&dir.path().join("test.yaml"), &mut IngestionFilter::new())
+                    .expect_err(range)
+                    .to_string();
+            assert!(err.contains("valid_range"), "{range}: {err}");
+        }
+        create_test_config(
+            dir.path(),
+            "test",
+            "ingest: { lead_time_from_messages: yes please }\nparameters: []\n",
+        );
+        assert!(load_filter_from_config(
+            &dir.path().join("test.yaml"),
+            &mut IngestionFilter::new()
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn no_real_model_config_has_a_key_the_loader_does_not_know() {
+        // The loader warns about unknown keys; this keeps PARAMETER_KEYS / LEVEL_KEYS in
+        // step with the configs, so that a warning in production means a typo.
+        assert_eq!(
+            unknown_keys(
+                &serde_yaml::from_str("{ name: X, acumulation: true, time_rnage: {} }").unwrap(),
+                PARAMETER_KEYS
+            ),
+            ["acumulation", "time_rnage"]
+        );
+        let mut unknown = Vec::new();
+        for entry in fs::read_dir(real_models_dir()).unwrap().flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|s| s.to_str()) != Some("yaml") {
+                continue;
+            }
+            let yaml: serde_yaml::Value =
+                serde_yaml::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+            let Some(parameters) = yaml.get("parameters").and_then(|p| p.as_sequence()) else {
+                continue;
+            };
+            for param in parameters {
+                for key in unknown_keys(param, PARAMETER_KEYS) {
+                    unknown.push(format!(
+                        "{:?}: parameter key '{key}'",
+                        path.file_name().unwrap()
+                    ));
+                }
+                for level in param
+                    .get("levels")
+                    .and_then(|l| l.as_sequence())
+                    .into_iter()
+                    .flatten()
+                {
+                    for key in unknown_keys(level, LEVEL_KEYS) {
+                        unknown.push(format!(
+                            "{:?}: level key '{key}'",
+                            path.file_name().unwrap()
+                        ));
+                    }
+                }
+            }
+        }
+        unknown.sort();
+        unknown.dedup();
+        assert!(unknown.is_empty(), "{unknown:#?}");
     }
 
     #[test]
