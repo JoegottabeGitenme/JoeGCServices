@@ -9,7 +9,7 @@ use zarrs::array::Array;
 use zarrs::array_subset::ArraySubset;
 use zarrs::storage::ReadableStorageTraits;
 
-use crate::cache::{dataset_cache_key, dataset_version, ChunkCache};
+use crate::cache::{dataset_cache_key, dataset_version, CachedChunk, ChunkCache};
 use crate::config::GridProcessorConfig;
 use crate::error::{GridProcessorError, Result};
 use crate::projection::NativeGrid;
@@ -483,7 +483,7 @@ impl<S: ReadableStorageTraits + Send + Sync + 'static> ZarrGridProcessor<S> {
 
     /// Read several chunks concurrently (at most [`MAX_CONCURRENT_CHUNK_READS`] in flight),
     /// returning them in request order. The first error is returned.
-    async fn read_chunks(&self, chunks: &[(usize, usize)]) -> Result<Vec<Vec<f32>>> {
+    async fn read_chunks(&self, chunks: &[(usize, usize)]) -> Result<Vec<CachedChunk>> {
         use futures::stream::{StreamExt, TryStreamExt};
         futures::stream::iter(chunks.iter().copied())
             .map(|(cx, cy)| self.read_chunk(cx, cy))
@@ -493,11 +493,16 @@ impl<S: ReadableStorageTraits + Send + Sync + 'static> ZarrGridProcessor<S> {
     }
 
     /// Read and decompress a single chunk with caching.
-    async fn read_chunk(&self, chunk_x: usize, chunk_y: usize) -> Result<Vec<f32>> {
+    ///
+    /// A hit shares the cached chunk (no copy under the cache lock). A miss joins the chunk's
+    /// flight: of all the requests that miss the same cold chunk at once (the tiles of one map
+    /// view on a new time step; one GFS chunk is 128 degrees wide) ONE fetches and decodes it
+    /// and the others wait for that result, instead of each fetching, decoding and inserting it.
+    async fn read_chunk(&self, chunk_x: usize, chunk_y: usize) -> Result<CachedChunk> {
         let cache_key = (self.path_hash, chunk_x, chunk_y);
 
         // Check cache first
-        {
+        let flight = {
             let mut cache = self.chunk_cache.write().await;
             if let Some(data) = cache.get(&cache_key) {
                 debug!(
@@ -506,36 +511,46 @@ impl<S: ReadableStorageTraits + Send + Sync + 'static> ZarrGridProcessor<S> {
                     chunk_y = chunk_y,
                     "Chunk cache HIT"
                 );
-                return Ok(data.clone());
+                return Ok(data);
             }
-        }
+            cache.join_flight(cache_key)
+        };
 
-        debug!(
-            path = %self.path,
-            chunk_x = chunk_x,
-            chunk_y = chunk_y,
-            "Chunk cache MISS - fetching from storage"
-        );
+        // If the fetch fails, the flight is ended and each request that was waiting on it makes
+        // its own attempt in turn (`get_or_try_init` hands the initialisation to the next
+        // waiter); a request cancelled mid-fetch likewise leaves it to the next one.
+        flight
+            .get_or_try_init(|| async {
+                debug!(
+                    path = %self.path,
+                    chunk_x = chunk_x,
+                    chunk_y = chunk_y,
+                    "Chunk cache MISS - fetching from storage"
+                );
 
-        // Cache miss - read from Zarr on the blocking pool so the network fetch neither stalls
-        // this task's siblings nor a runtime worker. No cache lock is held across the fetch.
-        let array = Arc::clone(&self.array);
-        let path = self.path.clone();
-        let chunk_shape = self.metadata.chunk_shape;
-        let grid_shape = self.metadata.shape;
-        let data = tokio::task::spawn_blocking(move || {
-            Self::read_chunk_sync(&array, &path, chunk_shape, grid_shape, chunk_x, chunk_y)
-        })
-        .await
-        .map_err(|e| GridProcessorError::read_failed(format!("chunk read task failed: {e}")))??;
+                // Read from Zarr on the blocking pool so the network fetch neither stalls this
+                // task's siblings nor a runtime worker. No cache lock is held across the fetch.
+                let array = Arc::clone(&self.array);
+                let path = self.path.clone();
+                let chunk_shape = self.metadata.chunk_shape;
+                let grid_shape = self.metadata.shape;
+                let fetched = tokio::task::spawn_blocking(move || {
+                    Self::read_chunk_sync(&array, &path, chunk_shape, grid_shape, chunk_x, chunk_y)
+                })
+                .await
+                .map_err(|e| {
+                    GridProcessorError::read_failed(format!("chunk read task failed: {e}"))
+                })
+                .and_then(|read| read);
 
-        // Cache the result
-        {
-            let mut cache = self.chunk_cache.write().await;
-            cache.insert(cache_key, data.clone());
-        }
-
-        Ok(data)
+                let mut cache = self.chunk_cache.write().await;
+                cache.end_flight(&cache_key, &flight);
+                let data: CachedChunk = fetched?.into();
+                cache.insert(cache_key, Arc::clone(&data));
+                Ok(data)
+            })
+            .await
+            .map(Arc::clone)
     }
 
     /// Assemble chunks into a contiguous grid region.
@@ -547,7 +562,7 @@ impl<S: ReadableStorageTraits + Send + Sync + 'static> ZarrGridProcessor<S> {
         &self,
         bbox: &BoundingBox,
         chunks: &[(usize, usize)],
-        chunk_data: &[Vec<f32>],
+        chunk_data: &[CachedChunk],
     ) -> Result<GridRegion> {
         let (res_x, res_y) = self.metadata.resolution();
         let grid_bbox = &self.metadata.bbox;

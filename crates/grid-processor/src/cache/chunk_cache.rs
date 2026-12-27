@@ -1,16 +1,30 @@
 //! LRU cache for decompressed grid chunks.
 
 use lru::LruCache;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use tokio::sync::OnceCell;
 
 use crate::types::CacheStats;
 
 /// Cache key for chunks: (zarr_path_hash, chunk_x, chunk_y).
 pub type ChunkKey = (u64, usize, usize);
 
+/// A decoded chunk as the cache holds and hands it out: shared, so a hit is a reference-count
+/// bump and not a copy of the chunk (1 MiB for a full 512 x 512 chunk).
+pub type CachedChunk = Arc<[f32]>;
+
+/// The fetch of one chunk that is under way: everyone who misses the cache for the same chunk
+/// while it runs waits on the same cell instead of fetching the chunk again
+/// (see [`ChunkCache::join_flight`]).
+pub type ChunkFlight = Arc<OnceCell<CachedChunk>>;
+
 /// LRU cache for decompressed chunks with memory-bounded eviction.
 pub struct ChunkCache {
-    cache: LruCache<ChunkKey, Vec<f32>>,
+    cache: LruCache<ChunkKey, CachedChunk>,
+    /// Chunks being fetched right now, by key.
+    in_flight: HashMap<ChunkKey, ChunkFlight>,
     memory_limit: usize,
     current_memory: usize,
     hits: AtomicU64,
@@ -26,6 +40,7 @@ impl ChunkCache {
             // overview levels), and an entry cap made the LRU drop entries behind the memory
             // accounting's back.
             cache: LruCache::unbounded(),
+            in_flight: HashMap::new(),
             memory_limit,
             current_memory: 0,
             hits: AtomicU64::new(0),
@@ -36,15 +51,41 @@ impl ChunkCache {
 
     /// Try to get a chunk from the cache.
     ///
-    /// Returns `Some(data)` if found (cache hit), `None` if not found (cache miss).
-    pub fn get(&mut self, key: &ChunkKey) -> Option<&Vec<f32>> {
+    /// Returns `Some(data)` if found (cache hit), `None` if not found (cache miss). The chunk is
+    /// shared with the cache, not copied.
+    pub fn get(&mut self, key: &ChunkKey) -> Option<CachedChunk> {
         if let Some(data) = self.cache.get(key) {
             self.hits.fetch_add(1, Ordering::Relaxed);
-            Some(data)
+            Some(Arc::clone(data))
         } else {
             self.misses.fetch_add(1, Ordering::Relaxed);
             None
         }
+    }
+
+    /// The fetch of `key` that is under way, or a new one if there is none: the caller (and
+    /// everyone else who gets the same flight) runs `flight.get_or_try_init(fetch)`, so the
+    /// chunk is fetched by one of them and the rest wait for it. Whoever fetched it calls
+    /// [`Self::end_flight`]. Call after a miss, under the same lock as the `get`.
+    pub fn join_flight(&mut self, key: ChunkKey) -> ChunkFlight {
+        Arc::clone(self.in_flight.entry(key).or_default())
+    }
+
+    /// Forget the flight of `key` (if it still is `flight`): the chunk is in the cache now, or
+    /// its fetch failed and the next request should start afresh.
+    pub fn end_flight(&mut self, key: &ChunkKey, flight: &ChunkFlight) {
+        if self
+            .in_flight
+            .get(key)
+            .is_some_and(|current| Arc::ptr_eq(current, flight))
+        {
+            self.in_flight.remove(key);
+        }
+    }
+
+    /// Number of chunk fetches under way.
+    pub fn flights(&self) -> usize {
+        self.in_flight.len()
     }
 
     /// Check if a key exists in the cache without updating LRU order.
@@ -57,7 +98,8 @@ impl ChunkCache {
     /// If the cache is at capacity, the least recently used entries
     /// will be evicted to make room. Inserting a key that is already cached replaces its
     /// value (and its share of the memory accounting).
-    pub fn insert(&mut self, key: ChunkKey, data: Vec<f32>) {
+    pub fn insert(&mut self, key: ChunkKey, data: impl Into<CachedChunk>) {
+        let data: CachedChunk = data.into();
         let data_size = Self::size_of(&data);
 
         // The entry being replaced no longer counts (concurrent misses of one chunk each insert
@@ -200,7 +242,28 @@ mod tests {
 
         assert!(cache.get(&key).is_none());
         cache.insert(key, data.clone());
-        assert_eq!(cache.get(&key), Some(&data));
+        let hit = cache.get(&key).expect("cached");
+        assert_eq!(&hit[..], &data[..]);
+        // a hit shares the cached chunk instead of copying it
+        assert!(Arc::ptr_eq(&hit, &cache.get(&key).unwrap()));
+    }
+
+    #[test]
+    fn one_flight_per_key_until_it_ends() {
+        let mut cache = ChunkCache::new(1024);
+        let first = cache.join_flight((1, 0, 0));
+        let second = cache.join_flight((1, 0, 0));
+        let other = cache.join_flight((1, 1, 0));
+        assert!(Arc::ptr_eq(&first, &second));
+        assert!(!Arc::ptr_eq(&first, &other));
+        assert_eq!(cache.flights(), 2);
+        // ending a flight that is not the current one of its key changes nothing
+        cache.end_flight(&(1, 1, 0), &first);
+        assert_eq!(cache.flights(), 2);
+        cache.end_flight(&(1, 0, 0), &second);
+        cache.end_flight(&(1, 1, 0), &other);
+        assert_eq!(cache.flights(), 0);
+        assert!(!Arc::ptr_eq(&first, &cache.join_flight((1, 0, 0))));
     }
 
     #[test]
