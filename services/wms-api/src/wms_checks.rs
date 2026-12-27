@@ -239,9 +239,72 @@ pub fn parse_bgcolor(value: &str) -> Option<[u8; 3]> {
     Some([channel(0)?, channel(2)?, channel(4)?])
 }
 
+// ============================================================================
+// Layer count limit
+// ============================================================================
+
+/// Default maximum number of layers in one GetMap / GetFeatureInfo request.
+pub const DEFAULT_MAX_LAYERS: usize = 10;
+
+/// Parse a layer-limit setting (`None`, unparsable or zero = default).
+pub fn layer_limit_from_setting(value: Option<&str>) -> usize {
+    value
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(DEFAULT_MAX_LAYERS)
+}
+
+/// Process-wide layer limit from `WMS_MAX_LAYERS` (read once). Advertised as
+/// `<LayerLimit>` in the capabilities document (WMS 1.3.0 7.2.4.3).
+pub fn layer_limit() -> usize {
+    static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| layer_limit_from_setting(std::env::var("WMS_MAX_LAYERS").ok().as_deref()))
+}
+
+/// Reject a `LAYERS` / `QUERY_LAYERS` list longer than `limit`.
+///
+/// Every listed layer costs a full render, encode, decode and composite pass
+/// (duplicates of one valid name included), so the list length bounds the work
+/// one request can demand.
+pub fn check_layer_count(parameter: &str, count: usize, limit: usize) -> Result<(), RequestError> {
+    if count > limit {
+        return Err(RequestError::invalid_parameter(format!(
+            "{} lists {} layers; at most {} are allowed per request (LayerLimit)",
+            parameter, count, limit
+        )));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ------------------------------------------------------------------
+    // WX-030: layer count limit
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn layer_count_is_bounded() {
+        assert!(check_layer_count("LAYERS", 1, 10).is_ok());
+        assert!(check_layer_count("LAYERS", 10, 10).is_ok());
+        let e = check_layer_count("LAYERS", 11, 10).unwrap_err();
+        assert_eq!(e.code, "InvalidParameterValue");
+        assert!(e.message.contains("LAYERS") && e.message.contains("11"));
+        // the ticket's trigger: one valid layer repeated ~300 times
+        let layers = vec!["gfs_TMP"; 300].join(",");
+        let n = layers.split(',').count();
+        assert!(check_layer_count("LAYERS", n, DEFAULT_MAX_LAYERS).is_err());
+    }
+
+    #[test]
+    fn layer_limit_setting_is_parsed_defensively() {
+        assert_eq!(layer_limit_from_setting(None), DEFAULT_MAX_LAYERS);
+        assert_eq!(layer_limit_from_setting(Some("0")), DEFAULT_MAX_LAYERS);
+        assert_eq!(layer_limit_from_setting(Some("x")), DEFAULT_MAX_LAYERS);
+        assert_eq!(layer_limit_from_setting(Some("-3")), DEFAULT_MAX_LAYERS);
+        assert_eq!(layer_limit_from_setting(Some(" 4 ")), 4);
+    }
 
     // ------------------------------------------------------------------
     // WX-029: BGCOLOR

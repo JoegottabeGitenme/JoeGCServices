@@ -24,7 +24,7 @@ use crate::layer_config::LayerConfigRegistry;
 use crate::model_config::ModelDimensionRegistry;
 use crate::public_url::{fill_base_url, public_base_url, BASE_URL_PLACEHOLDER};
 use crate::state::AppState;
-use crate::wms_checks::{parse_bgcolor, MapSizeLimits, WmsVersion};
+use crate::wms_checks::{check_layer_count, layer_limit, parse_bgcolor, MapSizeLimits, WmsVersion};
 use storage::ParameterAvailability;
 use wms_protocol::xml_escape;
 
@@ -641,6 +641,11 @@ async fn wms_get_map(state: Arc<AppState>, params: WmsParams) -> Response {
     let layer_names: Vec<&str> = layers_param.split(',').map(|s| s.trim()).collect();
     let style_names: Vec<&str> = styles_param.split(',').map(|s| s.trim()).collect();
 
+    // Bound the number of layers: each one is a full render + composite pass
+    if let Err(e) = check_layer_count("LAYERS", layer_names.len(), layer_limit()) {
+        return wms_exception(e.code, &e.message, StatusCode::BAD_REQUEST);
+    }
+
     // Validate that all layers exist (OGC WMS 1.3.0 spec 7.3.3.3)
     {
         let layer_configs = state.layer_configs.read().await;
@@ -1061,6 +1066,11 @@ async fn wms_get_feature_info(state: Arc<AppState>, params: WmsParams) -> Respon
 
     // Query each layer
     let layers: Vec<&str> = query_layers.split(',').map(|s| s.trim()).collect();
+
+    // Bound the number of query layers: each one is a catalog lookup + point read
+    if let Err(e) = check_layer_count("QUERY_LAYERS", layers.len(), layer_limit()) {
+        return wms_exception(e.code, &e.message, StatusCode::BAD_REQUEST);
+    }
 
     // Validate all layer names before querying
     // Get list of valid models from catalog
@@ -1915,6 +1925,7 @@ fn build_wms_capabilities_xml_v2(
     <Title>Weather WMS Service</Title>
     <Abstract>Web Map Service for weather model data</Abstract>
     <OnlineResource xlink:href="{base}/wms"/>
+    <LayerLimit>{layer_limit}</LayerLimit>
     <MaxWidth>{}</MaxWidth>
     <MaxHeight>{}</MaxHeight>
   </Service>
@@ -1963,7 +1974,8 @@ fn build_wms_capabilities_xml_v2(
         cite_required_dim_layers,
         // Service URL: a placeholder here, filled per request by `fill_base_url`
         // (see `public_url`), so the document can be cached for all clients.
-        base = BASE_URL_PLACEHOLDER
+        base = BASE_URL_PLACEHOLDER,
+        layer_limit = layer_limit()
     );
 
     CapabilitiesDoc {
@@ -2450,7 +2462,9 @@ mod tests {
             l.max_width, l.max_height
         );
         assert!(doc.xml.contains(&want), "{}", &doc.xml[..900]);
-        // capabilities_1_3_0.xsd Service: ... OnlineResource, ..., MaxWidth, MaxHeight
+        // capabilities_1_3_0.xsd Service: ... OnlineResource, ..., LayerLimit, MaxWidth, MaxHeight
+        let limit = format!("<LayerLimit>{}</LayerLimit>\n    <MaxWidth>", layer_limit());
+        assert!(doc.xml.contains(&limit), "{}", &doc.xml[..900]);
         assert!(doc.xml.find("<OnlineResource").unwrap() < doc.xml.find("<MaxWidth>").unwrap());
         assert!(is_well_formed(&doc.xml));
     }
