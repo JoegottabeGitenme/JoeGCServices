@@ -76,15 +76,11 @@ impl PolarStereographic {
         // Earth radius (same as GRIB2 default)
         let earth_radius = 6371200.0;
 
-        // Scale factor at true latitude
-        // k0 = (1 + sin(lat_d)) / 2 for north pole
-        // k0 = (1 - sin(lat_d)) / 2 for south pole
+        // Scale factor at the pole for a projection that is true at lat_d:
+        // k0 = (1 + sin|lat_d|) / 2, for either pole (the stereographic scale at latitude
+        // phi is 2*k0 / (1 + sin|phi|), which must be 1 at |phi| = |lat_d|).
         let lat_d_rad = lat_d_deg.abs() * PI / 180.0;
-        let k0 = if is_north {
-            (1.0 + lat_d_rad.sin()) / 2.0
-        } else {
-            (1.0 - lat_d_rad.sin()) / 2.0
-        };
+        let k0 = (1.0 + lat_d_rad.sin()) / 2.0;
 
         // Calculate projection coordinates of first grid point
         let (x1, y1) =
@@ -230,6 +226,22 @@ impl PolarStereographic {
 
         // Convert to geographic
         Self::proj_to_geo_internal(x, y, self.lon_v, self.is_north, self.earth_radius, self.k0)
+    }
+
+    /// Meridian convergence in degrees at longitude `lon_deg`: `lon - lon_v` for a north
+    /// polar grid and `-(lon - lon_v)` for a south polar grid (cone constant ±1), with the
+    /// longitude difference wrapped to ±180°.
+    ///
+    /// This is the angle by which grid-relative winds (GRIB2 resolution-and-component flag
+    /// `0x08`) must be rotated to become earth-relative; see [`crate::wind`] for the sign
+    /// convention and [`crate::wind::GridWindRotation`] for the rotation itself.
+    pub fn convergence_deg(&self, lon_deg: f64) -> f64 {
+        let dlon = crate::wind::wrap_dlon_deg(lon_deg - self.lon_v);
+        if self.is_north {
+            dlon
+        } else {
+            -dlon
+        }
     }
 
     /// Get the geographic bounding box of this grid by sampling all corners and edges.

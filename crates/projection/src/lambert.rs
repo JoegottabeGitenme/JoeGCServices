@@ -345,6 +345,22 @@ impl LambertConformal {
         i >= 0.0 && i < self.nx as f64 && j >= 0.0 && j < self.ny as f64
     }
 
+    /// Cone constant `n` (`sin(latin)` for a tangent cone; negative for a southern cone).
+    pub fn cone_constant(&self) -> f64 {
+        self.n
+    }
+
+    /// Meridian convergence in degrees at longitude `lon_deg`: `n * (lon - LoV)` with the
+    /// longitude difference wrapped to ±180°.
+    ///
+    /// This is the angle by which grid-relative winds (GRIB2 resolution-and-component flag
+    /// `0x08`, e.g. HRRR UGRD/VGRD) must be rotated to become earth-relative; see
+    /// [`crate::wind`] for the sign convention and [`crate::wind::GridWindRotation`] for the
+    /// rotation itself.
+    pub fn convergence_deg(&self, lon_deg: f64) -> f64 {
+        self.n * crate::wind::wrap_dlon_deg(lon_deg - self.lon0.to_degrees())
+    }
+
     /// Get grid dimensions.
     pub fn dimensions(&self) -> (usize, usize) {
         (self.nx, self.ny)
