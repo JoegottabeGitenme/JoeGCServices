@@ -17,8 +17,8 @@ mod types;
 mod resampling;
 
 use resampling::{
-    lat_to_mercator_y, mercator_y_to_lat, resample_for_mercator, resample_for_model_geographic,
-    resample_from_geographic, resample_grid_for_bbox,
+    buffered_tile_render, lat_to_mercator_y, mercator_y_to_lat, resample_for_mercator,
+    resample_for_model_geographic, resample_from_geographic, resample_grid_for_bbox, RowSpacing,
 };
 use wms_common::tile::{tile_bbox, wgs84_tile_to_latlon_bounds, TileBufferConfig, TileCoord};
 
@@ -250,12 +250,21 @@ fn regional_grid_is_nan_outside_and_exact_inside() {
 // FINDINGS
 // ---------------------------------------------------------------------------
 
-/// WMTS `WorldCRS84Quad` tiles (handlers/wmts.rs:1028-1030 builds a linear lat/lon tile
-/// bbox) are rendered with `use_mercator = true` hard-coded (wmts.rs:1257, 1279). Rows of
-/// a CRS84 tile are linear in latitude; the Mercator resampler spaces them in Mercator y.
+/// WMTS `WorldCRS84Quad` tiles (handlers/wmts.rs builds a linear lat/lon tile bbox with
+/// `wgs84_tile_to_latlon_bounds`) were rendered with `use_mercator = true` hard-coded.
+/// Rows of a CRS84 tile are linear in latitude; the Mercator resampler spaces them in
+/// Mercator y. GetTile now takes the flag from `RowSpacing::for_tile_matrix_set`, which
+/// is what this test drives (WX-046).
 #[test]
 fn world_crs84_quad_tile_rows_are_linear_in_latitude_finding() {
     let (d, w, h, bounds) = gfs_grid(|_, lat| lat);
+    let rows = RowSpacing::for_tile_matrix_set("WorldCRS84Quad");
+    assert_eq!(rows, RowSpacing::LinearLatitude);
+    assert_eq!(
+        RowSpacing::for_tile_matrix_set("WebMercatorQuad"),
+        RowSpacing::Mercator,
+        "WebMercatorQuad tiles keep Mercator rows"
+    );
     let mut report = Vec::new();
     for coord in [
         TileCoord::new(0, 0, 0),
@@ -270,8 +279,20 @@ fn world_crs84_quad_tile_rows_are_linear_in_latitude_finding() {
             b.max_x as f32,
             b.max_y as f32,
         ];
-        // what get_tile does for a gradient layer: resample_grid_for_bbox_at_level(.., use_mercator = true, ..)
-        let out = resample_grid_for_bbox(&d, w, h, 256, 256, bbox, bounds, true, "gfs", true);
+        // what get_tile does for a gradient / isoline layer:
+        // resample_grid_for_bbox_at_level(.., use_mercator = tile_rows.is_mercator(), ..)
+        let out = resample_grid_for_bbox(
+            &d,
+            w,
+            h,
+            256,
+            256,
+            bbox,
+            bounds,
+            rows.is_mercator(),
+            "gfs",
+            true,
+        );
         let (mut worst, mut nan) = (0.0f64, 0);
         for y in 0..256 {
             let v = out[y * 256 + 128];
@@ -289,6 +310,79 @@ fn world_crs84_quad_tile_rows_are_linear_in_latitude_finding() {
         }
     }
     assert!(report.is_empty(), "\n{}", report.join("\n"));
+}
+
+/// Wind-barb tiles of `WorldCRS84Quad` (WX-046): the buffered render must be built around
+/// the CRS84 tile's own bbox (not `tile_bbox(coord)`, the Web Mercator tile with the same
+/// index: z2/col 3/row 1 is [-45,0]x[0,45] in CRS84 but lon [90,180], lat [0,66.5] in XYZ)
+/// and its cropped centre must be the tile, with rows linear in latitude.
+#[test]
+fn world_crs84_quad_barb_tiles_cover_their_own_bbox_with_linear_rows() {
+    let (lat_grid, w, h, bounds) = gfs_grid(|_, lat| lat);
+    let (lon_grid, ..) = gfs_grid(|lon, _| if lon > 180.0 { lon - 360.0 } else { lon });
+    let buf = TileBufferConfig::default();
+    let rows = RowSpacing::for_tile_matrix_set("WorldCRS84Quad");
+    for coord in [
+        TileCoord::new(2, 3, 1),
+        TileCoord::new(3, 13, 2),
+        TileCoord::new(5, 40, 9),
+    ] {
+        let b = wgs84_tile_to_latlon_bounds(&coord);
+        let tile_bb = [
+            b.min_x as f32,
+            b.min_y as f32,
+            b.max_x as f32,
+            b.max_y as f32,
+        ];
+        let t = buffered_tile_render(tile_bb, rows, buf);
+        assert!(!t.rows.is_mercator());
+        let (rw, rh) = (t.render_width, t.render_height);
+        // the linear-row branch of both barb paths
+        let lat_field = resample_for_model_geographic(
+            &lat_grid,
+            w,
+            h,
+            rw,
+            rh,
+            t.render_bbox,
+            bounds,
+            "gfs",
+            true,
+        );
+        let lon_field = resample_for_model_geographic(
+            &lon_grid,
+            w,
+            h,
+            rw,
+            rh,
+            t.render_bbox,
+            bounds,
+            "gfs",
+            true,
+        );
+        let m = buf.buffer_pixels as usize;
+        let px_deg = (tile_bb[3] - tile_bb[1]) as f64 / 256.0;
+        for i in [0usize, 64, 128, 200, 255] {
+            let lat = lat_field[(i + m) * rw + rw / 2] as f64;
+            let lon = lon_field[(rh / 2) * rw + i + m] as f64;
+            assert!(
+                (lat - pixel_lat_linear(tile_bb, 256, i)).abs() < 0.1 * px_deg.max(0.25),
+                "z{}/{}/{} row {i}: latitude {lat} drawn where the tile has {}",
+                coord.z,
+                coord.x,
+                coord.y,
+                pixel_lat_linear(tile_bb, 256, i)
+            );
+            assert!(
+                (lon - pixel_lon(tile_bb, 256, i)).abs() < 0.1 * px_deg.max(0.25),
+                "z{}/{}/{} col {i}: longitude {lon} drawn where the tile has {}",
+                coord.z,
+                coord.x,
+                coord.y,
+                pixel_lon(tile_bb, 256, i)
+            );
+        }
+    }
 }
 
 /// U/V wind barbs on WebMercatorQuad tiles (rendering/wind.rs:273-326, called from

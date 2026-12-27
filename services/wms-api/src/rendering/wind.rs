@@ -17,7 +17,9 @@ use std::time::Instant;
 use storage::{Catalog, CatalogEntry};
 use tracing::{debug, info, warn};
 
-use super::resampling::{resample_for_model_geographic, resample_grid_for_bbox};
+use super::resampling::{
+    buffered_tile_render, resample_for_model_geographic, resample_grid_for_bbox, RowSpacing,
+};
 use grid_processor::GridProcessorFactory;
 
 // ============================================================================
@@ -69,23 +71,8 @@ fn load_barb_config_from_style(style_file: Option<&str>, style_name: Option<&str
 // Public rendering functions
 // ============================================================================
 
-/// Render wind barbs combining U and V component data using expanded tile rendering.
-/// This renders a 3x3 grid of tiles and crops the center to ensure seamless boundaries.
-///
-/// # Arguments
-/// - `catalog`: Catalog for finding datasets
-/// - `grid_processor_factory`: Factory for Zarr data access
-/// - `model`: Weather model name (e.g., "gfs")
-/// - `tile_coord`: Optional tile coordinate for expanded rendering
-/// - `width`: Output image width (single tile)
-/// - `height`: Output image height (single tile)
-/// - `bbox`: Bounding box [min_lon, min_lat, max_lon, max_lat] for the single tile
-/// - `forecast_hour`: Optional forecast hour
-/// - `style_file`: Optional path to wind_barbs.json style file
-/// - `style_name`: Optional style name within the file (defaults to the default style)
-///
-/// # Returns
-/// PNG image data as bytes
+/// Render wind barbs for an XYZ / WebMercatorQuad tile from U and V components
+/// at the default level. See [`render_wind_barbs_tile_with_level`].
 pub async fn render_wind_barbs_tile(
     catalog: &Catalog,
     grid_processor_factory: &GridProcessorFactory,
@@ -98,127 +85,62 @@ pub async fn render_wind_barbs_tile(
     style_file: Option<&str>,
     style_name: Option<&str>,
 ) -> Result<Vec<u8>, String> {
-    use wms_common::tile::{tile_bbox, TileBufferConfig};
-
-    // Get the catalog entries for wind components
-    let u_entry = get_wind_entry(catalog, model, "UGRD", forecast_hour, None).await?;
-    let v_entry = get_wind_entry(catalog, model, "VGRD", forecast_hour, None).await?;
-
-    // Ensure both entries have Zarr metadata
-    if u_entry.zarr_metadata.is_none() {
-        return Err(
-            "UGRD data is not available - missing Zarr metadata (ingestion may be incomplete)"
-                .to_string(),
-        );
-    }
-    if v_entry.zarr_metadata.is_none() {
-        return Err(
-            "VGRD data is not available - missing Zarr metadata (ingestion may be incomplete)"
-                .to_string(),
-        );
-    }
-
-    // Load U and V component data from Zarr
-    info!(
-        model = model,
-        u_path = %u_entry.storage_path,
-        v_path = %v_entry.storage_path,
-        "Loading wind components from Zarr"
-    );
-    let (u_data, v_data, grid_width, grid_height, data_bounds, grid_uses_360) =
-        load_wind_components_from_zarr(grid_processor_factory, &u_entry, &v_entry, None).await?;
-
-    // Use pixel buffer approach for tile rendering (4x faster than 3x3 expansion)
-    let (render_bbox, render_width, render_height, buffer_config) = if let Some(coord) = tile_coord
-    {
-        let buffer_config = TileBufferConfig::from_env();
-        let tile_bounds = tile_bbox(&coord);
-        let expanded_bbox = buffer_config.expanded_bbox(&tile_bounds);
-
-        (
-            [
-                expanded_bbox.min_x as f32,
-                expanded_bbox.min_y as f32,
-                expanded_bbox.max_x as f32,
-                expanded_bbox.max_y as f32,
-            ],
-            buffer_config.render_width() as usize,
-            buffer_config.render_height() as usize,
-            Some(buffer_config),
-        )
-    } else {
-        (bbox, width as usize, height as usize, None)
-    };
-
-    info!(
-        render_width = render_width,
-        render_height = render_height,
-        bbox_min_lon = render_bbox[0],
-        bbox_max_lon = render_bbox[2],
-        buffer_pixels = buffer_config.map(|c| c.buffer_pixels).unwrap_or(0),
-        "Rendering wind barbs"
-    );
-
-    // Resample data to the render bbox (model-aware for proper projection handling)
-    let u_resampled = resample_for_model_geographic(
-        &u_data,
-        grid_width,
-        grid_height,
-        render_width,
-        render_height,
-        render_bbox,
-        data_bounds,
+    render_wind_barbs_tile_with_level(
+        catalog,
+        grid_processor_factory,
         model,
-        grid_uses_360,
-    );
-    let v_resampled = resample_for_model_geographic(
-        &v_data,
-        grid_width,
-        grid_height,
-        render_width,
-        render_height,
-        render_bbox,
-        data_bounds,
-        model,
-        grid_uses_360,
-    );
-
-    // Load barb config from style file (or use defaults)
-    let barb_config = load_barb_config_from_style(style_file, style_name);
-
-    // Render wind barbs with geographic alignment
-    let barb_pixels = barbs::render_wind_barbs_aligned(
-        &u_resampled,
-        &v_resampled,
-        render_width,
-        render_height,
-        render_bbox,
-        &barb_config,
-    );
-
-    // Crop to center tile if we used buffer rendering
-    let final_pixels = if let Some(buf_config) = buffer_config {
-        buf_config.crop_to_tile(&barb_pixels)
-    } else {
-        barb_pixels
-    };
-
-    // Encode as PNG
-    renderer::png::create_png(&final_pixels, width as usize, height as usize)
-        .map_err(|e| format!("PNG encoding failed: {}", e))
+        tile_coord,
+        width,
+        height,
+        bbox,
+        forecast_hour,
+        None,
+        style_file,
+        style_name,
+    )
+    .await
 }
 
-/// Render wind barbs combining U and V component data with optional level/elevation.
-/// This renders a 3x3 grid of tiles and crops the center to ensure seamless boundaries.
+/// What `tile_coord` means to the functions that take one: an XYZ /
+/// WebMercatorQuad tile index. Returns the row spacing and lat/lon bounds of
+/// that tile, or `bbox` unchanged (not a tile, no buffer) for `None`.
+///
+/// A `WorldCRS84Quad` index is NOT a valid `tile_coord`: the same z/x/y is a
+/// different area there. Callers with a CRS84 tile use the `*_uv` /
+/// `*_speed_direction` functions and pass the tile's own bbox and row spacing.
+fn web_mercator_tile(
+    tile_coord: Option<wms_common::TileCoord>,
+    bbox: [f32; 4],
+) -> (Option<RowSpacing>, [f32; 4]) {
+    match tile_coord {
+        Some(coord) => {
+            let b = wms_common::tile::tile_bbox(&coord);
+            (
+                Some(RowSpacing::Mercator),
+                [
+                    b.min_x as f32,
+                    b.min_y as f32,
+                    b.max_x as f32,
+                    b.max_y as f32,
+                ],
+            )
+        }
+        None => (None, bbox),
+    }
+}
+
+/// Render wind barbs combining U and V component data with optional level/elevation,
+/// for an XYZ / WebMercatorQuad tile (`tile_coord`) or, with `tile_coord = None`,
+/// for `bbox` as a plain geographic image.
 ///
 /// # Arguments
 /// - `catalog`: Catalog for finding datasets
 /// - `grid_processor_factory`: Factory for Zarr data access
 /// - `model`: Weather model name (e.g., "gfs")
-/// - `tile_coord`: Optional tile coordinate for expanded rendering
+/// - `tile_coord`: Optional XYZ / WebMercatorQuad tile coordinate for buffered rendering
 /// - `width`: Output image width (single tile)
 /// - `height`: Output image height (single tile)
-/// - `bbox`: Bounding box [min_lon, min_lat, max_lon, max_lat] for the single tile
+/// - `bbox`: Bounding box [min_lon, min_lat, max_lon, max_lat] (used when `tile_coord` is None)
 /// - `forecast_hour`: Optional forecast hour; if None, uses latest
 /// - `level`: Optional vertical level/elevation (e.g., "500 mb", "10 m above ground")
 /// - `style_file`: Optional path to wind_barbs.json style file
@@ -239,7 +161,44 @@ pub async fn render_wind_barbs_tile_with_level(
     style_file: Option<&str>,
     style_name: Option<&str>,
 ) -> Result<Vec<u8>, String> {
-    use wms_common::tile::{tile_bbox, TileBufferConfig};
+    let (tile_rows, bbox) = web_mercator_tile(tile_coord, bbox);
+    render_wind_barbs_uv(
+        catalog,
+        grid_processor_factory,
+        model,
+        tile_rows,
+        width,
+        height,
+        bbox,
+        forecast_hour,
+        level,
+        style_file,
+        style_name,
+    )
+    .await
+}
+
+/// Render wind barbs from U and V components over `bbox`.
+///
+/// `tile_rows = Some(rows)` says `bbox` is a map tile whose pixel rows are
+/// spaced as `rows` (Mercator for WebMercatorQuad, linear latitude for
+/// WorldCRS84Quad): it is rendered with a pixel margin and cropped, so barbs
+/// are continuous across tile edges. `None` renders `bbox` as it is, rows
+/// linear in latitude.
+pub async fn render_wind_barbs_uv(
+    catalog: &Catalog,
+    grid_processor_factory: &GridProcessorFactory,
+    model: &str,
+    tile_rows: Option<RowSpacing>,
+    width: u32,
+    height: u32,
+    bbox: [f32; 4],
+    forecast_hour: Option<u32>,
+    level: Option<&str>,
+    style_file: Option<&str>,
+    style_name: Option<&str>,
+) -> Result<Vec<u8>, String> {
+    use wms_common::tile::TileBufferConfig;
 
     // Get the catalog entries for wind components
     let u_entry = get_wind_entry(catalog, model, "UGRD", forecast_hour, level).await?;
@@ -269,26 +228,12 @@ pub async fn render_wind_barbs_tile_with_level(
     let (u_data, v_data, grid_width, grid_height, data_bounds, grid_uses_360) =
         load_wind_components_from_zarr(grid_processor_factory, &u_entry, &v_entry, None).await?;
 
-    // Use pixel buffer approach for tile rendering (4x faster than 3x3 expansion)
-    let (render_bbox, render_width, render_height, buffer_config) = if let Some(coord) = tile_coord
-    {
-        let buffer_config = TileBufferConfig::from_env();
-        let tile_bounds = tile_bbox(&coord);
-        let expanded_bbox = buffer_config.expanded_bbox(&tile_bounds);
-
-        (
-            [
-                expanded_bbox.min_x as f32,
-                expanded_bbox.min_y as f32,
-                expanded_bbox.max_x as f32,
-                expanded_bbox.max_y as f32,
-            ],
-            buffer_config.render_width() as usize,
-            buffer_config.render_height() as usize,
-            Some(buffer_config),
-        )
-    } else {
-        (bbox, width as usize, height as usize, None)
+    // Use pixel buffer approach for tile rendering (4x faster than 3x3 expansion).
+    // The buffer is added around the tile's OWN bbox and in its own row spacing.
+    let tile = tile_rows.map(|rows| buffered_tile_render(bbox, rows, TileBufferConfig::from_env()));
+    let (render_bbox, render_width, render_height) = match &tile {
+        Some(t) => (t.render_bbox, t.render_width, t.render_height),
+        None => (bbox, width as usize, height as usize),
     };
 
     info!(
@@ -296,7 +241,7 @@ pub async fn render_wind_barbs_tile_with_level(
         render_height = render_height,
         bbox_min_lon = render_bbox[0],
         bbox_max_lon = render_bbox[2],
-        buffer_pixels = buffer_config.map(|c| c.buffer_pixels).unwrap_or(0),
+        buffer_pixels = tile.map(|t| t.buffer.buffer_pixels).unwrap_or(0),
         level = ?level,
         "Rendering wind barbs with level"
     );
@@ -339,10 +284,9 @@ pub async fn render_wind_barbs_tile_with_level(
     );
 
     // Crop to center tile if we used buffer rendering
-    let final_pixels = if let Some(buf_config) = buffer_config {
-        buf_config.crop_to_tile(&barb_pixels)
-    } else {
-        barb_pixels
+    let final_pixels = match &tile {
+        Some(t) => t.buffer.crop_to_tile(&barb_pixels),
+        None => barb_pixels,
     };
 
     // Encode as PNG
@@ -870,17 +814,19 @@ pub(crate) async fn load_wind_components_from_zarr(
 // Speed/Direction wind barb rendering (for NDFD and similar models)
 // ============================================================================
 
-/// Render wind barbs from WSPD (speed) and WDIR (direction) parameters.
+/// Render wind barbs from WSPD (speed) and WDIR (direction) parameters, for an
+/// XYZ / WebMercatorQuad tile (`tile_coord`) or, with `tile_coord = None`, for
+/// `bbox` as a plain geographic image (WMS GetMap).
 /// This is used for models like NDFD that provide speed/direction instead of U/V components.
 ///
 /// # Arguments
 /// - `catalog`: Catalog for finding datasets
 /// - `grid_processor_factory`: Factory for Zarr data access
 /// - `model`: Weather model name (e.g., "ndfd")
-/// - `tile_coord`: Optional tile coordinate for expanded rendering
+/// - `tile_coord`: Optional XYZ / WebMercatorQuad tile coordinate for buffered rendering
 /// - `width`: Output image width (single tile)
 /// - `height`: Output image height (single tile)
-/// - `bbox`: Bounding box [min_lon, min_lat, max_lon, max_lat] for the single tile
+/// - `bbox`: Bounding box [min_lon, min_lat, max_lon, max_lat] (used when `tile_coord` is None)
 /// - `observation_time`: Optional observation time (for NDFD-style models)
 /// - `forecast_hour`: Optional forecast hour (for traditional forecast models)
 /// - `level`: Optional vertical level/elevation (e.g., "10 m above ground")
@@ -903,7 +849,44 @@ pub async fn render_wind_barbs_from_speed_direction_tile(
     style_file: Option<&str>,
     style_name: Option<&str>,
 ) -> Result<Vec<u8>, String> {
-    use wms_common::tile::{tile_bbox, TileBufferConfig};
+    let (tile_rows, bbox) = web_mercator_tile(tile_coord, bbox);
+    render_wind_barbs_speed_direction(
+        catalog,
+        grid_processor_factory,
+        model,
+        tile_rows,
+        width,
+        height,
+        bbox,
+        observation_time,
+        forecast_hour,
+        level,
+        style_file,
+        style_name,
+    )
+    .await
+}
+
+/// Render wind barbs from speed and direction grids over `bbox`.
+///
+/// `tile_rows` as for [`render_wind_barbs_uv`]: `Some(rows)` renders `bbox` as
+/// a buffered map tile with that row spacing, `None` renders it as it is with
+/// rows linear in latitude.
+pub async fn render_wind_barbs_speed_direction(
+    catalog: &Catalog,
+    grid_processor_factory: &GridProcessorFactory,
+    model: &str,
+    tile_rows: Option<RowSpacing>,
+    width: u32,
+    height: u32,
+    bbox: [f32; 4],
+    observation_time: Option<chrono::DateTime<chrono::Utc>>,
+    forecast_hour: Option<u32>,
+    level: Option<&str>,
+    style_file: Option<&str>,
+    style_name: Option<&str>,
+) -> Result<Vec<u8>, String> {
+    use wms_common::tile::TileBufferConfig;
 
     // Get the catalog entries for wind speed and direction
     // NBM models use "WIND" for wind speed, others use "WSPD"
@@ -956,26 +939,12 @@ pub async fn render_wind_barbs_from_speed_direction_tile(
         load_wind_speed_direction_from_zarr(grid_processor_factory, &speed_entry, &dir_entry, None)
             .await?;
 
-    // Use pixel buffer approach for tile rendering
-    let (render_bbox, render_width, render_height, buffer_config) = if let Some(coord) = tile_coord
-    {
-        let buffer_config = TileBufferConfig::from_env();
-        let tile_bounds = tile_bbox(&coord);
-        let expanded_bbox = buffer_config.expanded_bbox(&tile_bounds);
-
-        (
-            [
-                expanded_bbox.min_x as f32,
-                expanded_bbox.min_y as f32,
-                expanded_bbox.max_x as f32,
-                expanded_bbox.max_y as f32,
-            ],
-            buffer_config.render_width() as usize,
-            buffer_config.render_height() as usize,
-            Some(buffer_config),
-        )
-    } else {
-        (bbox, width as usize, height as usize, None)
+    // Use pixel buffer approach for tile rendering.
+    // The buffer is added around the tile's OWN bbox and in its own row spacing.
+    let tile = tile_rows.map(|rows| buffered_tile_render(bbox, rows, TileBufferConfig::from_env()));
+    let (render_bbox, render_width, render_height) = match &tile {
+        Some(t) => (t.render_bbox, t.render_width, t.render_height),
+        None => (bbox, width as usize, height as usize),
     };
 
     info!(
@@ -983,14 +952,14 @@ pub async fn render_wind_barbs_from_speed_direction_tile(
         render_height = render_height,
         bbox_min_lon = render_bbox[0],
         bbox_max_lon = render_bbox[2],
-        buffer_pixels = buffer_config.map(|c| c.buffer_pixels).unwrap_or(0),
+        buffer_pixels = tile.map(|t| t.buffer.buffer_pixels).unwrap_or(0),
         level = ?level,
         "Rendering wind barbs from speed/direction"
     );
 
-    // For WMTS tiles, use Mercator resampling and positioning
-    // This ensures barbs align correctly with the underlying data in Web Mercator projection
-    let use_mercator = tile_coord.is_some(); // WMTS tiles use Mercator
+    // Mercator resampling and positioning only for tiles whose rows ARE Mercator
+    // (WebMercatorQuad). WorldCRS84Quad tiles and WMS images are linear in latitude.
+    let use_mercator = tile.is_some_and(|t| t.rows.is_mercator());
 
     // Resample data to the render bbox using model-aware resampling
     // This handles projection transformations for different models (e.g., NBM Alaska uses Polar Stereographic)
@@ -1075,10 +1044,9 @@ pub async fn render_wind_barbs_from_speed_direction_tile(
     };
 
     // Crop to center tile if we used buffer rendering
-    let final_pixels = if let Some(buf_config) = buffer_config {
-        buf_config.crop_to_tile(&barb_pixels)
-    } else {
-        barb_pixels
+    let final_pixels = match &tile {
+        Some(t) => t.buffer.crop_to_tile(&barb_pixels),
+        None => barb_pixels,
     };
 
     // Encode as PNG

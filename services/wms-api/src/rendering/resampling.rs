@@ -13,8 +13,93 @@
 use grid_processor::LevelPlacement;
 use projection::{Geostationary, LambertConformal, Mercator, PolarStereographic};
 use tracing::debug;
+use wms_common::tile::TileBufferConfig;
+use wms_common::BoundingBox;
 
 use super::types::GoesProjectionParams;
+
+// ============================================================================
+// Output image geometry
+// ============================================================================
+
+/// How the pixel rows of an output image are spaced in latitude.
+///
+/// The bbox handed to the resamplers is always `[min_lon, min_lat, max_lon,
+/// max_lat]` in degrees; this says what lies between its top and bottom edge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowSpacing {
+    /// Rows are equally spaced in latitude: `WorldCRS84Quad` tiles and
+    /// geographic (CRS:84 / EPSG:4326) maps.
+    LinearLatitude,
+    /// Rows are equally spaced in Web Mercator y: `WebMercatorQuad` / XYZ tiles.
+    Mercator,
+}
+
+impl RowSpacing {
+    /// Row spacing of the tiles of a WMTS TileMatrixSet. Only
+    /// `WebMercatorQuad` has Mercator rows; a `WorldCRS84Quad` tile is linear
+    /// in latitude and must not be resampled with Mercator row spacing.
+    pub fn for_tile_matrix_set(tile_matrix_set: &str) -> Self {
+        if tile_matrix_set == "WebMercatorQuad" {
+            RowSpacing::Mercator
+        } else {
+            RowSpacing::LinearLatitude
+        }
+    }
+
+    /// The `use_mercator` flag of the resampling functions in this module.
+    pub fn is_mercator(self) -> bool {
+        self == RowSpacing::Mercator
+    }
+}
+
+/// A tile rendered with a pixel margin around it (wind barbs, so that a barb
+/// centred outside the tile still draws its part inside it). The render is
+/// `render_width x render_height` pixels over `render_bbox`, and the tile is
+/// its centre: rows and columns `[buffer, buffer + tile_size)`.
+#[derive(Debug, Clone, Copy)]
+pub struct BufferedTileRender {
+    /// `[min_lon, min_lat, max_lon, max_lat]` of the tile plus its margin.
+    pub render_bbox: [f32; 4],
+    pub render_width: usize,
+    pub render_height: usize,
+    /// Row spacing of the tile, and so of the whole render.
+    pub rows: RowSpacing,
+    pub buffer: TileBufferConfig,
+}
+
+/// Geometry for rendering the tile with lat/lon bounds `tile_bbox` and row
+/// spacing `rows` with `buffer`'s margin.
+///
+/// `tile_bbox` is the bbox of the tile in ITS matrix set (the caller has it:
+/// `tile_to_latlon_bounds` for WebMercatorQuad, `wgs84_tile_to_latlon_bounds`
+/// for WorldCRS84Quad). It must not be recomputed here from a z/x/y index,
+/// which means different areas in the two sets.
+pub fn buffered_tile_render(
+    tile_bbox: [f32; 4],
+    rows: RowSpacing,
+    buffer: TileBufferConfig,
+) -> BufferedTileRender {
+    let tile = BoundingBox::new(
+        tile_bbox[0] as f64,
+        tile_bbox[1] as f64,
+        tile_bbox[2] as f64,
+        tile_bbox[3] as f64,
+    );
+    let expanded = buffer.expanded_bbox(&tile);
+    BufferedTileRender {
+        render_bbox: [
+            expanded.min_x as f32,
+            expanded.min_y as f32,
+            expanded.max_x as f32,
+            expanded.max_y as f32,
+        ],
+        render_width: buffer.render_width() as usize,
+        render_height: buffer.render_height() as usize,
+        rows,
+        buffer,
+    }
+}
 
 // ============================================================================
 // Web Mercator coordinate conversions

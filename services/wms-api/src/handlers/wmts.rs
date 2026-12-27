@@ -1209,6 +1209,11 @@ async fn wmts_get_tile(
     // Check if model requires full grid reads (non-geographic projection)
     let requires_full_grid = state.model_dimensions.requires_full_grid(model);
 
+    // Row spacing of the requested tile: Mercator only for WebMercatorQuad. A
+    // WorldCRS84Quad tile is linear in latitude (its bbox above is too), so it
+    // must not be resampled or positioned with Mercator rows.
+    let tile_rows = crate::rendering::RowSpacing::for_tile_matrix_set(tile_matrix_set);
+
     // Render the tile
     let result = if parameter == "WIND_BARBS" {
         // Get wind barbs style file
@@ -1223,11 +1228,11 @@ async fn wmts_get_tile(
         let uses_speed_direction = model.starts_with("nbm") || model == "ndfd";
 
         if uses_speed_direction {
-            crate::rendering::render_wind_barbs_from_speed_direction_tile(
+            crate::rendering::render_wind_barbs_speed_direction(
                 &state.catalog,
                 &state.grid_processor_factory,
                 model,
-                Some(coord),
+                Some(tile_rows),
                 256,
                 256,
                 bbox_array,
@@ -1239,11 +1244,11 @@ async fn wmts_get_tile(
             )
             .await
         } else {
-            crate::rendering::render_wind_barbs_tile_with_level(
+            crate::rendering::render_wind_barbs_uv(
                 &state.catalog,
                 &state.grid_processor_factory,
                 model,
-                Some(coord),
+                Some(tile_rows),
                 256,
                 256,
                 bbox_array,
@@ -1287,7 +1292,7 @@ async fn wmts_get_tile(
             forecast_hour,
             observation_time,
             elevation,
-            true,
+            tile_rows.is_mercator(),
         )
         .await
     } else {
@@ -1309,7 +1314,7 @@ async fn wmts_get_tile(
             Some(bbox_array),
             &style_file,
             Some(style),
-            true,
+            tile_rows.is_mercator(),
             &state.grid_processor_factory,
             requires_full_grid,
         )
