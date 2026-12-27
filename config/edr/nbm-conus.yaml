@@ -156,17 +156,17 @@ collections:
     title: "NBM CONUS - Cloud"
     description: "Cloud parameters including ceiling, cloud base height, and total cloud cover"
     level_filter:
-      # Mixed levels - ceiling is cloud base, TCDC is entire atmosphere
+      # Mixed levels - CEIL is at "cloud ceiling", HCB at "cloud base", TCDC at "surface"
       level_type: mixed
     parameters:
       - name: CEIL
-        levels: [cloud_base]
+        levels: ["cloud ceiling"]  # GRIB2 level type 215; "cloud base" is HCB
         valid_range: { min: 0, max: 20000 }  # meters
       - name: HCB
         levels: [cloud_base]
         valid_range: { min: 0, max: 20000 }  # meters
       - name: TCDC
-        levels: [entire_atmosphere]
+        levels: [surface]  # NBM publishes total cloud cover at the surface level
         valid_range: { min: 0, max: 100 }  # percent
       - name: LLWS
         levels: [0-2000_ft]
