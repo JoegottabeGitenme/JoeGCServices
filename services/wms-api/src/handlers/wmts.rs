@@ -315,50 +315,12 @@ pub async fn wmts_kvp_handler(
                 Some(tc) => tc,
             };
 
-            // Validate TILEMATRIX (zoom level) - both TileMatrixSets support 0-18
-            if z > 18 {
-                return wmts_exception_with_locator(
-                    "TileOutOfRange",
-                    &format!("TILEMATRIX '{}' is out of range. Valid range: 0-18", z),
-                    Some("tilematrix"),
-                    StatusCode::BAD_REQUEST,
-                );
-            }
-
-            // Validate TILEROW and TILECOL bounds for the zoom level
-            // WorldCRS84Quad has 2:1 aspect ratio: cols = 2^(z+1), rows = 2^z
-            // WebMercatorQuad has 1:1 aspect ratio: cols = rows = 2^z
-            let (max_cols, max_rows) = if tile_matrix_set == "WorldCRS84Quad" {
-                (2u32.pow(z + 1), 2u32.pow(z))
-            } else {
-                (2u32.pow(z), 2u32.pow(z))
-            };
-
-            if tile_row >= max_rows {
-                return wmts_exception_with_locator(
-                    "TileOutOfRange",
-                    &format!(
-                        "TILEROW '{}' is out of range for TILEMATRIX '{}'. Valid range: 0-{}",
-                        tile_row,
-                        z,
-                        max_rows - 1
-                    ),
-                    Some("tilerow"),
-                    StatusCode::BAD_REQUEST,
-                );
-            }
-            if tile_col >= max_cols {
-                return wmts_exception_with_locator(
-                    "TileOutOfRange",
-                    &format!(
-                        "TILECOL '{}' is out of range for TILEMATRIX '{}'. Valid range: 0-{}",
-                        tile_col,
-                        z,
-                        max_cols - 1
-                    ),
-                    Some("tilecol"),
-                    StatusCode::BAD_REQUEST,
-                );
+            // Validate TILEMATRIX (zoom level) and TILEROW / TILECOL against the
+            // matrix: the same check the REST and XYZ routes make.
+            if let Err(e) =
+                validate_tile_index(tile_matrix_set, MAX_WMTS_TILE_MATRIX, z, tile_col, tile_row)
+            {
+                return e.into_response();
             }
 
             let mut dimensions = DimensionParams {
@@ -541,6 +503,12 @@ pub async fn wmts_rest_handler(
         );
     }
 
+    // Same matrix / row / column bounds as the KVP route. Before the bbox is
+    // computed and before any cache key is built.
+    if let Err(e) = validate_tile_index(tile_matrix_set, MAX_WMTS_TILE_MATRIX, z, col, row) {
+        return e.into_response();
+    }
+
     let mut dimensions = DimensionParams {
         time: params.time.clone(),
         run: params.run.clone(),
@@ -700,6 +668,9 @@ enum TilePathError {
     Malformed,
     /// The file extension names no format this service produces.
     UnsupportedExtension(String),
+    /// A matrix, row or column segment is not a non-negative integer.
+    /// (`what` is the WMTS parameter name, for the exception locator.)
+    NotAnInteger { what: &'static str, value: String },
 }
 
 impl TilePathError {
@@ -719,8 +690,112 @@ impl TilePathError {
                 Some("format"),
                 StatusCode::BAD_REQUEST,
             ),
+            TilePathError::NotAnInteger { what, value } => wmts_exception_with_locator(
+                "InvalidParameterValue",
+                &format!("{} '{}' is not a valid integer", what, value),
+                Some(&what.to_lowercase()),
+                StatusCode::BAD_REQUEST,
+            ),
         }
     }
+}
+
+/// Parse one matrix / row / column path segment. A value that is not an
+/// integer is an error; it used to become tile 0 silently.
+fn parse_tile_index(what: &'static str, value: &str) -> Result<u32, TilePathError> {
+    value.parse().map_err(|_| TilePathError::NotAnInteger {
+        what,
+        value: value.to_string(),
+    })
+}
+
+/// Largest TileMatrix (zoom) of both matrix sets in GetCapabilities.
+const MAX_WMTS_TILE_MATRIX: u32 = 18;
+
+/// Largest zoom of the XYZ route: the last level of
+/// `wms_common::tile::web_mercator_tile_matrix_set`, which is what that route
+/// has always served (it is not described by the capabilities document).
+const MAX_XYZ_ZOOM: u32 = 22;
+
+/// A tile index outside its matrix.
+#[derive(Debug, PartialEq, Eq)]
+enum TileIndexError {
+    Matrix { z: u32, max: u32 },
+    Row { row: u32, z: u32, max: u32 },
+    Col { col: u32, z: u32, max: u32 },
+}
+
+impl TileIndexError {
+    fn into_response(self) -> Response {
+        let (message, locator) = match self {
+            TileIndexError::Matrix { z, max } => (
+                format!("TILEMATRIX '{}' is out of range. Valid range: 0-{}", z, max),
+                "tilematrix",
+            ),
+            TileIndexError::Row { row, z, max } => (
+                format!(
+                    "TILEROW '{}' is out of range for TILEMATRIX '{}'. Valid range: 0-{}",
+                    row, z, max
+                ),
+                "tilerow",
+            ),
+            TileIndexError::Col { col, z, max } => (
+                format!(
+                    "TILECOL '{}' is out of range for TILEMATRIX '{}'. Valid range: 0-{}",
+                    col, z, max
+                ),
+                "tilecol",
+            ),
+        };
+        wmts_exception_with_locator(
+            "TileOutOfRange",
+            &message,
+            Some(locator),
+            StatusCode::BAD_REQUEST,
+        )
+    }
+}
+
+/// Check a tile index against its matrix, for every tile route (KVP, REST,
+/// XYZ): `z <= max_zoom`, and row / column inside the matrix
+/// (`WorldCRS84Quad` is `2^(z+1) x 2^z` tiles, `WebMercatorQuad` `2^z x 2^z`).
+///
+/// It has to run before anything is derived from the index: an unchecked `z`
+/// overflows `2u32.pow(z + 1)` in the tile-bounds maths, and an unchecked row
+/// or column renders an off-world bbox and writes a cache entry for it, one
+/// per distinct value a client cares to send.
+fn validate_tile_index(
+    tile_matrix_set: &str,
+    max_zoom: u32,
+    z: u32,
+    col: u32,
+    row: u32,
+) -> Result<(), TileIndexError> {
+    if z > max_zoom {
+        return Err(TileIndexError::Matrix { z, max: max_zoom });
+    }
+    // z <= 22 here (callers pass 18 or 22), so the shifts cannot overflow
+    let rows = 1u32 << z;
+    let cols = if tile_matrix_set == "WorldCRS84Quad" {
+        rows << 1
+    } else {
+        rows
+    };
+    if row >= rows {
+        return Err(TileIndexError::Row {
+            row,
+            z,
+            max: rows - 1,
+        });
+    }
+    if col >= cols {
+        return Err(TileIndexError::Col {
+            col,
+            z,
+            max: cols - 1,
+        });
+    }
+    Ok(())
 }
 
 /// The MIME type a tile file extension stands for, per the `ResourceURL`
@@ -748,6 +823,13 @@ fn split_tile_file_name(file_name: &str) -> Result<(&str, &'static str), TilePat
     Ok((index, format))
 }
 
+/// The last segment of an XYZ tile path (`{y}` or `{y}.{ext}`): the row and
+/// the format the extension names.
+fn parse_xyz_row(file_name: &str) -> Result<(u32, &'static str), TilePathError> {
+    let (y_str, format) = split_tile_file_name(file_name)?;
+    Ok((parse_tile_index("TileRow", y_str)?, format))
+}
+
 /// Parse the path below `/wmts/rest/` according to the advertised template
 /// `{layer}/{Style}/{TileMatrixSet}/{TileMatrix}/{TileRow}/{TileCol}.{ext}`
 /// (WMTS 1.0.0 section 10.2.1). The row comes BEFORE the column here; only the
@@ -762,9 +844,9 @@ fn parse_rest_tile_path(path: &str) -> Result<RestTilePath<'_>, TilePathError> {
         layer: parts[0],
         style: parts[1],
         tile_matrix_set: parts[2],
-        z: parts[3].parse().unwrap_or(0),
-        row: parts[4].parse().unwrap_or(0),
-        col: col_str.parse().unwrap_or(0),
+        z: parse_tile_index("TileMatrix", parts[3])?,
+        row: parse_tile_index("TileRow", parts[4])?,
+        col: parse_tile_index("TileCol", col_str)?,
         format,
     })
 }
@@ -776,11 +858,13 @@ pub async fn xyz_tile_handler(
     Path((layer, style, z, x, y)): Path<(String, String, u32, u32, String)>,
     Query(params): Query<WmtsDimensionParams>,
 ) -> Response {
-    let (y_str, format) = match split_tile_file_name(&y) {
+    let (y_val, format) = match parse_xyz_row(&y) {
         Ok(parts) => parts,
         Err(e) => return e.into_response(),
     };
-    let y_val: u32 = y_str.parse().unwrap_or(0);
+    if let Err(e) = validate_tile_index("WebMercatorQuad", MAX_XYZ_ZOOM, z, x, y_val) {
+        return e.into_response();
+    }
 
     let dimensions = DimensionParams {
         time: params.time.clone(),
@@ -2247,6 +2331,121 @@ mod tests {
     use super::*;
     use crate::tile_version::LatestVersion;
     use wms_common::cache_control::LATEST_MAX_AGE_SECS;
+
+    // ---- Tile index validation on every route (WX-059) ----
+
+    #[test]
+    fn rest_and_xyz_reject_what_the_kvp_route_rejects() {
+        // garbage is an error, not tile 0
+        assert_eq!(
+            parse_rest_tile_path("gfs_TMP/default/WebMercatorQuad/abc/0/0.png"),
+            Err(TilePathError::NotAnInteger {
+                what: "TileMatrix",
+                value: "abc".to_string()
+            })
+        );
+        assert!(matches!(
+            parse_rest_tile_path("gfs_TMP/default/WebMercatorQuad/3/-1/0.png"),
+            Err(TilePathError::NotAnInteger {
+                what: "TileRow",
+                ..
+            })
+        ));
+        assert!(matches!(
+            parse_rest_tile_path("gfs_TMP/default/WebMercatorQuad/3/1/x.png"),
+            Err(TilePathError::NotAnInteger {
+                what: "TileCol",
+                ..
+            })
+        ));
+        assert!(matches!(
+            parse_rest_tile_path("gfs_TMP/default/WebMercatorQuad/3/1/99999999999.png"),
+            Err(TilePathError::NotAnInteger {
+                what: "TileCol",
+                ..
+            })
+        ));
+        assert!(matches!(
+            parse_xyz_row("seven.png"),
+            Err(TilePathError::NotAnInteger {
+                what: "TileRow",
+                ..
+            })
+        ));
+        assert_eq!(parse_xyz_row("7.webp"), Ok((7, "image/webp")));
+
+        // the trigger from the finding: /wmts/rest/gfs_TMP/default/WorldCRS84Quad/40/0/0.png
+        // (2u32.pow(41) overflowed in wgs84_tile_to_latlon_bounds)
+        let p = parse_rest_tile_path("gfs_TMP/default/WorldCRS84Quad/40/0/0.png").unwrap();
+        assert_eq!(
+            validate_tile_index(p.tile_matrix_set, MAX_WMTS_TILE_MATRIX, p.z, p.col, p.row),
+            Err(TileIndexError::Matrix { z: 40, max: 18 })
+        );
+        for z in [19, 31, 32, 40, u32::MAX] {
+            assert!(validate_tile_index("WorldCRS84Quad", MAX_WMTS_TILE_MATRIX, z, 0, 0).is_err());
+            assert!(validate_tile_index("WebMercatorQuad", MAX_XYZ_ZOOM, z.max(23), 0, 0).is_err());
+        }
+
+        // /tiles/gfs_TMP/default/5/4000000000/7: off-world column, one cache key each
+        assert_eq!(
+            validate_tile_index("WebMercatorQuad", MAX_XYZ_ZOOM, 5, 4_000_000_000, 7),
+            Err(TileIndexError::Col {
+                col: 4_000_000_000,
+                z: 5,
+                max: 31
+            })
+        );
+        assert_eq!(
+            validate_tile_index("WebMercatorQuad", MAX_XYZ_ZOOM, 5, 7, 32),
+            Err(TileIndexError::Row {
+                row: 32,
+                z: 5,
+                max: 31
+            })
+        );
+
+        // bounds per matrix set: CRS84 is 2^(z+1) x 2^z, Web Mercator 2^z x 2^z
+        assert!(validate_tile_index("WorldCRS84Quad", 18, 0, 1, 0).is_ok());
+        assert!(validate_tile_index("WorldCRS84Quad", 18, 0, 2, 0).is_err());
+        assert!(validate_tile_index("WorldCRS84Quad", 18, 0, 0, 1).is_err());
+        assert!(validate_tile_index("WebMercatorQuad", 18, 0, 1, 0).is_err());
+        assert!(
+            validate_tile_index("WorldCRS84Quad", 18, 18, (1 << 19) - 1, (1 << 18) - 1).is_ok()
+        );
+        assert!(
+            validate_tile_index("WebMercatorQuad", 18, 18, (1 << 18) - 1, (1 << 18) - 1).is_ok()
+        );
+        assert!(validate_tile_index("WebMercatorQuad", 18, 18, 1 << 18, 0).is_err());
+        // XYZ keeps the zooms it has always served
+        assert!(validate_tile_index("WebMercatorQuad", MAX_XYZ_ZOOM, 22, (1 << 22) - 1, 0).is_ok());
+        assert_eq!(
+            wms_common::tile::web_mercator_tile_matrix_set()
+                .tile_matrices
+                .len() as u32,
+            MAX_XYZ_ZOOM + 1
+        );
+    }
+
+    #[tokio::test]
+    async fn tile_index_errors_are_400_tile_out_of_range() {
+        let resp = TileIndexError::Matrix { z: 40, max: 18 }.into_response();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(resp.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let text = String::from_utf8_lossy(&body);
+        assert!(
+            text.contains("TileOutOfRange") && text.contains("tilematrix"),
+            "{text}"
+        );
+
+        let resp = TilePathError::NotAnInteger {
+            what: "TileRow",
+            value: "x".to_string(),
+        }
+        .into_response();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
 
     // ---- Unconfigured layers (WX-051) ----
 
