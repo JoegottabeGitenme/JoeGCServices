@@ -587,14 +587,35 @@ impl DownloadManager {
             "Calculated selective download ranges"
         );
 
-        // Download byte ranges
-        let temp_path = self.config.temp_dir.join(format!("{}.partial", filename));
+        // Download byte ranges. Not the `.partial` name of a full download: if this process is
+        // killed part-way and the next attempt falls back to a full download, that download
+        // would otherwise resume "the rest of the file" onto these slices and produce a file
+        // of the right length with the wrong contents. (Still ends in `.partial`, so the
+        // cleanup task sweeps a stale one.)
+        let temp_path = self
+            .config
+            .temp_dir
+            .join(format!("{}.selective.partial", filename));
 
-        match self
-            .download_byte_ranges(url, &merged_ranges, &temp_path)
+        // Only the last message's range is ever a guess, and only when the file size is unknown.
+        let last_range_is_a_guess = file_size.is_none();
+
+        let downloaded = match self
+            .download_byte_ranges(url, &merged_ranges, &temp_path, last_range_is_a_guess)
             .await
         {
-            Ok(bytes_downloaded) => {
+            // Nothing so far has looked at the bytes themselves. The ranges come from an index
+            // that may not belong to this version of the file, and the last one may have been
+            // a guess: accept the result only if it is a whole number of GRIB messages.
+            Ok(bytes_downloaded) => match validate_grib_file(&temp_path).await {
+                Ok(messages) => Ok((bytes_downloaded, messages)),
+                Err(e) => Err(e.context("assembled file is not a sequence of whole GRIB messages")),
+            },
+            Err(e) => Err(e),
+        };
+
+        match downloaded {
+            Ok((bytes_downloaded, messages)) => {
                 // Move to final location (use copy+delete for cross-filesystem support)
                 if let Err(rename_err) = fs::rename(&temp_path, &final_path).await {
                     debug!(
@@ -613,6 +634,7 @@ impl DownloadManager {
                     path = %final_path.display(),
                     bytes = bytes_downloaded,
                     ranges = merged_ranges.len(),
+                    messages,
                     "Selective download completed"
                 );
 
@@ -623,11 +645,11 @@ impl DownloadManager {
                 fs::remove_file(&temp_path).await.ok();
 
                 warn!(
-                    error = %e,
-                    "Byte range download failed, falling back to full download"
+                    error = format!("{e:#}"),
+                    "Selective download failed, falling back to full download"
                 );
                 Ok(SelectiveDownloadResult::Fallback(format!(
-                    "Range download failed: {}",
+                    "Range download failed: {:#}",
                     e
                 )))
             }
@@ -665,12 +687,16 @@ impl DownloadManager {
 
     /// Download multiple byte ranges and concatenate them.
     ///
-    /// Downloads each range sequentially (S3 doesn't support multi-range requests).
+    /// Downloads each range sequentially (S3 doesn't support multi-range requests). Every range
+    /// must come back with exactly the bytes asked for. The one exception is the last range when
+    /// `last_range_is_a_guess` (the file size was unknown, so its end is an estimate): the server
+    /// then answers up to the end of the file, which may be less.
     async fn download_byte_ranges(
         &self,
         url: &str,
         ranges: &[ByteRange],
         output_path: &Path,
+        last_range_is_a_guess: bool,
     ) -> Result<u64> {
         // Create/truncate output file
         let mut file = OpenOptions::new()
@@ -724,36 +750,25 @@ impl DownloadManager {
                 .await
                 .context("Failed to read range data")?;
 
-            // Verify we got approximately the right amount
-            // Allow 10% variance for potential Content-Range header differences
+            // A 206 for `bytes=a-b` carries exactly b-a+1 bytes unless the file ends first. Less
+            // is a cut transfer or a file that does not match its index; either way the slice is
+            // not the messages that were asked for. (This used to pass anything between half and
+            // double the expected size with a warning.)
             let expected = range.size();
             let actual = bytes.len() as u64;
-            let tolerance = expected / 10; // 10% tolerance
-            let min_expected = expected.saturating_sub(tolerance);
-            let max_expected = expected.saturating_add(tolerance);
-
-            if actual < min_expected || actual > max_expected {
-                // More than 10% deviation - this is suspicious
-                if actual < expected / 2 || actual > expected * 2 {
-                    // More than 2x deviation - likely corrupted or wrong data
-                    return Err(anyhow!(
-                        "Range {} size mismatch: expected {} bytes, got {} (>2x deviation)",
-                        i,
-                        expected,
-                        actual
-                    ));
-                }
-                // Between 10% and 2x - warn but continue
-                warn!(
-                    range_index = i,
-                    expected = expected,
-                    actual = actual,
-                    deviation_percent = format!(
-                        "{:.1}%",
-                        ((actual as f64 / expected as f64) - 1.0).abs() * 100.0
-                    ),
-                    "Range size outside expected tolerance"
-                );
+            let may_end_early = last_range_is_a_guess && i + 1 == ranges.len();
+            let acceptable = if may_end_early {
+                actual > 0 && actual <= expected
+            } else {
+                actual == expected
+            };
+            if !acceptable {
+                return Err(anyhow!(
+                    "Range {} size mismatch: expected {} bytes, got {}",
+                    i,
+                    expected,
+                    actual
+                ));
             }
 
             file.write_all(&bytes)
@@ -769,6 +784,97 @@ impl DownloadManager {
 
         Ok(total_bytes)
     }
+}
+
+/// Check that the file at `path` is a whole number of GRIB messages; returns how many.
+async fn validate_grib_file(path: &Path) -> Result<usize> {
+    let mut file = fs::File::open(path)
+        .await
+        .context("Failed to open the assembled file")?;
+    let len = file.metadata().await?.len();
+    validate_grib_framing(&mut file, len).await
+}
+
+/// Walk `data` (of `len` bytes) message by message: each must start with `GRIB`, carry its own
+/// length in section 0 and end with `7777` exactly that many bytes later, and the last one must
+/// end at `len`. Reads 20 bytes per message, whatever its size.
+///
+/// This is what catches a selective download that is not what its index promised: a last
+/// message cut short or run past, slices from a file that was replaced upstream, or leftovers
+/// of another download.
+async fn validate_grib_framing<R>(data: &mut R, len: u64) -> Result<usize>
+where
+    R: tokio::io::AsyncRead + tokio::io::AsyncSeek + Unpin,
+{
+    use tokio::io::{AsyncReadExt, AsyncSeekExt};
+
+    /// Section 0 of a GRIB2 message; a GRIB1 message's length is within the first 8 bytes.
+    const HEADER: u64 = 16;
+    const END_MARKER: &[u8; 4] = b"7777";
+
+    if len == 0 {
+        return Err(anyhow!("file is empty"));
+    }
+
+    let mut offset = 0u64;
+    let mut messages = 0usize;
+    while offset < len {
+        if len - offset < HEADER {
+            return Err(anyhow!(
+                "{} stray bytes after message {} (at byte {})",
+                len - offset,
+                messages,
+                offset
+            ));
+        }
+        let mut header = [0u8; HEADER as usize];
+        data.seek(std::io::SeekFrom::Start(offset)).await?;
+        data.read_exact(&mut header).await?;
+        if &header[0..4] != b"GRIB" {
+            return Err(anyhow!(
+                "no GRIB marker at byte {} (message {})",
+                offset,
+                messages + 1
+            ));
+        }
+        let message_len = match header[7] {
+            2 => u64::from_be_bytes(header[8..16].try_into().expect("8 bytes")),
+            1 => u64::from(header[4]) << 16 | u64::from(header[5]) << 8 | u64::from(header[6]),
+            edition => {
+                return Err(anyhow!(
+                    "GRIB edition {} at byte {} is not supported",
+                    edition,
+                    offset
+                ))
+            }
+        };
+        if message_len < HEADER + END_MARKER.len() as u64 || message_len > len - offset {
+            return Err(anyhow!(
+                "message {} at byte {} says it is {} bytes long, but {} remain",
+                messages + 1,
+                offset,
+                message_len,
+                len - offset
+            ));
+        }
+        let mut end = [0u8; 4];
+        data.seek(std::io::SeekFrom::Start(
+            offset + message_len - END_MARKER.len() as u64,
+        ))
+        .await?;
+        data.read_exact(&mut end).await?;
+        if &end != END_MARKER {
+            return Err(anyhow!(
+                "message {} at byte {} does not end with 7777",
+                messages + 1,
+                offset
+            ));
+        }
+        offset += message_len;
+        messages += 1;
+    }
+
+    Ok(messages)
 }
 
 /// Result of a selective download attempt.
@@ -811,5 +917,323 @@ mod tests {
         };
 
         assert_eq!(progress.percent_complete(), None);
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // GRIB framing check and selective downloads
+    // ---------------------------------------------------------------------------------------
+
+    /// A GRIB2 message of `len` bytes: section 0 with its length, filler, `7777`.
+    fn grib2(len: usize, fill: u8) -> Vec<u8> {
+        assert!(len >= 20);
+        let mut m = Vec::with_capacity(len);
+        m.extend_from_slice(b"GRIB");
+        m.extend_from_slice(&[0, 0, 0, 2]); // reserved, discipline, edition 2
+        m.extend_from_slice(&(len as u64).to_be_bytes());
+        m.resize(len - 4, fill);
+        m.extend_from_slice(b"7777");
+        m
+    }
+
+    async fn framing(bytes: &[u8]) -> Result<usize> {
+        let mut cursor = std::io::Cursor::new(bytes.to_vec());
+        validate_grib_framing(&mut cursor, bytes.len() as u64).await
+    }
+
+    #[tokio::test]
+    async fn framing_accepts_whole_messages_only() {
+        let whole = [grib2(100, 1), grib2(20, 2), grib2(333, 3)].concat();
+        assert_eq!(framing(&whole).await.unwrap(), 3);
+
+        // GRIB edition 1: a 3-byte length right after the marker
+        let mut grib1 = b"GRIB".to_vec();
+        grib1.extend_from_slice(&[0, 0, 40, 1]);
+        grib1.resize(36, 9);
+        grib1.extend_from_slice(b"7777");
+        assert_eq!(framing(&grib1).await.unwrap(), 1);
+
+        let err = |r: Result<usize>| format!("{:#}", r.unwrap_err());
+
+        assert!(err(framing(&[]).await).contains("empty"));
+        // the last message is cut short (a guessed range that was too small)
+        let cut = &whole[..whole.len() - 50];
+        assert!(err(framing(cut).await).contains("remain"), "cut");
+        // slices followed by the tail of another download
+        let mut tail = whole.clone();
+        tail.extend_from_slice(&[0xAB; 500]);
+        assert!(err(framing(&tail).await).contains("no GRIB marker"));
+        let mut few = whole.clone();
+        few.extend_from_slice(b"xyz");
+        assert!(err(framing(&few).await).contains("stray bytes"));
+        // a range that starts inside a message
+        assert!(err(framing(&whole[10..]).await).contains("no GRIB marker"));
+        // the length is right but the message does not end where it says
+        let mut no_end = grib2(64, 5);
+        let n = no_end.len();
+        no_end[n - 1] = b'8';
+        assert!(err(framing(&no_end).await).contains("7777"));
+        // a zero or absurd length must be an error, not an endless loop
+        let mut zero = grib2(64, 5);
+        zero[8..16].copy_from_slice(&0u64.to_be_bytes());
+        assert!(err(framing(&zero).await).contains("remain"));
+        let mut huge = grib2(64, 5);
+        huge[8..16].copy_from_slice(&u64::MAX.to_be_bytes());
+        assert!(err(framing(&huge).await).contains("remain"));
+        // an edition nobody publishes
+        let mut odd = grib2(64, 5);
+        odd[7] = 3;
+        assert!(err(framing(&odd).await).contains("edition 3"));
+    }
+
+    /// The upstream file and its index: four messages TMP, UGRD, VGRD, APCP, all at `surface`.
+    struct Upstream {
+        messages: Vec<Vec<u8>>,
+    }
+
+    impl Upstream {
+        fn new() -> Self {
+            Self {
+                messages: vec![grib2(100, 1), grib2(200, 2), grib2(150, 3), grib2(120, 4)],
+            }
+        }
+
+        fn file(&self) -> Vec<u8> {
+            self.messages.concat()
+        }
+
+        /// The index, with every offset moved by `shift` bytes (0: correct).
+        fn index(&self, shift: u64) -> String {
+            let mut offset = 0u64;
+            let mut out = String::new();
+            for (i, (name, message)) in ["TMP", "UGRD", "VGRD", "APCP"]
+                .iter()
+                .zip(&self.messages)
+                .enumerate()
+            {
+                let at = if i == 0 { 0 } else { offset + shift };
+                out.push_str(&format!(
+                    "{}:{}:d=2026122600:{}:surface:6 hour fcst:\n",
+                    i + 1,
+                    at,
+                    name
+                ));
+                offset += message.len() as u64;
+            }
+            out
+        }
+    }
+
+    /// Answer a GET like S3 does: the requested range (clamped to the file), or everything.
+    /// `drop_tail` bytes are withheld from each ranged answer (a cut transfer).
+    fn serve(
+        file: Vec<u8>,
+        drop_tail: usize,
+    ) -> impl Fn(&wiremock::Request) -> wiremock::ResponseTemplate + Send + Sync + 'static {
+        move |request: &wiremock::Request| {
+            let range = request
+                .headers
+                .get("range")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.strip_prefix("bytes="))
+                .and_then(|v| v.split_once('-'));
+            let Some((start, end)) = range else {
+                return wiremock::ResponseTemplate::new(200).set_body_bytes(file.clone());
+            };
+            let start: usize = start.parse().unwrap();
+            let end: usize = end
+                .parse::<usize>()
+                .map_or(file.len() - 1, |e| e.min(file.len() - 1));
+            if start >= file.len() {
+                return wiremock::ResponseTemplate::new(416);
+            }
+            let slice = &file[start..=end];
+            let slice = &slice[..slice.len() - drop_tail.min(slice.len())];
+            wiremock::ResponseTemplate::new(206).set_body_bytes(slice.to_vec())
+        }
+    }
+
+    struct Rig {
+        server: wiremock::MockServer,
+        manager: DownloadManager,
+        state: DownloadState,
+        dir: tempfile::TempDir,
+    }
+
+    impl Rig {
+        /// `index`: the body of `/f.grib2.idx`. `size_known`: whether HEAD reports the length.
+        async fn new(file: Vec<u8>, index: String, size_known: bool, drop_tail: usize) -> Self {
+            use wiremock::matchers::{method, path};
+            use wiremock::{Mock, ResponseTemplate};
+
+            let server = wiremock::MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/f.grib2.idx"))
+                .respond_with(ResponseTemplate::new(200).set_body_string(index))
+                .mount(&server)
+                .await;
+            let head = if size_known {
+                ResponseTemplate::new(200).set_body_bytes(file.clone())
+            } else {
+                ResponseTemplate::new(403)
+            };
+            Mock::given(method("HEAD"))
+                .and(path("/f.grib2"))
+                .respond_with(head)
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/f.grib2"))
+                .respond_with(serve(file, drop_tail))
+                .mount(&server)
+                .await;
+
+            let dir = tempfile::tempdir().unwrap();
+            let manager = DownloadManager::new(DownloadConfig {
+                temp_dir: dir.path().join("tmp"),
+                output_dir: dir.path().join("out"),
+                max_retries: 0,
+                ..Default::default()
+            })
+            .unwrap();
+            Self {
+                server,
+                manager,
+                state: DownloadState::open_memory().await.unwrap(),
+                dir,
+            }
+        }
+
+        fn url(&self) -> String {
+            format!("{}/f.grib2", self.server.uri())
+        }
+
+        async fn selective(&self, parameters: &[&str]) -> SelectiveDownloadResult {
+            let filters: Vec<ParamFilter> = parameters
+                .iter()
+                .map(|p| ParamFilter::new(*p, "surface"))
+                .collect();
+            self.manager
+                .download_selective(&self.url(), "f.grib2", ".idx", &filters, &self.state)
+                .await
+                .unwrap()
+        }
+
+        fn out(&self) -> PathBuf {
+            self.dir.path().join("out/f.grib2")
+        }
+
+        /// The `Range` headers the server was sent, in order.
+        async fn ranges_asked(&self) -> Vec<String> {
+            self.server
+                .received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .filter_map(|r| r.headers.get("range")?.to_str().ok().map(String::from))
+                .collect()
+        }
+
+        fn leftovers(&self) -> Vec<String> {
+            std::fs::read_dir(self.dir.path().join("tmp"))
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_selective_download_keeps_exactly_the_messages_asked_for() {
+        let upstream = Upstream::new();
+        let rig = Rig::new(upstream.file(), upstream.index(0), true, 0).await;
+
+        let result = rig.selective(&["UGRD", "APCP"]).await;
+
+        assert!(
+            matches!(result, SelectiveDownloadResult::Success(_)),
+            "{result:?}"
+        );
+        let expected = [upstream.messages[1].clone(), upstream.messages[3].clone()].concat();
+        assert_eq!(std::fs::read(rig.out()).unwrap(), expected);
+        assert!(rig.leftovers().is_empty(), "{:?}", rig.leftovers());
+        // the file size was known, so the last message's range is exact
+        assert_eq!(rig.ranges_asked().await, ["bytes=100-299", "bytes=450-569"]);
+    }
+
+    /// Without a HEAD answer the last message's end is a 10 MB guess; the server answers up to
+    /// the end of the file, and the framing check confirms that this was one whole message.
+    #[tokio::test]
+    async fn the_last_message_is_accepted_without_a_known_file_size_if_it_is_whole() {
+        let upstream = Upstream::new();
+        let rig = Rig::new(upstream.file(), upstream.index(0), false, 0).await;
+
+        let result = rig.selective(&["TMP", "APCP"]).await;
+
+        assert!(
+            matches!(result, SelectiveDownloadResult::Success(_)),
+            "{result:?}"
+        );
+        let expected = [upstream.messages[0].clone(), upstream.messages[3].clone()].concat();
+        assert_eq!(std::fs::read(rig.out()).unwrap(), expected);
+        // the guess: 10 MB from the last message's start
+        assert_eq!(
+            rig.ranges_asked().await,
+            ["bytes=0-99", "bytes=450-10000450"]
+        );
+    }
+
+    /// An index that belongs to another version of the file: every range has the expected
+    /// length, so only looking at the bytes can tell.
+    #[tokio::test]
+    async fn slices_that_are_not_whole_messages_fall_back_to_a_full_download() {
+        let upstream = Upstream::new();
+        let rig = Rig::new(upstream.file(), upstream.index(7), true, 0).await;
+
+        let result = rig.selective(&["UGRD"]).await;
+
+        match result {
+            SelectiveDownloadResult::Fallback(reason) => {
+                assert!(reason.contains("whole GRIB messages"), "{reason}")
+            }
+            other => panic!("accepted a misaligned slice: {other:?}"),
+        }
+        assert!(!rig.out().exists(), "nothing may be handed to the ingester");
+        assert!(rig.leftovers().is_empty(), "{:?}", rig.leftovers());
+    }
+
+    /// A range answered 10% short used to pass with a warning.
+    #[tokio::test]
+    async fn a_range_that_comes_back_short_falls_back_to_a_full_download() {
+        let upstream = Upstream::new();
+        let rig = Rig::new(upstream.file(), upstream.index(0), true, 20).await;
+
+        let result = rig.selective(&["UGRD"]).await;
+
+        match result {
+            SelectiveDownloadResult::Fallback(reason) => {
+                assert!(reason.contains("expected 200 bytes, got 180"), "{reason}")
+            }
+            other => panic!("accepted a short range: {other:?}"),
+        }
+        assert!(!rig.out().exists());
+    }
+
+    /// The process was killed during a selective download; the next attempt goes the full
+    /// route. It must fetch the whole file, not append "the rest" to the leftover slices.
+    #[tokio::test]
+    async fn a_full_download_does_not_resume_onto_leftover_selective_slices() {
+        let upstream = Upstream::new();
+        let rig = Rig::new(upstream.file(), upstream.index(0), true, 0).await;
+        let tmp = rig.dir.path().join("tmp");
+        std::fs::create_dir_all(&tmp).unwrap();
+        // what a killed selective download of UGRD leaves behind
+        std::fs::write(tmp.join("f.grib2.selective.partial"), &upstream.messages[1]).unwrap();
+
+        let path = rig
+            .manager
+            .download(&rig.url(), "f.grib2", &rig.state, false)
+            .await
+            .unwrap();
+
+        assert_eq!(std::fs::read(path).unwrap(), upstream.file());
     }
 }
