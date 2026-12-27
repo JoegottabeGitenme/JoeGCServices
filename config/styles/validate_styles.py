@@ -387,6 +387,28 @@ def validate_style(style_id: str, style: Any, path: str, errors: list, file: str
             for i, stop in enumerate(style["stops"]):
                 validate_stop(stop, i, f"{path}.stops", errors, file)
 
+            # A stop outside the range can never be drawn: the colour scale spans
+            # the range only (smoke.json had a 250-500 ramp behind a 0-250 range).
+            rng = style.get("range")
+            if (
+                isinstance(rng, dict)
+                and isinstance(rng.get("min"), (int, float))
+                and isinstance(rng.get("max"), (int, float))
+            ):
+                for i, stop in enumerate(style["stops"]):
+                    value = stop.get("value") if isinstance(stop, dict) else None
+                    if isinstance(value, (int, float)) and not (
+                        rng["min"] <= value <= rng["max"]
+                    ):
+                        errors.append(
+                            ValidationError(
+                                file,
+                                f"{path}.stops[{i}]",
+                                f"Stop value {value} is outside range "
+                                f"{rng['min']}..{rng['max']} and can never be drawn",
+                            )
+                        )
+
         if (
             "interpolation" in style
             and style["interpolation"] not in VALID_INTERPOLATION_TYPES
