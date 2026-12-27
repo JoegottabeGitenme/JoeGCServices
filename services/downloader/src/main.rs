@@ -285,13 +285,10 @@ async fn main() -> Result<()> {
         // Continuous polling mode
         info!("Starting continuous polling");
 
-        // Handle Ctrl+C
-        let shutdown_tx_clone = shutdown_tx.clone();
-        tokio::spawn(async move {
-            tokio::signal::ctrl_c().await.ok();
-            info!("Received shutdown signal");
-            shutdown_tx_clone.send(()).ok();
-        });
+        // Registered before anything is started, so that a SIGTERM (what `docker stop` and a
+        // deploy send; as PID 1 the process would otherwise ignore it and be killed after the
+        // grace period) or Ctrl+C is never missed.
+        let signal = shutdown_signal()?;
 
         // Start background cleanup task
         if cleanup_config.enabled {
@@ -301,7 +298,28 @@ async fn main() -> Result<()> {
             });
         }
 
-        scheduler.run_forever(shutdown_tx.subscribe()).await?;
+        let run = scheduler.run_forever(shutdown_tx.subscribe());
+        tokio::pin!(run);
+        tokio::select! {
+            result = &mut run => result?,
+            name = signal => {
+                info!(signal = name, "Received shutdown signal, stopping runners");
+                shutdown_tx.send(()).ok();
+                // A runner only looks at the shutdown channel between polls, and a poll in
+                // progress can take minutes. Give them a moment, then leave anyway: an
+                // interrupted download resumes from its .partial file and an unconfirmed
+                // ingest is retried by the cleanup task after the restart.
+                let grace = shutdown_grace();
+                match tokio::time::timeout(grace, &mut run).await {
+                    Ok(result) => result?,
+                    Err(_) => warn!(
+                        grace_secs = grace.as_secs(),
+                        "Runners still busy after the shutdown grace period; exiting with \
+                         work in flight (it is resumed at the next start)"
+                    ),
+                }
+            }
+        }
     }
 
     // Print stats
@@ -318,9 +336,78 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+/// How long the runners get to finish after a shutdown signal (`SHUTDOWN_GRACE_SECS`, default
+/// 8: inside Docker's default 10 s between SIGTERM and SIGKILL).
+fn shutdown_grace() -> std::time::Duration {
+    parse_shutdown_grace(std::env::var("SHUTDOWN_GRACE_SECS").ok().as_deref())
+}
+
+fn parse_shutdown_grace(raw: Option<&str>) -> std::time::Duration {
+    const DEFAULT_SECS: u64 = 8;
+    let secs = match raw {
+        None => DEFAULT_SECS,
+        Some(v) => v.trim().parse::<u64>().unwrap_or_else(|_| {
+            warn!(value = %v, default = DEFAULT_SECS, "Invalid SHUTDOWN_GRACE_SECS, using default");
+            DEFAULT_SECS
+        }),
+    };
+    std::time::Duration::from_secs(secs)
+}
+
+/// Install the handlers for SIGTERM and SIGINT now, and return a future that resolves with the
+/// name of the first one to arrive. Two steps, so that a signal sent right after this returns
+/// is already caught.
+fn shutdown_signal() -> std::io::Result<impl std::future::Future<Output = &'static str>> {
+    #[cfg(unix)]
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    #[cfg(unix)]
+    let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
+
+    Ok(async move {
+        #[cfg(unix)]
+        {
+            tokio::select! {
+                _ = terminate.recv() => "SIGTERM",
+                _ = interrupt.recv() => "SIGINT",
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            tokio::signal::ctrl_c().await.ok();
+            "Ctrl+C"
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `docker stop` sends SIGTERM. Send one to this very process and see it arrive as a
+    /// shutdown request instead of killing it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sigterm_is_a_shutdown_request() {
+        // Handlers first: from here on SIGTERM no longer terminates the test process.
+        let signal = shutdown_signal().expect("install signal handlers");
+        let status = std::process::Command::new("kill")
+            .args(["-TERM", &std::process::id().to_string()])
+            .status()
+            .expect("run kill");
+        assert!(status.success());
+        let name = tokio::time::timeout(std::time::Duration::from_secs(5), signal)
+            .await
+            .expect("SIGTERM was not delivered as a shutdown request");
+        assert_eq!(name, "SIGTERM");
+    }
+
+    #[test]
+    fn shutdown_grace_defaults_inside_dockers_ten_seconds() {
+        assert_eq!(parse_shutdown_grace(None).as_secs(), 8);
+        assert_eq!(parse_shutdown_grace(Some(" 30 ")).as_secs(), 30);
+        assert_eq!(parse_shutdown_grace(Some("0")).as_secs(), 0);
+        assert_eq!(parse_shutdown_grace(Some("soon")).as_secs(), 8);
+    }
 
     #[test]
     fn continuous_mode_never_blocks_startup_on_cleanup() {

@@ -1421,17 +1421,66 @@ pub fn build_router(state: Arc<ServerState>) -> Router {
         .layer(Extension(state))
 }
 
-/// Start the HTTP server.
+/// Start the HTTP server. Returns after a SIGTERM or SIGINT, once the requests that were in
+/// flight have been answered.
 pub async fn start_server(state: Arc<ServerState>, port: u16) -> anyhow::Result<()> {
     let app = build_router(state);
+
+    // Before binding: as PID 1 in its container the process ignores a SIGTERM it has no handler
+    // for, so every `docker stop` / deploy used to end in SIGKILL after the grace period.
+    let signal = shutdown_signal()?;
 
     let addr = SocketAddr::from(([0, 0, 0, 0], port));
     info!(port = port, "Starting ingester HTTP server");
 
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    axum::serve(listener, app).await?;
+    serve_until_shutdown(listener, app, signal).await?;
 
+    info!("Ingester HTTP server stopped");
     Ok(())
+}
+
+/// Serve `app` until `signal` resolves, then stop accepting connections and return once the
+/// requests in flight have been answered (an ingest that is under way is not cut off).
+async fn serve_until_shutdown(
+    listener: tokio::net::TcpListener,
+    app: Router,
+    signal: impl std::future::Future<Output = &'static str> + Send + 'static,
+) -> std::io::Result<()> {
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async move {
+            let name = signal.await;
+            info!(
+                signal = name,
+                "Received shutdown signal: no new requests, finishing the ones in flight"
+            );
+        })
+        .await
+}
+
+/// Install the handlers for SIGTERM and SIGINT now, and return a future that resolves with the
+/// name of the first one to arrive. Two steps, so that a signal sent right after this returns
+/// is already caught.
+pub fn shutdown_signal() -> std::io::Result<impl std::future::Future<Output = &'static str>> {
+    #[cfg(unix)]
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    #[cfg(unix)]
+    let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
+
+    Ok(async move {
+        #[cfg(unix)]
+        {
+            tokio::select! {
+                _ = terminate.recv() => "SIGTERM",
+                _ = interrupt.recv() => "SIGINT",
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            tokio::signal::ctrl_c().await.ok();
+            "Ctrl+C"
+        }
+    })
 }
 
 #[cfg(test)]
@@ -1439,8 +1488,62 @@ mod tests {
     use super::*;
 
     // =========================================================================
-    // IngestionTracker tests
+    // Shutdown
     // =========================================================================
+
+    /// `docker stop` sends SIGTERM. Send one to this very process while a request is being
+    /// handled: the request is answered, then the server stops listening and returns.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sigterm_lets_the_request_in_flight_finish_and_then_stops_the_server() {
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // Handlers first: from here on SIGTERM no longer terminates the test process.
+        let signal = shutdown_signal().expect("install signal handlers");
+
+        let app = Router::new().route(
+            "/slow",
+            get(|| async {
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                "done"
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(serve_until_shutdown(listener, app, signal));
+
+        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        client
+            .write_all(b"GET /slow HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        // Let the request reach its handler, then ask the process to stop.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let status = std::process::Command::new("kill")
+            .args(["-TERM", &std::process::id().to_string()])
+            .status()
+            .expect("run kill");
+        assert!(status.success());
+
+        let mut response = String::new();
+        tokio::time::timeout(Duration::from_secs(5), client.read_to_string(&mut response))
+            .await
+            .expect("the request in flight was never answered")
+            .unwrap();
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert!(response.ends_with("done"), "{response}");
+
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("the server did not stop after SIGTERM")
+            .expect("server task panicked")
+            .expect("server returned an error");
+        assert!(
+            tokio::net::TcpStream::connect(addr).await.is_err(),
+            "still listening after shutdown"
+        );
+    }
 
     #[tokio::test]
     async fn test_tracker_new() {
