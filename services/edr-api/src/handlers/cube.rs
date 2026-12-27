@@ -264,7 +264,7 @@ async fn cube_query(
     };
 
     // Parse vertical levels
-    let z_values = match edr_protocol::PositionQuery::parse_z(z_str) {
+    let z_values = match crate::validation::resolve_z(z_str, collection_def) {
         Ok(values) => {
             // Validate z values against collection's vertical extent
             if let Err(e) = validate_z_against_vertical_extent(&values, collection_def) {

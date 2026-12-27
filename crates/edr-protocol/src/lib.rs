@@ -52,7 +52,7 @@ pub use parameters::{ObservedProperty, Parameter, Unit};
 pub use queries::{
     AreaQuery, BboxQuery, CoordinateParseError, CorridorQuery, DateTimeQuery, DistanceUnit,
     ForecastHourQuery, LineStringType, ParsedCoords, ParsedPolygons, ParsedTrajectory,
-    PositionQuery, RadiusQuery, TrajectoryQuery, TrajectoryWaypoint, VerticalUnit,
+    PositionQuery, RadiusQuery, TrajectoryQuery, TrajectoryWaypoint, VerticalUnit, ZQuery,
 };
 pub use responses::{ConformanceClasses, LandingPage};
 pub use types::{

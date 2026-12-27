@@ -58,6 +58,40 @@ pub fn validate_z_against_vertical_extent(
     Ok(())
 }
 
+/// The levels a `z` parameter selects in this collection.
+///
+/// A list (`850,700`), a single level or a repeating interval (`R3/500/100`) must name levels
+/// the collection has. A range (`100/550`) is "all data between levels 100 and 550" (19-086r6
+/// /req/edr/z-definition): every level of the collection inside it, bounds included, ascending.
+/// It used to be read as the two-level list `100,550`, which then failed unless both bounds
+/// happened to be levels. A range with no level in it, or on a collection without numeric
+/// levels, is an error rather than a silent "no z".
+pub fn resolve_z(z_param: &str, collection_def: &CollectionDefinition) -> Result<Vec<f64>, String> {
+    match edr_protocol::PositionQuery::parse_z_query(z_param).map_err(|e| e.to_string())? {
+        edr_protocol::ZQuery::Levels(levels) => Ok(levels),
+        edr_protocol::ZQuery::Range { min, max } => {
+            let Some(available) = get_collection_vertical_levels(collection_def) else {
+                return Err(format!(
+                    "z range {}/{} given, but the collection has no vertical levels",
+                    min, max
+                ));
+            };
+            let inside: Vec<f64> = available
+                .iter()
+                .copied()
+                .filter(|level| *level >= min && *level <= max)
+                .collect();
+            if inside.is_empty() {
+                return Err(format!(
+                    "No vertical level of the collection is between {} and {}. Levels: {:?}",
+                    min, max, available
+                ));
+            }
+            Ok(inside)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -131,5 +165,51 @@ mod tests {
         let collection = make_collection_with_levels(vec![]);
         // Should pass when collection has no vertical extent
         assert!(validate_z_against_vertical_extent(&[500.0], &collection).is_ok());
+    }
+
+    // ---- WX-068 ----
+
+    #[test]
+    fn a_z_range_is_every_level_of_the_collection_between_its_bounds() {
+        let collection = make_collection_with_levels(vec![
+            LevelValue::Numeric(1000.0),
+            LevelValue::Numeric(850.0),
+            LevelValue::Numeric(700.0),
+            LevelValue::Numeric(500.0),
+            LevelValue::Numeric(250.0),
+        ]);
+        // bounds need not be levels; both ends are included
+        assert_eq!(
+            resolve_z("400/850", &collection).unwrap(),
+            vec![500.0, 700.0, 850.0]
+        );
+        assert_eq!(
+            resolve_z("850/400", &collection).unwrap(),
+            vec![500.0, 700.0, 850.0]
+        );
+        // a list stays a list (and is still validated by the caller)
+        assert_eq!(
+            resolve_z("850,500", &collection).unwrap(),
+            vec![850.0, 500.0]
+        );
+        assert_eq!(
+            resolve_z("R3/500/100", &collection).unwrap(),
+            vec![500.0, 600.0, 700.0]
+        );
+        assert!(
+            validate_z_against_vertical_extent(
+                &resolve_z("R3/500/100", &collection).unwrap(),
+                &collection
+            )
+            .is_err(),
+            "600 is not a level"
+        );
+        // nothing inside, or nothing to expand against: an error, not 'no z'
+        assert!(resolve_z("260/400", &collection)
+            .unwrap_err()
+            .contains("between"));
+        let surface = make_collection_with_levels(vec![LevelValue::Named("surface".into())]);
+        assert!(resolve_z("100/550", &surface).is_err());
+        assert!(resolve_z("abc", &collection).is_err());
     }
 }

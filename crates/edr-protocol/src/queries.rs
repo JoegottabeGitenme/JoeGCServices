@@ -332,19 +332,36 @@ impl PositionQuery {
         Ok((lon, lat))
     }
 
-    /// Parse vertical level parameter.
+    /// Parse vertical level parameter into the levels it names.
     ///
     /// Accepts formats:
     /// - Single value: `850`
     /// - Multiple values: `850,700,500`
-    /// - Range: `1000/250` (from/to)
-    /// - Recurring intervals: `R5/1000/100` (R{count}/{start}/{increment})
+    /// - Repeating interval: `R5/100/50` = 5 levels at 50 unit intervals starting at 100
+    ///   (100, 150, 200, 250, 300)
+    /// - Range: `100/550`. A range is "all data between levels 100 and 550" (19-086r6
+    ///   /req/edr/z-definition), which only the collection's own levels can answer: use
+    ///   [`PositionQuery::parse_z_query`] and expand [`ZQuery::Range`] against them. This
+    ///   function keeps returning the two bounds for callers that have not been moved yet.
     pub fn parse_z(z_param: &str) -> Result<Vec<f64>, CoordinateParseError> {
+        Ok(match Self::parse_z_query(z_param)? {
+            ZQuery::Levels(levels) => levels,
+            // the two bounds, in the order they were written (as before)
+            ZQuery::Range { .. } => z_param
+                .split('/')
+                .filter_map(|bound| bound.trim().parse().ok())
+                .collect(),
+        })
+    }
+
+    /// Parse vertical level parameter, keeping a range (`min/max`) apart from a list of levels.
+    /// See [`PositionQuery::parse_z`] for the forms.
+    pub fn parse_z_query(z_param: &str) -> Result<ZQuery, CoordinateParseError> {
         let z_param = z_param.trim();
 
-        // Check for recurring interval format: R{count}/{start}/{increment}
+        // Check for recurring interval format: R{count}/{min}/{increment}
         if z_param.starts_with('R') || z_param.starts_with('r') {
-            return Self::parse_z_recurring(&z_param[1..]);
+            return Self::parse_z_recurring(&z_param[1..]).map(ZQuery::Levels);
         }
 
         // Check for range format
@@ -352,7 +369,7 @@ impl PositionQuery {
             let parts: Vec<&str> = z_param.split('/').collect();
             if parts.len() != 2 {
                 return Err(CoordinateParseError::InvalidWkt(
-                    "Invalid z range format, expected from/to".to_string(),
+                    "Invalid z range format, expected min/max".to_string(),
                 ));
             }
 
@@ -365,8 +382,11 @@ impl PositionQuery {
                 .parse()
                 .map_err(|_| CoordinateParseError::InvalidCoordinate(parts[1].to_string()))?;
 
-            // Return as range markers (actual levels would be determined by collection)
-            return Ok(vec![from, to]);
+            // either order: pressure levels are often written top-down (1000/250)
+            return Ok(ZQuery::Range {
+                min: from.min(to),
+                max: from.max(to),
+            });
         }
 
         // Check for multiple values
@@ -379,7 +399,7 @@ impl PositionQuery {
                         .map_err(|_| CoordinateParseError::InvalidCoordinate(s.to_string()))
                 })
                 .collect();
-            return values;
+            return values.map(ZQuery::Levels);
         }
 
         // Single value
@@ -387,16 +407,20 @@ impl PositionQuery {
             .parse()
             .map_err(|_| CoordinateParseError::InvalidCoordinate(z_param.to_string()))?;
 
-        Ok(vec![value])
+        Ok(ZQuery::Levels(vec![value]))
     }
 
-    /// Parse recurring z interval format: {count}/{start}/{increment}
-    /// Example: "5/1000/100" -> [1000, 900, 800, 700, 600]
+    /// Parse repeating z interval format: {count}/{min}/{increment}
+    /// Example: "5/100/50" -> [100, 150, 200, 250, 300]
+    ///
+    /// 19-086r6 /req/edr/z-definition: `"R" number-of-intervals "/" min-level "/"
+    /// height-to-increment-by`; `R20/100/50` is "20 levels at 50 unit intervals starting at
+    /// level 100". The increment is ADDED (a negative one counts down).
     fn parse_z_recurring(s: &str) -> Result<Vec<f64>, CoordinateParseError> {
         let parts: Vec<&str> = s.split('/').collect();
         if parts.len() != 3 {
             return Err(CoordinateParseError::InvalidWkt(
-                "Invalid recurring z format, expected R{count}/{start}/{increment}".to_string(),
+                "Invalid recurring z format, expected R{count}/{min}/{increment}".to_string(),
             ));
         }
 
@@ -419,9 +443,8 @@ impl PositionQuery {
             ));
         }
 
-        // Generate the levels: start, start-increment, start-2*increment, etc.
-        // (For pressure levels, we typically decrement)
-        let levels: Vec<f64> = (0..count).map(|i| start - (i as f64 * increment)).collect();
+        // Generate the levels: min, min+increment, min+2*increment, etc.
+        let levels: Vec<f64> = (0..count).map(|i| start + (i as f64 * increment)).collect();
 
         Ok(levels)
     }
@@ -434,6 +457,15 @@ impl PositionQuery {
             .filter(|s| !s.is_empty())
             .collect()
     }
+}
+
+/// What a `z` parameter asks for.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ZQuery {
+    /// These levels: a single value, a list, or a repeating interval written out
+    Levels(Vec<f64>),
+    /// All the levels the collection has between `min` and `max`, both included
+    Range { min: f64, max: f64 },
 }
 
 /// Datetime query specification.
@@ -2356,16 +2388,20 @@ mod tests {
 
     #[test]
     fn test_parse_z_recurring() {
-        // R5/1000/100 means: 5 values starting at 1000, decrementing by 100
+        // R5/1000/100 means: 5 levels at 100 unit intervals starting at level 1000
+        // (19-086r6 /req/edr/z-definition: the increment is added)
         let z = PositionQuery::parse_z("R5/1000/100").unwrap();
-        assert_eq!(z, vec![1000.0, 900.0, 800.0, 700.0, 600.0]);
+        assert_eq!(z, vec![1000.0, 1100.0, 1200.0, 1300.0, 1400.0]);
+        // counting down is a negative increment
+        let z = PositionQuery::parse_z("R3/1000/-100").unwrap();
+        assert_eq!(z, vec![1000.0, 900.0, 800.0]);
     }
 
     #[test]
     fn test_parse_z_recurring_lowercase() {
         // Also support lowercase 'r'
         let z = PositionQuery::parse_z("r3/500/50").unwrap();
-        assert_eq!(z, vec![500.0, 450.0, 400.0]);
+        assert_eq!(z, vec![500.0, 550.0, 600.0]);
     }
 
     #[test]

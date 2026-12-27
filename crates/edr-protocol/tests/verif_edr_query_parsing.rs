@@ -318,17 +318,33 @@ fn f_edr_05_z_repeating_interval_counts_up_from_the_minimum_level() {
 }
 
 /// EDR 1.1 z-definition example: `z=100/550` = "All data between levels 100 and 550".
-/// `parse_z` returns the two bounds as if they were the list `100,550`; every handler then
-/// requires both to be exact levels (`validate_z_against_vertical_extent`) and reads those two.
+/// `parse_z` returned the two bounds as if they were the list `100,550`; every handler then
+/// required both to be exact levels (`validate_z_against_vertical_extent`) and read those two.
+///
+/// WX-068: `parse_z_query` keeps the two apart (`ZQuery::Range` vs `ZQuery::Levels`) and the
+/// handlers expand a range against the collection's levels (`edr_api::validation::resolve_z`,
+/// tested there). `parse_z` itself still returns a `Vec<f64>` because a handler outside this
+/// fix's ownership (corridor.rs) calls it, so the assertion is on `parse_z_query`.
 #[test]
 fn f_edr_05_z_interval_is_not_the_same_request_as_a_two_element_list() {
-    let range = PositionQuery::parse_z("100/550").unwrap();
-    let list = PositionQuery::parse_z("100,550").unwrap();
+    use edr_protocol::ZQuery;
+    let range = PositionQuery::parse_z_query("100/550").unwrap();
+    let list = PositionQuery::parse_z_query("100,550").unwrap();
     assert_ne!(
         range, list,
         "a min/max interval and a two-level list parse to the same thing, so 'all levels \
          between' cannot be answered"
     );
+    assert_eq!(
+        range,
+        ZQuery::Range {
+            min: 100.0,
+            max: 550.0
+        }
+    );
+    // written top-down, as pressure levels often are: the same range
+    assert_eq!(PositionQuery::parse_z_query("550/100").unwrap(), range);
+    assert_eq!(list, ZQuery::Levels(vec![100.0, 550.0]));
 }
 
 /// `validate_datetime` accepts `2024-12-29` and `2024-12-29T00:00:00` (no zone), but the

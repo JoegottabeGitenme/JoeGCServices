@@ -535,7 +535,7 @@ async fn area_query(
 
     // Parse vertical levels
     let z_values = if let Some(ref z) = params.z {
-        match edr_protocol::PositionQuery::parse_z(z) {
+        match crate::validation::resolve_z(z, collection_def) {
             Ok(values) => {
                 // Validate z values against collection's vertical extent
                 if let Err(e) = validate_z_against_vertical_extent(&values, collection_def) {
