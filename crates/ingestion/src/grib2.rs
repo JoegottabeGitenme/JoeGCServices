@@ -341,6 +341,7 @@ pub async fn ingest_grib2(
             &zarr_storage_path,
             row_origin,
             projection_type,
+            planned.downsample,
         )
         .await
         {
@@ -421,6 +422,29 @@ pub async fn ingest_grib2(
     })
 }
 
+/// The grid processor's method for a model config's `downsample:` value.
+///
+/// The value is read with `DownsampleMethod`'s own names (`mean`, `max`, `nearest`), so a
+/// method added there is understood here without another change. One it does not have
+/// (`min` today) is reported and gives `None`: the caller then falls back to the
+/// name heuristic, which is what every parameter got before this key was read at all.
+pub(crate) fn configured_downsample(value: &str, parameter: &str) -> Option<DownsampleMethod> {
+    match serde_json::from_value::<DownsampleMethod>(serde_json::Value::String(
+        value.trim().to_ascii_lowercase(),
+    )) {
+        Ok(method) => Some(method),
+        Err(_) => {
+            warn!(
+                parameter = %parameter,
+                downsample = %value,
+                "Model config asks for a downsample method the grid processor does not have; \
+                 using the default for this parameter"
+            );
+            None
+        }
+    }
+}
+
 /// Where row 0 of `Grib2Message::unpack_data` lies: at the south when the scanning mode has
 /// the +j flag (0x40, points scan south to north), at the north otherwise.
 pub(crate) fn row_origin_of(scanning_mode: u8) -> RowOrigin {
@@ -468,6 +492,9 @@ pub struct PlannedDataset {
     pub valid_range: Option<ValidRange>,
     /// Units recorded with the dataset.
     pub units: String,
+    /// Downsampling method for the overview levels, from the config's `downsample:`;
+    /// `None` = not configured (or not a method the grid processor has).
+    pub downsample: Option<DownsampleMethod>,
 }
 
 /// Which messages of a GRIB2 file are ingested, and as which parameter.
@@ -541,6 +568,9 @@ pub fn plan_messages(
                 param: selection.name.to_string(),
                 valid_range: selection.valid_range,
                 units: selection.units.to_string(),
+                downsample: selection
+                    .downsample
+                    .and_then(|d| configured_downsample(d, selection.name)),
             },
             preference: selection.preference,
         };
@@ -647,6 +677,7 @@ async fn write_and_upload_zarr(
     storage_path: &str,
     row_origin: RowOrigin,
     projection: ProjectionType,
+    downsample: Option<DownsampleMethod>,
 ) -> Result<(u64, serde_json::Value)> {
     // Create temporary directory for Zarr output
     let temp_dir = tempfile::tempdir()?;
@@ -664,7 +695,14 @@ async fn write_and_upload_zarr(
 
     // Configure pyramid generation
     let pyramid_config = PyramidConfig::from_env();
-    let downsample_method = DownsampleMethod::for_parameter(param);
+    // The method the model config asks for (`downsample:`); the name heuristic only when
+    // the config has none. Category codes and flags are never blended, whatever it says.
+    let downsample_method = match downsample {
+        Some(configured) if !grid_processor::downsample::is_categorical_parameter(param) => {
+            configured
+        }
+        _ => DownsampleMethod::for_parameter(param),
+    };
 
     // Write Zarr with pyramid levels
     let write_result = writer
@@ -908,6 +946,86 @@ mod tests {
         assert!(is_hrrr_grid("hrrr-subh"));
         for m in ["gfs", "nbm-conus", "ndfd", "mrms", "hrrr-ak", ""] {
             assert!(!is_hrrr_grid(m), "{m}");
+        }
+    }
+
+    #[test]
+    fn the_configured_downsample_method_is_understood() {
+        // WX-119: `downsample:` of the model configs was never read
+        assert_eq!(
+            configured_downsample("mean", "TMP"),
+            Some(DownsampleMethod::Mean)
+        );
+        assert_eq!(
+            configured_downsample("max", "GUST"),
+            Some(DownsampleMethod::Max)
+        );
+        assert_eq!(
+            configured_downsample("Nearest", "WDIR"),
+            Some(DownsampleMethod::Nearest)
+        );
+        // not a method at all
+        assert_eq!(configured_downsample("sum", "APCP"), None);
+        assert_eq!(configured_downsample("average", "TMP"), None);
+    }
+
+    #[test]
+    fn real_configs_carry_their_downsample_method_into_the_plan() {
+        std::env::set_var(
+            "CONFIG_DIR",
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config"),
+        );
+        let method = |model: &str, code: (u8, u8, u8), level: (u8, u32)| {
+            let filter = build_filter_for_model(model).unwrap();
+            let selection = filter
+                .select(
+                    code,
+                    level.0,
+                    level.1,
+                    &grib2_parser::ProductKind::Deterministic,
+                    None,
+                )
+                .unwrap_or_else(|| panic!("{model} {code:?} {level:?} is not configured"));
+            selection
+                .downsample
+                .and_then(|d| configured_downsample(d, selection.name))
+        };
+        // configured `max`, used to be averaged by the name heuristic (peaks flattened)
+        assert_eq!(
+            method("gfs", (0, 2, 22), (1, 0)),
+            Some(DownsampleMethod::Max),
+            "GUST"
+        );
+        assert_eq!(
+            method("hrrr", (0, 16, 196), (10, 0)),
+            Some(DownsampleMethod::Max),
+            "REFC"
+        );
+        // configured `mean`
+        assert_eq!(
+            method("gfs", (0, 0, 0), (103, 2)),
+            Some(DownsampleMethod::Mean),
+            "TMP"
+        );
+        // every value in every real config is one of the documented four
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/models");
+        for entry in std::fs::read_dir(dir).unwrap().flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("yaml") {
+                continue;
+            }
+            let yaml: serde_yaml::Value =
+                serde_yaml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            for param in yaml["parameters"].as_sequence().into_iter().flatten() {
+                if let Some(value) = param.get("downsample") {
+                    let value = value.as_str().unwrap_or("<not a string>");
+                    assert!(
+                        ["mean", "max", "min", "nearest"].contains(&value),
+                        "{path:?}: {:?} has downsample: {value}",
+                        param["name"]
+                    );
+                }
+            }
         }
     }
 

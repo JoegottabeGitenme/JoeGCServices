@@ -170,6 +170,8 @@ struct ParameterEntry {
     valid_range: Option<ValidRange>,
     /// `units` of this block.
     units: Option<String>,
+    /// `downsample:` of this block, as written in the config.
+    downsample: Option<String>,
 }
 
 impl ParameterEntry {
@@ -195,6 +197,8 @@ pub struct Selection<'a> {
     pub valid_range: Option<ValidRange>,
     /// Units of the matched config block ("unknown" when not given).
     pub units: &'a str,
+    /// `downsample:` of the matched block (`mean`, `max`, `min`, `nearest`), as written.
+    pub downsample: Option<&'a str>,
 }
 
 /// Ingestion filter built from model configuration.
@@ -300,6 +304,7 @@ impl IngestionFilter {
                     preference,
                     valid_range: entry.valid_range,
                     units: entry.units.as_deref().unwrap_or("unknown"),
+                    downsample: entry.downsample.as_deref(),
                 });
             }
         }
@@ -835,6 +840,10 @@ fn load_filter_from_config(
                 time_range,
                 valid_range: entry_valid_range,
                 units: entry_units,
+                downsample: param
+                    .get("downsample")
+                    .and_then(|d| d.as_str())
+                    .map(str::to_string),
             });
         }
     }
