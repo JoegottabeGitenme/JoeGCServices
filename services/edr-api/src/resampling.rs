@@ -147,6 +147,7 @@ fn resample_with_class(
 ///
 /// Lambert grids (HRRR, NDFD, NBM-CONUS) use RowOrigin::South, meaning
 /// row 0 is at the southern edge of the grid.
+#[allow(clippy::too_many_arguments)]
 fn resample_lambert_to_geographic(
     data: &[f32],
     data_width: usize,
@@ -219,6 +220,7 @@ fn resample_lambert_to_geographic(
 /// geographic coordinates to Polar Stereographic grid indices.
 ///
 /// Polar Stereographic grids (NBM-Alaska) use RowOrigin::South.
+#[allow(clippy::too_many_arguments)]
 fn resample_polar_stereo_to_geographic(
     data: &[f32],
     data_width: usize,
@@ -284,6 +286,7 @@ fn resample_polar_stereo_to_geographic(
 /// geographic coordinates to Mercator grid indices.
 ///
 /// Mercator grids (NBM-Hawaii, NBM-PuertoRico, NBM-Guam) use RowOrigin::South.
+#[allow(clippy::too_many_arguments)]
 fn resample_mercator_to_geographic(
     data: &[f32],
     data_width: usize,
