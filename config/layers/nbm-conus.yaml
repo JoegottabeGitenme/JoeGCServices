@@ -329,9 +329,8 @@ layers:
     abstract: "Freezing rain/ice accumulation over 6-hour period"
     style_file: ice.json
     units:
-      native: m
-      display: in
-      conversion: m_to_in
+      native: "kg/m^2"
+      display: mm
     accumulation: true
     levels:
       - value: "surface"
