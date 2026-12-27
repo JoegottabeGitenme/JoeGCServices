@@ -23,6 +23,7 @@
 //! 2. Creating a LocationWarmer background task (similar to ChunkWarmer)
 //! 3. Triggering pre-computation on data ingest events
 
+use crate::content_negotiation::OutputFormat;
 use bytes::Bytes;
 use lru::LruCache;
 use std::num::NonZeroUsize;
@@ -46,7 +47,9 @@ pub struct LocationCacheKey {
     pub parameters: Option<String>,
     /// Z parameter (vertical levels)
     pub z: Option<String>,
-    /// Output format (e.g., "geojson", "covjson")
+    /// Output format. Must identify the format actually rendered: build it with
+    /// [`Self::for_output_format`] from the negotiated format, not from the raw `f` parameter
+    /// (which is absent when the client negotiates by `Accept`).
     pub format: Option<String>,
     /// `run` parameter (see [`Self::with_run`]).
     pub run: Option<String>,
@@ -83,6 +86,23 @@ impl LocationCacheKey {
     pub fn with_run(mut self, run: Option<String>, forecast_hour: Option<String>) -> Self {
         self.run = run;
         self.forecast_hour = forecast_hour;
+        self
+    }
+
+    /// Key the entry on the NEGOTIATED output format instead of the raw `f` parameter.
+    ///
+    /// The body and Content-Type of a response depend on the format the handler negotiated
+    /// from `f` *and* the `Accept` header (`content_negotiation::negotiate_format`). The raw
+    /// `f` is absent whenever the client negotiates by `Accept`, so keying on it makes
+    /// `Accept: application/geo+json` and `Accept: application/prs.coverage+json` share one
+    /// entry and serves one client the other's format. Every handler that builds a key must
+    /// call this with the format it will render (and send `Vary: Accept`, since its HTTP
+    /// caching headers have the same problem one layer out).
+    ///
+    /// As a side effect, spellings of one format (`f=covjson`, `f=json`, no `f` with a
+    /// CoverageJSON `Accept`) share an entry, which is correct: they get the same body.
+    pub fn for_output_format(mut self, format: OutputFormat) -> Self {
+        self.format = Some(format.content_type().to_string());
         self
     }
 

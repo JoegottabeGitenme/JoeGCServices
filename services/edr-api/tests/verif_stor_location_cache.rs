@@ -14,9 +14,14 @@ fn accept(value: &'static str) -> HeaderMap {
     h
 }
 
-/// The key `location_query` builds (handlers/locations.rs:345-354): the format
-/// component is the raw `f` query parameter, NOT the negotiated output format.
-fn handler_key(f: Option<&str>) -> LocationCacheKey {
+/// The key `location_query` must build: every request component, with the format component
+/// taken from the NEGOTIATED output format (`LocationCacheKey::for_output_format`).
+///
+/// Before WX-093 the handler passed the raw `f` query parameter as the format (still shown here
+/// as the constructor argument, as handlers/locations.rs does); with no `f=` that is `None` for
+/// every `Accept`, which is the bug. `for_output_format` overrides it.
+fn handler_key(f: Option<&str>, headers: &HeaderMap) -> LocationCacheKey {
+    let negotiated = negotiate_format(headers, f).ok().unwrap();
     LocationCacheKey::new(
         "hrrr-surface",
         "KJFK",
@@ -27,11 +32,12 @@ fn handler_key(f: Option<&str>) -> LocationCacheKey {
         f.map(str::to_string),
     )
     .with_run(None, None)
+    .for_output_format(negotiated)
 }
 
 /// F-STOR-02. Two requests for the same URL that differ only in their `Accept`
-/// header negotiate different output formats (handlers/locations.rs:323) but
-/// share one cache entry, so the second is answered with the first one's body
+/// header negotiate different output formats (handlers/locations.rs:323) and must
+/// not share a cache entry, or the second is answered with the first one's body
 /// and Content-Type (handlers/locations.rs:357-370).
 #[tokio::test]
 async fn a_response_negotiated_by_accept_is_not_served_for_another_accept() {
@@ -49,7 +55,7 @@ async fn a_response_negotiated_by_accept_is_not_served_for_another_accept() {
     // Request A misses, renders GeoJSON and stores it (handlers/locations.rs:776-784).
     cache
         .put(
-            &handler_key(None),
+            &handler_key(None, &geojson_client),
             Bytes::from_static(br#"{"type":"FeatureCollection"}"#),
             fmt_a.content_type().to_string(),
             None,
@@ -57,7 +63,7 @@ async fn a_response_negotiated_by_accept_is_not_served_for_another_accept() {
         .await;
 
     // Request B (CoverageJSON by Accept) checks the cache with the key the handler builds.
-    let hit = cache.get(&handler_key(None)).await;
+    let hit = cache.get(&handler_key(None, &covjson_client)).await;
 
     assert!(
         hit.is_none(),
@@ -66,22 +72,49 @@ async fn a_response_negotiated_by_accept_is_not_served_for_another_accept() {
         fmt_a.content_type(),
         hit.map(|(body, ct)| (String::from_utf8_lossy(&body).to_string(), ct))
     );
+
+    // A client with no Accept at all gets the default (CoverageJSON): not the GeoJSON entry.
+    assert!(cache
+        .get(&handler_key(None, &HeaderMap::new()))
+        .await
+        .is_none());
+    // The same negotiation does hit, whichever way the format was asked for.
+    assert!(cache
+        .get(&handler_key(None, &geojson_client))
+        .await
+        .is_some());
+    assert!(cache
+        .get(&handler_key(Some("geojson"), &HeaderMap::new()))
+        .await
+        .is_some());
+    // `f` wins over Accept in the negotiation, and so in the key.
+    assert!(cache
+        .get(&handler_key(Some("covjson"), &geojson_client))
+        .await
+        .is_none());
 }
 
 /// Verified correct: an explicit `f=` does separate the entries.
 #[tokio::test]
 async fn verified_explicit_f_parameter_separates_entries() {
+    let none = HeaderMap::new();
     let cache = LocationCache::new(1, 300);
     cache
         .put(
-            &handler_key(Some("geojson")),
+            &handler_key(Some("geojson"), &none),
             Bytes::from_static(b"geo"),
             "application/geo+json".to_string(),
             None,
         )
         .await;
-    assert!(cache.get(&handler_key(Some("covjson"))).await.is_none());
-    assert!(cache.get(&handler_key(Some("geojson"))).await.is_some());
+    assert!(cache
+        .get(&handler_key(Some("covjson"), &none))
+        .await
+        .is_none());
+    assert!(cache
+        .get(&handler_key(Some("geojson"), &none))
+        .await
+        .is_some());
 }
 
 /// Verified correct: byte accounting survives replacement and eviction, and the
