@@ -127,23 +127,65 @@ impl ContourConfig {
     }
 }
 
-/// Generate contour levels automatically based on data range and interval
-pub fn generate_contour_levels(min_value: f32, max_value: f32, interval: f32) -> Vec<f32> {
-    if interval <= 0.0 || max_value <= min_value {
+/// Upper bound on the number of contour levels generated from an interval. A map
+/// with more isolines than this is unreadable; the bound mainly stops a huge data
+/// range (or a tiny interval) from generating levels without end.
+pub const MAX_CONTOUR_LEVELS: usize = 2000;
+
+/// Levels `base + k * interval` (k integer) inside `[min_value, max_value]`, ascending.
+///
+/// Levels are computed from an integer index, never by repeated addition: with f32
+/// `level += interval` stops advancing once `level` exceeds 2^24 x interval and the
+/// loop never ends. Returns no levels for a non-finite bound, a non-positive or
+/// non-finite interval, or an inverted range, and at most [`MAX_CONTOUR_LEVELS`]
+/// levels (the lowest ones) otherwise.
+pub fn levels_on_lattice(min_value: f32, max_value: f32, base: f32, interval: f32) -> Vec<f32> {
+    if !min_value.is_finite()
+        || !max_value.is_finite()
+        || !base.is_finite()
+        || !interval.is_finite()
+        || interval <= 0.0
+        || max_value < min_value
+    {
         return vec![];
     }
-
-    // Start from first multiple of interval above min_value
-    let start = (min_value / interval).ceil() * interval;
-    let mut levels = Vec::new();
-
-    let mut level = start;
-    while level <= max_value {
-        levels.push(level);
-        level += interval;
+    let (min, max, base, step) = (
+        min_value as f64,
+        max_value as f64,
+        base as f64,
+        interval as f64,
+    );
+    // small tolerance so that a bound sitting on the lattice is not lost to rounding
+    let eps = 1e-6;
+    let k_first = ((min - base) / step - eps).ceil();
+    let k_last = ((max - base) / step + eps).floor();
+    if k_last < k_first {
+        return vec![];
     }
+    let count = ((k_last - k_first) + 1.0).min(MAX_CONTOUR_LEVELS as f64) as usize;
+    if (k_last - k_first) + 1.0 > MAX_CONTOUR_LEVELS as f64 {
+        tracing::warn!(
+            min_value,
+            max_value,
+            interval,
+            "contour interval yields more than {} levels; keeping the lowest {}",
+            MAX_CONTOUR_LEVELS,
+            MAX_CONTOUR_LEVELS
+        );
+    }
+    (0..count)
+        .map(|i| (base + (k_first + i as f64) * step) as f32)
+        .filter(|l| *l >= min_value && *l <= max_value)
+        .collect()
+}
 
-    levels
+/// Generate contour levels automatically based on data range and interval
+pub fn generate_contour_levels(min_value: f32, max_value: f32, interval: f32) -> Vec<f32> {
+    if max_value <= min_value {
+        return vec![];
+    }
+    // Multiples of the interval, starting from the first one at or above min_value
+    levels_on_lattice(min_value, max_value, 0.0, interval)
 }
 
 /// Marching squares algorithm to generate contour lines
@@ -448,8 +490,15 @@ pub fn render_contours_to_canvas(
 ) -> Vec<u8> {
     use tiny_skia::*;
 
-    // Create pixmap
-    let mut pixmap = Pixmap::new(width as u32, height as u32).expect("Failed to create pixmap");
+    // Create pixmap. `Pixmap::new` is None for a zero (or absurdly large) dimension:
+    // that is an empty / fully transparent image, not a reason to panic in a handler.
+    let Some(mut pixmap) = u32::try_from(width)
+        .ok()
+        .zip(u32::try_from(height).ok())
+        .and_then(|(w, h)| Pixmap::new(w, h))
+    else {
+        return vec![0u8; width.saturating_mul(height).saturating_mul(4)];
+    };
 
     // Fill with transparent
     pixmap.fill(Color::TRANSPARENT);

@@ -492,3 +492,39 @@ fn buffer_pool_never_leaks_a_previous_image() {
         }
     }
 }
+
+/// WX-019: `ContourStyle::generate_levels` must terminate (and stay small) whatever
+/// the data range is. With `level += interval` in f32 the level stops advancing once
+/// it exceeds 2^24 x interval, so a huge maximum never ended the loop.
+#[test]
+fn generate_levels_is_bounded_for_huge_and_non_finite_ranges() {
+    use renderer::style::ContourStyle;
+    let style = |interval: f32| -> ContourStyle {
+        serde_json::from_value(serde_json::json!({
+            "name": "t", "type": "contour",
+            "contour": { "interval": interval, "line_width": 1.0, "line_color": "#000000" }
+        }))
+        .unwrap()
+    };
+    let cap = renderer::contour::MAX_CONTOUR_LEVELS;
+    // 6 dam interval, data max far beyond 2^24 x 6: used to hang
+    let l = style(6.0).generate_levels(480.0, 1.0e12);
+    assert!(!l.is_empty() && l.len() <= cap, "{} levels", l.len());
+    assert_eq!(l[0], 480.0);
+    assert!(style(6.0).generate_levels(0.0, f32::INFINITY).is_empty());
+    assert!(style(6.0)
+        .generate_levels(f32::NEG_INFINITY, 10.0)
+        .is_empty());
+    assert!(style(6.0).generate_levels(f32::NAN, 10.0).is_empty());
+    assert!(style(0.0).generate_levels(0.0, 10.0).is_empty());
+    assert!(style(-1.0).generate_levels(0.0, 10.0).is_empty());
+    // the ordinary case is unchanged: multiples of the interval inside the range
+    assert_eq!(
+        style(4.0).generate_levels(1000.0, 1016.0),
+        vec![1000.0, 1004.0, 1008.0, 1012.0, 1016.0]
+    );
+    assert_eq!(
+        style(0.25).generate_levels(-0.6, 0.6),
+        vec![-0.5, -0.25, 0.0, 0.25, 0.5]
+    );
+}

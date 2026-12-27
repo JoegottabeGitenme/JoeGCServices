@@ -821,27 +821,11 @@ impl ContourStyle {
             let max = self.contour.max_value.unwrap_or(data_max);
             let base = self.contour.base.unwrap_or(0.0);
 
-            // Generate levels in display units (e.g., Celsius) starting from base
-            // This ensures levels align with nice values like 0°C
-            let mut levels = Vec::new();
-
-            // Start from the base and go down to min
-            let mut level = base;
-            while level >= min {
-                if level >= min && level <= max {
-                    levels.push(level);
-                }
-                level -= interval;
-            }
-
-            // Go up from base to max
-            level = base + interval;
-            while level <= max {
-                if level >= min && level <= max {
-                    levels.push(level);
-                }
-                level += interval;
-            }
+            // Generate levels in display units (e.g., Celsius) on the lattice
+            // base + k * interval, so that levels align with nice values like 0°C.
+            // Bounded and index-based: see `contour::levels_on_lattice` (a huge or
+            // non-finite data range, or interval <= 0, used to loop forever here).
+            let mut levels = crate::contour::levels_on_lattice(min, max, base, interval);
 
             // Add special levels that aren't already in the list
             // (e.g., 32°F freezing level when using 10°F intervals)
