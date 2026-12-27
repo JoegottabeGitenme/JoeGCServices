@@ -922,6 +922,19 @@ async fn wmts_get_filtered_capabilities(state: Arc<AppState>, requested: Vec<Str
 // GetTile
 // ============================================================================
 
+/// Style file of the configured layer `model`/`parameter`, or `None` when no
+/// such layer is configured. Never panics: every tile route funnels arbitrary
+/// path segments into this lookup (`/tiles/x_WIND_BARBS/...`).
+fn configured_style_file(
+    configs: &LayerConfigRegistry,
+    model: &str,
+    parameter: &str,
+) -> Option<String> {
+    configs
+        .get_layer_by_param(model, parameter)
+        .map(|layer| configs.get_style_path(layer))
+}
+
 /// `max-age` for a tile whose time the request pinned and that was answered
 /// from the in-memory (L1) cache. Unchanged from before the latest-time rule.
 const TILE_L1_HIT_MAX_AGE_SECS: u32 = 300;
@@ -1196,47 +1209,48 @@ async fn wmts_get_tile(
         );
     }
 
-    // Validate layer exists in configuration
-    {
+    // Validate layer exists in configuration and take its style file from the
+    // same lookup. Composite WIND_BARBS layers are configured like any other
+    // (every model that has them lists `<model>_WIND_BARBS`), so there is no
+    // exemption: `mrms_WIND_BARBS` or `x_WIND_BARBS` is an undefined layer, not
+    // a panic in a later style-file lookup.
+    let style_file = {
         let configs = state.layer_configs.read().await;
-        let layer_config = configs.get_layer_by_param(model, &parameter);
-        if layer_config.is_none() && parameter != "WIND_BARBS" {
+        let Some(style_file) = configured_style_file(&configs, model, &parameter) else {
             return wmts_exception_with_locator(
                 "InvalidParameterValue",
                 &format!("Layer '{}' is not defined", layer),
                 Some("layer"),
                 StatusCode::BAD_REQUEST,
             );
-        }
+        };
 
         // Validate style exists for the layer (skip for wind barbs which only use default)
         if parameter != "WIND_BARBS" {
-            if let Some(lc) = layer_config {
-                // Get valid styles from the layer's style configuration
-                let style_path = configs.get_style_path(lc);
-                let valid_styles = get_valid_styles_from_file(&style_path);
+            // Get valid styles from the layer's style configuration
+            let valid_styles = get_valid_styles_from_file(&style_file);
 
-                // Check if requested style is valid (case-insensitive)
-                let style_lower = style.to_lowercase();
-                let is_valid_style = style_lower == "default"
-                    || valid_styles.iter().any(|s| s.to_lowercase() == style_lower);
+            // Check if requested style is valid (case-insensitive)
+            let style_lower = style.to_lowercase();
+            let is_valid_style = style_lower == "default"
+                || valid_styles.iter().any(|s| s.to_lowercase() == style_lower);
 
-                if !is_valid_style {
-                    return wmts_exception_with_locator(
-                        "InvalidParameterValue",
-                        &format!(
-                            "Style '{}' is not defined for layer '{}'. Valid styles: {}",
-                            style,
-                            layer,
-                            valid_styles.join(", ")
-                        ),
-                        Some("style"),
-                        StatusCode::BAD_REQUEST,
-                    );
-                }
+            if !is_valid_style {
+                return wmts_exception_with_locator(
+                    "InvalidParameterValue",
+                    &format!(
+                        "Style '{}' is not defined for layer '{}'. Valid styles: {}",
+                        style,
+                        layer,
+                        valid_styles.join(", ")
+                    ),
+                    Some("style"),
+                    StatusCode::BAD_REQUEST,
+                );
             }
         }
-    }
+        style_file
+    };
 
     // Check if model requires full grid reads (non-geographic projection)
     let requires_full_grid = state.model_dimensions.requires_full_grid(model);
@@ -1248,12 +1262,8 @@ async fn wmts_get_tile(
 
     // Render the tile
     let result = if parameter == "WIND_BARBS" {
-        // Get wind barbs style file
-        let wind_style_file = state
-            .layer_configs
-            .read()
-            .await
-            .get_style_file_for_parameter(model, "WIND_BARBS");
+        // Wind barbs style file
+        let wind_style_file = style_file;
 
         // Check if model uses speed/direction (WSPD/WDIR) or U/V components (UGRD/VGRD)
         // NDFD uses speed/direction, most other models use U/V components
@@ -1305,11 +1315,6 @@ async fn wmts_get_tile(
                 StatusCode::BAD_REQUEST,
             );
         }
-        let style_file = state
-            .layer_configs
-            .read()
-            .await
-            .get_style_file_for_parameter(model, &parameter);
         crate::rendering::render_isolines_tile_with_level(
             &state.catalog,
             &state.grid_processor_factory,
@@ -1328,11 +1333,6 @@ async fn wmts_get_tile(
         )
         .await
     } else {
-        let style_file = state
-            .layer_configs
-            .read()
-            .await
-            .get_style_file_for_parameter(model, &parameter);
         crate::rendering::render_weather_data(
             &state.catalog,
             &state.metrics,
@@ -1596,11 +1596,15 @@ async fn prefetch_single_tile(state: Arc<AppState>, layer: &str, style: &str, co
         latlon_bbox.max_y as f32,
     ];
 
-    let style_file = state
-        .layer_configs
-        .read()
-        .await
-        .get_style_file_for_parameter(model, &parameter);
+    // A layer that is not configured has no style to render with. Prefetch is
+    // only reached after a successful render of the same layer, so this is a
+    // config reload racing the prefetch; skip the tile rather than panic.
+    let Some(style_file) = ({
+        let configs = state.layer_configs.read().await;
+        configured_style_file(&configs, model, &parameter)
+    }) else {
+        return;
+    };
 
     // Check if model requires full grid reads (non-geographic projection)
     let requires_full_grid = state.model_dimensions.requires_full_grid(model);
@@ -2184,6 +2188,44 @@ mod tests {
     use super::*;
     use crate::tile_version::LatestVersion;
     use wms_common::cache_control::LATEST_MAX_AGE_SECS;
+
+    // ---- Unconfigured layers (WX-051) ----
+
+    /// `<model>_WIND_BARBS` for a model without wind barbs, or for no model at
+    /// all, must resolve to "not configured" (-> InvalidParameterValue), not
+    /// panic. GetTile used to exempt WIND_BARBS from the configured-layer check
+    /// and then call the panicking `get_style_file_for_parameter`.
+    #[test]
+    fn wind_barbs_of_a_model_without_them_is_an_undefined_layer_not_a_panic() {
+        let configs = LayerConfigRegistry::load_from_directory(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../config"
+        ));
+        assert!(configs.has_model("mrms"), "premise: mrms is configured");
+        for (model, parameter) in [
+            ("mrms", "WIND_BARBS"),
+            ("nosuchmodel", "WIND_BARBS"),
+            ("", "WIND_BARBS"),
+            ("gfs", "NOSUCHPARAM"),
+        ] {
+            assert_eq!(
+                configured_style_file(&configs, model, parameter),
+                None,
+                "{model}_{parameter}"
+            );
+        }
+        // Configured wind barb layers resolve like any other layer.
+        for model in ["gfs", "hrrr", "nbm-conus", "gfswave"] {
+            let style = configured_style_file(&configs, model, "WIND_BARBS")
+                .unwrap_or_else(|| panic!("{model}_WIND_BARBS is configured"));
+            assert!(style.ends_with(".json"), "{style}");
+        }
+        // The GetTile source no longer contains the exemption or the
+        // panicking lookup.
+        let source = include_str!("wmts.rs");
+        let needle = ["get_style_file_for", "_parameter("].concat();
+        assert!(!source.contains(&needle));
+    }
 
     // ---- KVP decoding (WX-050) ----
 
