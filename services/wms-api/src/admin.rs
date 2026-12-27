@@ -1225,11 +1225,45 @@ pub struct SyncStatusResponse {
     pub message: String,
 }
 
+/// Sync configuration of the admin endpoints: the environment's limits plus
+/// the models the retention configuration protects (static datasets, models
+/// whose retention config could not be read) - exactly what the ingester's
+/// hourly sync uses. `SyncTask::new_default` has the delete ceiling but no
+/// protected models, so an operator-triggered sync could delete a static
+/// dataset the scheduled one never touches (WX-132).
+pub fn admin_sync_config(config_dir: &str) -> retention::SyncConfig {
+    retention::SyncConfig::from_env()
+        .protecting(&retention::CleanupConfig::from_env_and_configs(config_dir))
+}
+
+fn admin_sync_task(state: &AppState) -> retention::SyncTask {
+    let config_dir = std::env::var("CONFIG_DIR").unwrap_or_else(|_| "/app/config".to_string());
+    retention::SyncTask::new(state.retention_context(), admin_sync_config(&config_dir))
+}
+
+/// What a sync pass refused or skipped, for the operator-facing message.
+fn sync_guard_summary(stats: &retention::SyncStats) -> String {
+    let mut summary = String::new();
+    if stats.protected_skipped > 0 {
+        summary.push_str(&format!(
+            "; {} orphan(s) of protected (static / held) models left alone",
+            stats.protected_skipped
+        ));
+    }
+    if !stats.refusals.is_empty() {
+        summary.push_str(&format!(
+            "; REFUSED TO DELETE: {}",
+            stats.refusals.join(" | ")
+        ));
+    }
+    summary
+}
+
 /// GET /api/admin/sync/status - Preview sync status (dry run)
 pub async fn sync_status_handler(Extension(state): Extension<Arc<AppState>>) -> impl IntoResponse {
     info!("Admin: Getting sync status (dry run)");
 
-    let sync_task = retention::SyncTask::new_default(state.retention_context());
+    let sync_task = admin_sync_task(&state);
 
     match sync_task.dry_run().await {
         Ok(stats) => {
@@ -1284,7 +1318,7 @@ pub struct SyncPreviewResponse {
 pub async fn sync_preview_handler(Extension(state): Extension<Arc<AppState>>) -> impl IntoResponse {
     info!("Admin: Getting sync preview (detailed orphan list)");
 
-    let sync_task = retention::SyncTask::new_default(state.retention_context());
+    let sync_task = admin_sync_task(&state);
 
     match sync_task.preview().await {
         Ok(preview) => Json(SyncPreviewResponse {
@@ -1309,13 +1343,15 @@ pub async fn sync_preview_handler(Extension(state): Extension<Arc<AppState>>) ->
 pub async fn sync_run_handler(Extension(state): Extension<Arc<AppState>>) -> impl IntoResponse {
     info!("Admin: Running sync to clean up orphans");
 
-    let sync_task = retention::SyncTask::new_default(state.retention_context());
+    let sync_task = admin_sync_task(&state);
 
     match sync_task.run().await {
         Ok(stats) => {
             let message = format!(
-                "Sync complete: deleted {} orphan DB records and {} orphan MinIO objects",
-                stats.orphan_db_deleted, stats.orphan_minio_deleted
+                "Sync complete: deleted {} orphan DB records and {} orphan MinIO objects{}",
+                stats.orphan_db_deleted,
+                stats.orphan_minio_deleted,
+                sync_guard_summary(&stats)
             );
 
             Json(SyncStatusResponse {
@@ -1858,6 +1894,46 @@ async fn load_ingestion_config() -> anyhow::Result<serde_json::Value> {
 
 #[cfg(test)]
 mod tests {
+    /// WX-132: the admin sync runs under the retention configuration's
+    /// protections, not the bare defaults.
+    #[test]
+    fn the_admin_sync_protects_what_the_scheduled_sync_protects() {
+        // No retention policy can be read from this directory: the scheduled
+        // sync then deletes nothing, and so must the admin-triggered one.
+        let unknown = super::admin_sync_config("/nonexistent-config-dir-wx132");
+        let bare = retention::SyncConfig::from_env();
+        assert!(bare.hold_all_reason.is_none() && bare.protected_models.is_empty());
+        assert!(
+            unknown.hold_all_reason.is_some(),
+            "no known policy must hold every deletion"
+        );
+
+        // With the repository's configuration it is the scheduled sync's config.
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../config");
+        let expected = retention::SyncConfig::from_env()
+            .protecting(&retention::CleanupConfig::from_env_and_configs(dir));
+        let got = super::admin_sync_config(dir);
+        assert_eq!(got.protected_models, expected.protected_models);
+        assert_eq!(got.hold_all_reason, expected.hold_all_reason);
+
+        // ... and no handler builds the unprotected task any more
+        let source = include_str!("admin.rs");
+        let code = &source[..source.rfind("#[cfg(test)]").unwrap()];
+        assert!(!code.contains("SyncTask::new_default("));
+
+        let stats = retention::SyncStats {
+            protected_skipped: 3,
+            refusals: vec!["bucket side: 90% orphans".to_string()],
+            ..Default::default()
+        };
+        let summary = super::sync_guard_summary(&stats);
+        assert!(summary.contains("3 orphan(s)") && summary.contains("REFUSED TO DELETE"));
+        assert_eq!(
+            super::sync_guard_summary(&retention::SyncStats::default()),
+            ""
+        );
+    }
+
     use super::confined_model_config_path;
     use std::path::{Path, PathBuf};
 
