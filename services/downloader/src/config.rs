@@ -182,8 +182,12 @@ pub struct Dimensions {
 }
 
 /// Schedule configuration for downloads.
+///
+/// Unknown keys are an error (WX-126): `poll_interval_sec: 300`, `cycle_lookbak: 3` or
+/// `delay_hour: 4` used to load without complaint as 3600 s / 0 / 0.
 #[allow(dead_code)]
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ScheduleConfig {
     /// Schedule type: "forecast" (default) or "observation"
     #[serde(rename = "type", default = "default_schedule_type")]
@@ -332,14 +336,27 @@ impl ForecastHoursConfig {
 
 /// Data retention settings.
 #[allow(dead_code)]
-#[derive(Debug, Clone, Deserialize, Default)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct RetentionConfig {
     #[serde(default = "default_retention_hours")]
     pub hours: u32,
 }
 
+/// One default whether `retention:` is omitted or written as `{}` (it used to be 0 for the
+/// former and 168 for the latter, WX-126).
+impl Default for RetentionConfig {
+    fn default() -> Self {
+        Self {
+            hours: default_retention_hours(),
+        }
+    }
+}
+
+/// The retention task's own default for a model without `retention.hours`
+/// (`crates/retention`): data older than this is deleted, so looking further back would
+/// only download what is removed again.
 fn default_retention_hours() -> u32 {
-    168 // 7 days
+    24
 }
 
 /// Parameter configuration (for reference, not used in downloader).
@@ -946,6 +963,26 @@ schedule:
 {schedule_extra}
 "#
         )
+    }
+
+    /// A file that fails to load is logged and SKIPPED by `load_model_configs`, i.e. the model
+    /// silently stops downloading. With unknown schedule keys now rejected and the parameter
+    /// selectors validated at load (WX-126, WX-110), every shipped config must still load.
+    #[test]
+    fn every_shipped_model_config_loads() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/models");
+        let mut loaded = 0;
+        for entry in std::fs::read_dir(dir).unwrap().flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("yaml") {
+                continue;
+            }
+            if let Err(e) = ModelConfig::load(&path) {
+                panic!("{} does not load: {e:#}", path.display());
+            }
+            loaded += 1;
+        }
+        assert!(loaded >= 25, "only {loaded} model configs found");
     }
 
     #[test]

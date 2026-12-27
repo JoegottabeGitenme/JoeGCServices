@@ -667,7 +667,6 @@ fn write_cfg(name: &str, body: &str) -> PathBuf {
 
 /// F-PIPE-08. Misspelt keys are accepted and the default silently applies.
 #[test]
-#[ignore = "F-PIPE-08: fails today - unknown keys are silently ignored"]
 fn verif_a_misspelt_schedule_key_is_rejected() {
     let p = write_cfg(
         "typo.yaml",
@@ -684,7 +683,6 @@ fn verif_a_misspelt_schedule_key_is_rejected() {
 
 /// F-PIPE-08. `retention` omitted gives 0 h, `retention: {}` gives 168 h.
 #[test]
-#[ignore = "F-PIPE-08: fails today - two different defaults for retention.hours"]
 fn verif_retention_default_does_not_depend_on_how_it_is_omitted() {
     let a = ModelConfig::load(&write_cfg(
         "noret.yaml",
