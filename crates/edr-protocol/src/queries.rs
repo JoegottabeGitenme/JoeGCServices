@@ -2244,36 +2244,50 @@ impl ForecastHourQuery {
 impl BboxQuery {
     /// Parse a bbox parameter.
     ///
-    /// Format: `west,south,east,north`
+    /// Format: `west,south,east,north`, or the six-value form
+    /// `west,south,min-z,east,north,max-z` (19-086r6 Requirement A.38
+    /// /req/core/rc-bbox-definition: "four or six numbers"), whose vertical bounds are dropped
+    /// here; use [`BboxQuery::parse_with_z`] to keep them.
     pub fn parse(bbox: &str) -> Result<Self, CoordinateParseError> {
+        Self::parse_with_z(bbox).map(|(bbox, _)| bbox)
+    }
+
+    /// Parse a bbox parameter, returning the vertical bounds `(min, max)` of the six-value
+    /// form as well.
+    ///
+    /// The two longitudes are normalised as a PAIR, so the box keeps its width: `0,..,360,..`
+    /// and anything 360 degrees wide or more is the whole globe (each longitude used to be
+    /// wrapped on its own, which made `0..360` a box of zero width and `-190..190` a 20 degree
+    /// one). A box written the short way round the antimeridian (`170,..,-170,..`) is still
+    /// west > east.
+    pub fn parse_with_z(bbox: &str) -> Result<(Self, Option<(f64, f64)>), CoordinateParseError> {
         let parts: Vec<&str> = bbox.split(',').collect();
-        if parts.len() != 4 {
+        if parts.len() != 4 && parts.len() != 6 {
             return Err(CoordinateParseError::InvalidWkt(format!(
-                "Expected 4 values for bbox, got {}",
+                "Expected 4 or 6 values for bbox, got {}",
                 parts.len()
             )));
         }
+        let numbers = parts
+            .iter()
+            .map(|part| parse_finite(part))
+            .collect::<Result<Vec<f64>, _>>()?;
+        let (raw_west, south, raw_east, north, z) = if numbers.len() == 4 {
+            (numbers[0], numbers[1], numbers[2], numbers[3], None)
+        } else {
+            let (z1, z2) = (numbers[2], numbers[5]);
+            (
+                numbers[0],
+                numbers[1],
+                numbers[3],
+                numbers[4],
+                Some((z1.min(z2), z1.max(z2))),
+            )
+        };
 
-        let west: f64 = parts[0]
-            .trim()
-            .parse()
-            .map_err(|_| CoordinateParseError::InvalidCoordinate(parts[0].to_string()))?;
-        let south: f64 = parts[1]
-            .trim()
-            .parse()
-            .map_err(|_| CoordinateParseError::InvalidCoordinate(parts[1].to_string()))?;
-        let east: f64 = parts[2]
-            .trim()
-            .parse()
-            .map_err(|_| CoordinateParseError::InvalidCoordinate(parts[2].to_string()))?;
-        let north: f64 = parts[3]
-            .trim()
-            .parse()
-            .map_err(|_| CoordinateParseError::InvalidCoordinate(parts[3].to_string()))?;
-
-        // Validate and normalize coordinates
-        let (west, south) = PositionQuery::validate_and_normalize_coordinates(west, south)?;
-        let (east, north) = PositionQuery::validate_and_normalize_coordinates(east, north)?;
+        // Validate the latitudes (and that everything is a number)
+        PositionQuery::validate_and_normalize_coordinates(raw_west, south)?;
+        PositionQuery::validate_and_normalize_coordinates(raw_east, north)?;
 
         if south > north {
             return Err(CoordinateParseError::OutOfRange(
@@ -2281,13 +2295,33 @@ impl BboxQuery {
             ));
         }
 
-        // Note: west > east is valid and indicates antimeridian crossing
-        Ok(BboxQuery {
-            west,
-            south,
-            east,
-            north,
-        })
+        let (west, east) = if raw_east >= raw_west {
+            let width = raw_east - raw_west;
+            if width >= 360.0 {
+                (-180.0, 180.0)
+            } else {
+                let west = PositionQuery::normalize_longitude(raw_west);
+                let east = west + width;
+                // Note: west > east is valid and indicates antimeridian crossing
+                (west, if east > 180.0 { east - 360.0 } else { east })
+            }
+        } else {
+            // written the short way round the antimeridian
+            (
+                PositionQuery::normalize_longitude(raw_west),
+                PositionQuery::normalize_longitude(raw_east),
+            )
+        };
+
+        Ok((
+            BboxQuery {
+                west,
+                south,
+                east,
+                north,
+            },
+            z,
+        ))
     }
 
     /// Calculate the area of the bbox in square degrees.

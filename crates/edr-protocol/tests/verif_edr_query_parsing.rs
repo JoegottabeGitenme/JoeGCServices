@@ -638,3 +638,46 @@ fn f_edr_04_accepted_forms_come_out_as_rfc3339() {
         assert!(DateTimeQuery::parse(bad).is_err(), "{bad:?}");
     }
 }
+
+/// WX-072: the pair of longitudes keeps its width whatever convention it is written in, and
+/// the six-value form yields its vertical range.
+#[test]
+fn f_edr_10_bbox_longitudes_are_normalised_as_a_pair() {
+    let b = |s: &str| {
+        let b = BboxQuery::parse(s).unwrap_or_else(|e| panic!("{s}: {e:?}"));
+        (b.west, b.east)
+    };
+    assert_eq!(b("-100,35,-95,40"), (-100.0, -95.0));
+    // 0..360 notation, not crossing 180: the same box
+    assert_eq!(b("260,35,265,40"), (-100.0, -95.0));
+    // 0..360 notation across 180: west > east, 20 degrees wide
+    assert_eq!(b("170,-10,190,10"), (170.0, -170.0));
+    assert_eq!(
+        BboxQuery::parse("170,-10,190,10")
+            .unwrap()
+            .area_sq_degrees(),
+        400.0
+    );
+    // written the short way round: unchanged
+    assert_eq!(b("170,-10,-170,10"), (170.0, -170.0));
+    // the whole globe, however it is written
+    for globe in [
+        "0,-10,360,10",
+        "-180,-10,180,10",
+        "-190,-10,190,10",
+        "-360,-10,360,10",
+    ] {
+        assert_eq!(b(globe), (-180.0, 180.0), "{globe}");
+    }
+    // six values: west,south,min-z,east,north,max-z (z in either order)
+    let (bbox, z) = BboxQuery::parse_with_z("-100,35,850,-95,40,500").unwrap();
+    assert_eq!(
+        (bbox.west, bbox.south, bbox.east, bbox.north),
+        (-100.0, 35.0, -95.0, 40.0)
+    );
+    assert_eq!(z, Some((500.0, 850.0)));
+    assert_eq!(BboxQuery::parse_with_z("-100,35,-95,40").unwrap().1, None);
+    for bad in ["1,2,3,4,5", "1,2,3,4,5,6,7", "0,0,inf,1,1,2", "0,5,0,1,1,2"] {
+        assert!(BboxQuery::parse_with_z(bad).is_err(), "{bad:?}");
+    }
+}

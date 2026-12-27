@@ -239,8 +239,8 @@ async fn cube_query(
         }
     };
 
-    // Parse bbox
-    let bbox = match BboxQuery::parse(bbox_str) {
+    // Parse bbox (four values, or six with a vertical range: A.38 rc-bbox-definition)
+    let (bbox, bbox_z) = match BboxQuery::parse_with_z(bbox_str) {
         Ok(b) => b,
         Err(e) => {
             return error_response(
@@ -250,9 +250,12 @@ async fn cube_query(
         }
     };
 
-    // Check for required z parameter (OGC EDR Requirement A.28.G/H)
-    let z_str = match &params.z {
-        Some(z) if !z.trim().is_empty() => z.as_str(),
+    // Check for required z parameter (OGC EDR Requirement A.28.G/H). The vertical bounds of a
+    // six-value bbox are a z range when `z` itself is not given.
+    let bbox_z_range = bbox_z.map(|(min, max)| format!("{}/{}", min, max));
+    let z_str = match (&params.z, &bbox_z_range) {
+        (Some(z), _) if !z.trim().is_empty() => z.as_str(),
+        (_, Some(range)) => range.as_str(),
         _ => {
             return error_response(
                 StatusCode::BAD_REQUEST,
@@ -448,8 +451,14 @@ async fn cube_query(
     let max_grid_cells = 10000_usize;
     let (res_x, res_y) = calculate_resolution(&params, &bbox, max_grid_cells);
 
-    // Build grid bounding box
-    let grid_bbox = BoundingBox::new(bbox.west, bbox.south, bbox.east, bbox.north);
+    // Build grid bounding box. A box across the antimeridian is west > east; the grid readers
+    // take it in extended notation (east beyond 180), not inverted.
+    let grid_east = if bbox.west > bbox.east {
+        bbox.east + 360.0
+    } else {
+        bbox.east
+    };
+    let grid_bbox = BoundingBox::new(bbox.west, bbox.south, grid_east, bbox.north);
 
     // Determine vertical CRS type based on collection
     let level_type = &collection_def.level_filter.level_type;
