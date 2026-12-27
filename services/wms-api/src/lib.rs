@@ -14,6 +14,7 @@ pub mod metrics;
 pub mod model_config;
 pub mod public_url;
 pub mod rendering;
+pub mod routes;
 pub mod startup_validation;
 pub mod state;
 pub mod tile_version;

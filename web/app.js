@@ -11,6 +11,10 @@
 // - Otherwise (production/K8s) -> use relative URLs (same origin)
 const IS_LOCAL_DEV = window.location.port === '8000';
 const API_BASE = IS_LOCAL_DEV ? 'http://localhost:8080' : '';
+// Operator routes (/api/admin/*) are served by the wms-api admin listener (ADMIN_BIND_ADDR), not the
+// public port. Deployed: same origin, the proxy routes /api/admin/ to it. Local dev: publish the admin
+// port on localhost:8090 and set ADMIN_CORS_ORIGINS=http://localhost:8000 on wms-api.
+const ADMIN_BASE = IS_LOCAL_DEV ? 'http://localhost:8090' : '';
 const EDR_URL = IS_LOCAL_DEV ? 'http://localhost:8083/edr' : '/edr';
 
 let map;
@@ -1179,7 +1183,7 @@ const SERVICE_CHECKS = {
     edr: { url: EDR_URL },
     // wms-api proxies the ingester's /status and answers 200 with an "error" field when it is unreachable
     ingester: {
-        url: `${API_BASE}/api/admin/ingestion/active`,
+        url: `${ADMIN_BASE}/api/admin/ingestion/active`,
         isOnline: async response => !(await response.json()).error
     }
 };
@@ -2298,7 +2302,7 @@ function toggleDataSection(sectionId) {
 
 async function fetchDatabaseTree() {
     try {
-        const response = await fetch(`${API_BASE}/api/admin/database/details`);
+        const response = await fetch(`${ADMIN_BASE}/api/admin/database/details`);
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
         
         const data = await response.json();
@@ -2412,7 +2416,7 @@ async function toggleDbParamNode(nodeId, modelName, paramName) {
         // Fetch datasets if not already loaded
         if (childrenEl && childrenEl.querySelector('.tree-loading')) {
             try {
-                const response = await fetch(`${API_BASE}/api/admin/database/datasets/${modelName}/${paramName}`);
+                const response = await fetch(`${ADMIN_BASE}/api/admin/database/datasets/${modelName}/${paramName}`);
                 if (!response.ok) throw new Error(`HTTP ${response.status}`);
                 
                 const datasets = await response.json();
