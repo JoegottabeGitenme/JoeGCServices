@@ -413,79 +413,71 @@ pub fn expand_interval_with_step(
 
 /// Parse an ISO 8601 duration string into a chrono::Duration.
 ///
-/// Supports formats like:
+/// Supports the fixed-length designators, each at most once and in this order:
+/// `P[nW][nD][T[nH][nM][nS]]`, with unsigned integer values. For example:
 /// - PT10M (10 minutes)
-/// - PT30M (30 minutes)
-/// - PT1H (1 hour)
 /// - PT1H30M (1 hour 30 minutes)
-/// - P1D (1 day)
-/// - P1DT12H (1 day 12 hours)
+/// - P1D (1 day), P1DT12H (1 day 12 hours)
+/// - P1W (7 days), P1W2D (9 days)
 ///
 /// # Returns
-/// Returns `Some(Duration)` if parsing succeeds, `None` otherwise.
+/// `Some(duration)` only if the WHOLE string is a duration of that form and its total is
+/// greater than zero. `None` for anything else, in particular:
+/// - calendar units (`P1M`, `P1Y`): their length is not fixed, so they are refused rather
+///   than read as zero;
+/// - unknown designators, stray characters, repeated or misordered components (`PT5X`,
+///   `Pgarbage`, `PT1M1H`);
+/// - no component at all (`P`, `PT`, `P1DT`), signs or fractions (`PT-10M`, `PT+5M`, `PT0.5S`);
+/// - a zero total (`PT0S`): a step or window of no length is not a usable duration;
+/// - totals that overflow (`PT9999999999999999S`, `P999999999999999D`).
 pub fn parse_iso8601_duration(duration_str: &str) -> Option<Duration> {
-    let s = duration_str.trim();
+    let s = duration_str.trim().strip_prefix('P')?;
 
-    if !s.starts_with('P') {
-        return None;
-    }
-
-    let s = &s[1..]; // Remove 'P' prefix
-
-    let (date_part, time_part) = if let Some(t_pos) = s.find('T') {
-        (&s[..t_pos], Some(&s[t_pos + 1..]))
-    } else {
-        (s, None)
+    let (date_part, time_part) = match s.split_once('T') {
+        Some((date, time)) => (date, Some(time)),
+        None => (s, None),
     };
 
     let mut total_seconds = 0i64;
+    let mut components = 0usize;
 
-    // Parse date part (days)
-    if !date_part.is_empty() {
-        if let Some(d_pos) = date_part.find('D') {
-            if let Ok(days) = date_part[..d_pos].parse::<i64>() {
-                total_seconds += days * 86400; // 24 * 60 * 60
-            } else {
-                return None;
+    // Reads `<digits><designator>` items from `part`; designators must appear in the order
+    // given, each at most once, and nothing else may be present.
+    let mut read_part = |part: &str, designators: &[(char, i64)]| -> Option<()> {
+        let mut rest = part;
+        let mut next_allowed = 0usize;
+        while !rest.is_empty() {
+            let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+            if digits == 0 {
+                return None; // sign, fraction, letter without a number, ...
             }
+            let value: i64 = rest[..digits].parse().ok()?; // None on overflow
+            let designator = rest[digits..].chars().next()?;
+            let position = designators[next_allowed..]
+                .iter()
+                .position(|(d, _)| *d == designator)?;
+            let seconds_per_unit = designators[next_allowed + position].1;
+            total_seconds = total_seconds.checked_add(value.checked_mul(seconds_per_unit)?)?;
+            components += 1;
+            next_allowed += position + 1;
+            rest = &rest[digits + designator.len_utf8()..];
         }
+        Some(())
+    };
+
+    read_part(date_part, &[('W', 604_800), ('D', 86_400)])?;
+    if let Some(time_part) = time_part {
+        if time_part.is_empty() {
+            return None; // "PT", "P1DT"
+        }
+        read_part(time_part, &[('H', 3_600), ('M', 60), ('S', 1)])?;
     }
 
-    // Parse time part (hours, minutes, seconds)
-    if let Some(time_str) = time_part {
-        let mut remainder = time_str;
-
-        // Hours
-        if let Some(h_pos) = remainder.find('H') {
-            if let Ok(hours) = remainder[..h_pos].parse::<i64>() {
-                total_seconds += hours * 3600;
-                remainder = &remainder[h_pos + 1..];
-            } else {
-                return None;
-            }
-        }
-
-        // Minutes
-        if let Some(m_pos) = remainder.find('M') {
-            if let Ok(minutes) = remainder[..m_pos].parse::<i64>() {
-                total_seconds += minutes * 60;
-                remainder = &remainder[m_pos + 1..];
-            } else {
-                return None;
-            }
-        }
-
-        // Seconds
-        if let Some(s_pos) = remainder.find('S') {
-            if let Ok(seconds) = remainder[..s_pos].parse::<i64>() {
-                total_seconds += seconds;
-            } else {
-                return None;
-            }
-        }
+    if components == 0 || total_seconds <= 0 {
+        return None;
     }
-
-    Some(Duration::seconds(total_seconds))
+    // `Duration::seconds` panics beyond i64::MAX milliseconds
+    Duration::try_seconds(total_seconds)
 }
 
 #[cfg(test)]
@@ -808,10 +800,79 @@ mod tests {
     fn test_parse_iso8601_duration_invalid_formats() {
         // Missing P prefix
         assert_eq!(parse_iso8601_duration("T10M"), None);
-        // Empty after P
-        assert_eq!(parse_iso8601_duration("PT"), Some(Duration::seconds(0)));
         // Non-numeric values
         assert_eq!(parse_iso8601_duration("PTxM"), None);
+        // Nothing after P / T used to parse as a zero duration (and a zero step silently
+        // answered with one instant); so did every unit the parser does not know
+        for s in [
+            "",
+            "P",
+            "PT",
+            "P1DT",
+            "P1M",
+            "P1Y",
+            "P1Y2M",
+            "PT5X",
+            "Pgarbage",
+            "P1",
+            "PT1",
+            "1H",
+            "PT1H garbage",
+            "PT1HH",
+            "PT1M1H",
+            "PT1S1M",
+            "P1D1W",
+            "P1H",
+            "PT1D",
+            "PTT1H",
+            "PT1H1H",
+            "PT-10M",
+            "PT+10M",
+            "P-1D",
+            "PT0.5S",
+            "PT1.5H",
+            "PT 1H",
+            "pt1h",
+            "PT1h",
+        ] {
+            assert_eq!(parse_iso8601_duration(s), None, "{s:?}");
+        }
+        // A zero total is not a usable step or window
+        for s in ["PT0S", "PT0M", "P0D", "P0DT0H0M0S", "P0W"] {
+            assert_eq!(parse_iso8601_duration(s), None, "{s:?}");
+        }
+    }
+
+    #[test]
+    fn test_parse_iso8601_duration_weeks() {
+        assert_eq!(parse_iso8601_duration("P1W"), Some(Duration::days(7)));
+        assert_eq!(
+            parse_iso8601_duration("P2W3DT4H"),
+            Some(Duration::hours(17 * 24 + 4))
+        );
+    }
+
+    /// F-PANIC-03: each of these used to panic (debug: multiplication overflow; any build:
+    /// `Duration::seconds` out of bounds) on a value taken straight from the query string.
+    #[test]
+    fn test_parse_iso8601_duration_overflow_is_none_not_a_panic() {
+        for s in [
+            "PT9999999999999999S",
+            "PT9223372036854775807S",
+            "PT99999999999999999999999999S",
+            "P999999999999999D",
+            "P9223372036854775807W",
+            "PT9223372036854775807H",
+            "PT9223372036854775807M",
+            "P106751991167DT9223372036854775807S",
+        ] {
+            assert_eq!(parse_iso8601_duration(s), None, "{s:?}");
+        }
+        // the largest whole number of days chrono can hold still parses
+        assert_eq!(
+            parse_iso8601_duration("P106751991167D"),
+            Some(Duration::days(106_751_991_167))
+        );
     }
 
     #[test]
