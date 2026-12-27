@@ -10,6 +10,7 @@ use axum::{routing::get, Extension, Router};
 use clap::Parser;
 use metrics_exporter_prometheus::PrometheusBuilder;
 use tower_http::{
+    catch_panic::CatchPanicLayer,
     compression::CompressionLayer,
     cors::{Any, CorsLayer},
     trace::TraceLayer,
@@ -314,6 +315,13 @@ async fn run_server(args: Args) {
             "/edr/catalog-check",
             get(handlers::catalog_check::catalog_check_handler),
         )
+        // Every error is a JSON exception with `code` and `description`: extractor rejections
+        // (text/plain), unknown routes and wrong methods (empty) included (WX-081) ...
+        .layer(axum::middleware::map_response(
+            edr_api::error_json::json_errors,
+        ))
+        // ... and a handler that panics is a JSON 500, not a dropped connection (WX-082).
+        .layer(CatchPanicLayer::custom(edr_api::error_json::panic_response))
         // Middleware
         .layer(Extension(state))
         .layer(Extension(prometheus_handle))

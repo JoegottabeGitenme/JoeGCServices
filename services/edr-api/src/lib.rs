@@ -8,6 +8,7 @@ pub mod availability;
 pub mod cache_policy;
 pub mod config;
 pub mod content_negotiation;
+pub mod error_json;
 pub mod freshness;
 pub mod handlers;
 pub mod limits;

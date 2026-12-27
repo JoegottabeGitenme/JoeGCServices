@@ -108,8 +108,24 @@ impl ConformanceClasses {
 }
 
 /// Exception response for errors.
+///
+/// Two shapes in one body, so that no client of either breaks:
+/// - the OGC API - EDR exception schema (19-086r6 clause 9.9.3, `exception.yaml`): `code`
+///   (required) and `description`;
+/// - the RFC 7807 members this API has always sent: `type`, `title`, `status`, `detail`.
+///
+/// `description` repeats `detail`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ExceptionResponse {
+    /// EDR exception code: a short name for the kind of error (`InvalidParameterValue`,
+    /// `NotFound`, ...). See [`ExceptionResponse::code_for_status`].
+    #[serde(default)]
+    pub code: String,
+
+    /// EDR exception description: the human-readable message (the same text as `detail`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+
     /// Exception type identifier.
     #[serde(rename = "type")]
     pub type_: String,
@@ -134,13 +150,59 @@ pub struct ExceptionResponse {
 impl ExceptionResponse {
     /// Create a new exception response.
     pub fn new(type_: impl Into<String>, status: u16, detail: impl Into<String>) -> Self {
+        let detail = detail.into();
         Self {
+            code: Self::code_for_status(status).to_string(),
+            description: Some(detail.clone()),
             type_: type_.into(),
             title: None,
             status: Some(status),
-            detail: Some(detail.into()),
+            detail: Some(detail),
             instance: None,
         }
+    }
+
+    /// The EDR exception `code` of an HTTP status.
+    pub fn code_for_status(status: u16) -> &'static str {
+        match status {
+            400 | 422 => "InvalidParameterValue",
+            401 => "Unauthorized",
+            403 => "Forbidden",
+            404 => "NotFound",
+            405 => "MethodNotAllowed",
+            406 => "NotAcceptable",
+            408 => "RequestTimeout",
+            413 => "ResponseTooLarge",
+            414 => "UriTooLong",
+            415 => "UnsupportedMediaType",
+            429 => "TooManyRequests",
+            501 => "NotImplemented",
+            503 => "ServiceUnavailable",
+            504 => "GatewayTimeout",
+            400..=499 => "ClientError",
+            _ => "ServerError",
+        }
+    }
+
+    /// The exception for an HTTP error status that has no constructor of its own (what an
+    /// extractor rejection, an unknown route or a panic is turned into).
+    pub fn for_status(status: u16, detail: impl Into<String>) -> Self {
+        let (kind, title) = match status {
+            400 | 422 => ("invalid-parameter-value", "Bad Request"),
+            404 => ("not-found", "Not Found"),
+            405 => ("method-not-allowed", "Method Not Allowed"),
+            406 => ("not-acceptable", "Not Acceptable"),
+            413 => ("response-too-large", "Payload Too Large"),
+            503 => ("server-error", "Service Unavailable"),
+            400..=499 => ("client-error", "Client Error"),
+            _ => ("server-error", "Internal Server Error"),
+        };
+        Self::new(
+            format!("http://www.opengis.net/def/exceptions/ogcapi-edr-1/1.0/{kind}"),
+            status,
+            detail,
+        )
+        .with_title(title)
     }
 
     /// Set the title.
@@ -209,6 +271,46 @@ impl ExceptionResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ---- WX-081 ----
+
+    #[test]
+    fn an_exception_has_the_edr_members_alongside_the_rfc_7807_ones() {
+        let v = serde_json::to_value(ExceptionResponse::bad_request("bad coords")).unwrap();
+        assert_eq!(v["code"], "InvalidParameterValue");
+        assert_eq!(v["description"], "bad coords");
+        // nothing a client already reads has moved
+        assert_eq!(v["detail"], "bad coords");
+        assert_eq!(v["status"], 400);
+        assert_eq!(v["title"], "Bad Request");
+        assert!(v["type"]
+            .as_str()
+            .unwrap()
+            .ends_with("/invalid-parameter-value"));
+
+        for (exception, code) in [
+            (ExceptionResponse::not_found("x"), "NotFound"),
+            (
+                ExceptionResponse::payload_too_large("x"),
+                "ResponseTooLarge",
+            ),
+            (ExceptionResponse::internal_error("x"), "ServerError"),
+            (
+                ExceptionResponse::service_unavailable("x"),
+                "ServiceUnavailable",
+            ),
+            (ExceptionResponse::for_status(405, "x"), "MethodNotAllowed"),
+            (ExceptionResponse::for_status(418, "x"), "ClientError"),
+            (ExceptionResponse::for_status(502, "x"), "ServerError"),
+        ] {
+            assert_eq!(exception.code, code);
+            assert_eq!(exception.description.as_deref(), Some("x"));
+        }
+        // a body written before `code` existed still deserialises
+        let old: ExceptionResponse =
+            serde_json::from_str(r#"{"type":"t","status":400,"detail":"d"}"#).unwrap();
+        assert_eq!(old.code, "");
+    }
 
     #[test]
     fn test_landing_page() {
