@@ -64,6 +64,9 @@ pub struct ObsRadiusQueryParams {
     pub coords: String,
     /// Search radius (with units, e.g., "100km" or "50mi").
     pub within: Option<String>,
+    /// Unit of a bare `within` number: km (default), mi, m, nm.
+    #[serde(rename = "within-units")]
+    pub within_units: Option<String>,
     /// Datetime instant or interval.
     pub datetime: Option<String>,
     /// Parameter name(s) to retrieve.
@@ -522,7 +525,7 @@ pub async fn obs_radius_query_handler(
     };
 
     // Parse radius (default 100km)
-    let radius_m = match parse_radius(&params.within) {
+    let radius_m = match parse_radius(&params.within, params.within_units.as_deref()) {
         Ok(r) => r,
         Err(e) => {
             return error_response(StatusCode::BAD_REQUEST, ExceptionResponse::bad_request(e));
@@ -1007,8 +1010,13 @@ fn parse_point_wkt(coords: &str) -> Result<(f64, f64), String> {
     Err("Invalid coordinates format. Use POINT(lon lat) or lon,lat".to_string())
 }
 
-/// Parse a radius string like "100km" or "50mi".
-fn parse_radius(within: &Option<String>) -> Result<f64, String> {
+/// Parse a search radius into metres.
+///
+/// `within` is a number, optionally with its unit attached ("100km", "50mi", "5000m",
+/// "30nm"); a bare number is in `within-units` (km, mi, m, nm), kilometres when that is absent.
+/// `within-units` used to be dropped on the way here, so `within=5000&within-units=m` searched
+/// 5000 km. An unknown unit is an error, not kilometres.
+pub(crate) fn parse_radius(within: &Option<String>, units: Option<&str>) -> Result<f64, String> {
     let default_radius_m = 100_000.0; // 100 km default
 
     let Some(within) = within else {
@@ -1016,35 +1024,33 @@ fn parse_radius(within: &Option<String>) -> Result<f64, String> {
     };
 
     let within = within.trim().to_lowercase();
+    let units = units.map(|u| u.trim().to_lowercase());
 
-    if within.ends_with("km") {
-        let num: f64 = within
-            .trim_end_matches("km")
-            .trim()
-            .parse()
-            .map_err(|_| "Invalid radius value".to_string())?;
-        Ok(num * 1000.0)
-    } else if within.ends_with("mi") {
-        let num: f64 = within
-            .trim_end_matches("mi")
-            .trim()
-            .parse()
-            .map_err(|_| "Invalid radius value".to_string())?;
-        Ok(num * 1609.34)
-    } else if within.ends_with("m") {
-        let num: f64 = within
-            .trim_end_matches("m")
-            .trim()
-            .parse()
-            .map_err(|_| "Invalid radius value".to_string())?;
-        Ok(num)
-    } else {
-        // Assume km if no unit
-        let num: f64 = within
-            .parse()
-            .map_err(|_| "Invalid radius value".to_string())?;
-        Ok(num * 1000.0)
+    // a unit attached to the number wins; "km" and "nm" before "m"
+    let (number, unit) = ["km", "nm", "mi", "m"]
+        .iter()
+        .find_map(|suffix| within.strip_suffix(suffix).map(|n| (n.trim(), *suffix)))
+        .unwrap_or((within.as_str(), units.as_deref().unwrap_or("km")));
+
+    let metres_per_unit = match unit {
+        "km" => 1000.0,
+        "mi" => 1609.34,
+        "nm" => 1852.0,
+        "m" => 1.0,
+        other => {
+            return Err(format!(
+                "Unknown within-units '{}'. Use km, mi, m or nm",
+                other
+            ));
+        }
+    };
+    let number: f64 = number
+        .parse()
+        .map_err(|_| "Invalid radius value".to_string())?;
+    if !number.is_finite() || number <= 0.0 {
+        return Err("The radius must be a positive number".to_string());
     }
+    Ok(number * metres_per_unit)
 }
 
 /// Parse a bbox from coords parameter.
@@ -1142,14 +1148,34 @@ mod tests {
 
     #[test]
     fn test_parse_radius() {
-        assert_eq!(parse_radius(&Some("100km".to_string())).unwrap(), 100_000.0);
-        assert_eq!(
-            parse_radius(&Some("50mi".to_string())).unwrap(),
-            50.0 * 1609.34
-        );
-        assert_eq!(parse_radius(&Some("5000m".to_string())).unwrap(), 5000.0);
-        assert_eq!(parse_radius(&Some("100".to_string())).unwrap(), 100_000.0);
-        assert_eq!(parse_radius(&None).unwrap(), 100_000.0);
+        let r = |within: &str, units: Option<&str>| parse_radius(&Some(within.to_string()), units);
+        assert_eq!(r("100km", None).unwrap(), 100_000.0);
+        assert_eq!(r("50mi", None).unwrap(), 50.0 * 1609.34);
+        assert_eq!(r("5000m", None).unwrap(), 5000.0);
+        assert_eq!(r("100", None).unwrap(), 100_000.0);
+        assert_eq!(parse_radius(&None, None).unwrap(), 100_000.0);
+        assert_eq!(parse_radius(&None, Some("m")).unwrap(), 100_000.0);
+    }
+
+    // ---- WX-077 ----
+
+    #[test]
+    fn within_units_gives_the_unit_of_a_bare_number() {
+        let r = |within: &str, units: Option<&str>| parse_radius(&Some(within.to_string()), units);
+        // was 5000 km
+        assert_eq!(r("5000", Some("m")).unwrap(), 5000.0);
+        assert_eq!(r("50", Some("mi")).unwrap(), 50.0 * 1609.34);
+        assert_eq!(r("30", Some("nm")).unwrap(), 30.0 * 1852.0);
+        assert_eq!(r("30", Some(" KM ")).unwrap(), 30_000.0);
+        assert_eq!(r("30nm", None).unwrap(), 30.0 * 1852.0);
+        // a unit attached to the number wins over within-units
+        assert_eq!(r("10km", Some("m")).unwrap(), 10_000.0);
+        assert!(r("10", Some("furlongs"))
+            .unwrap_err()
+            .contains("within-units"));
+        for bad in ["abc", "-5", "0", "nan", "inf"] {
+            assert!(r(bad, None).is_err(), "{bad}");
+        }
     }
 
     #[test]

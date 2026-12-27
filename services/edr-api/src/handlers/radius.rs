@@ -176,6 +176,7 @@ fn obs_radius_params(p: &RadiusQueryParams) -> ObsRadiusQueryParams {
     ObsRadiusQueryParams {
         coords: p.coords.clone().unwrap_or_default(),
         within: p.within.clone(),
+        within_units: p.within_units.clone(),
         datetime: p.datetime.clone(),
         parameter_name: p.parameter_name.clone(),
         f: p.f.clone(),
