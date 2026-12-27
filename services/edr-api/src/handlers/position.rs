@@ -31,8 +31,8 @@ use crate::metrics::{
 };
 use crate::state::AppState;
 use crate::temporal_interpolation::{
-    calculate_weight, expand_interval_bounded, find_bracketing_times, linear_interpolate_f32,
-    parse_iso8601_duration,
+    calculate_weight, expand_interval_bounded, find_bracketing_times,
+    interpolate_parameter_in_time, parse_iso8601_duration,
 };
 use crate::validation::validate_z_against_vertical_extent;
 
@@ -1382,13 +1382,10 @@ async fn position_query(
                             result
                         };
 
-                        // Perform linear interpolation
-                        match (before_val, after_val) {
-                            (Some(b), Some(a)) => Some(linear_interpolate_f32(b, a, *weight)),
-                            (Some(b), None) => Some(b), // Fall back to before value
-                            (None, Some(a)) => Some(a), // Fall back to after value
-                            (None, None) => None,       // No data available
-                        }
+                        // Interpolate between the two steps the way this parameter allows:
+                        // directions as unit vectors, category codes and period quantities
+                        // not blended, the rest linearly; a missing step gives null (WX-089).
+                        interpolate_parameter_in_time(param_name, before_val, after_val, *weight)
                     }
                 };
 
