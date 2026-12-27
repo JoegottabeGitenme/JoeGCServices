@@ -714,15 +714,29 @@ pub fn parse_product_definition_at(
     // Byte 23: Scale factor of first fixed surface
     // Byte 24-27: Scaled value of first fixed surface (4 bytes)
     let lead_minutes = if section_data.len() >= 22 {
-        lead_minutes(
-            section_data[17],
-            u32::from_be_bytes([
-                section_data[18],
-                section_data[19],
-                section_data[20],
-                section_data[21],
-            ]),
-        )
+        let unit = section_data[17];
+        let value = u32::from_be_bytes([
+            section_data[18],
+            section_data[19],
+            section_data[20],
+            section_data[21],
+        ]);
+        match lead_minutes_from(unit, value, reference) {
+            Some(minutes) => minutes,
+            // A lead time in a unit that cannot be turned into minutes (missing, reserved,
+            // or a calendar unit without a reference time) used to be read as hours. Zero
+            // is zero in any unit; anything else is an error, not a wrong valid time.
+            None if value == 0 => 0,
+            None => {
+                return Err(Grib2Error::InvalidSection {
+                    section: 4,
+                    reason: format!(
+                        "Forecast time {value} in unit {unit} (Code Table 4.4) cannot be \
+                         converted to minutes"
+                    ),
+                })
+            }
+        }
     } else {
         0
     };
@@ -917,10 +931,39 @@ fn time_unit_minutes(unit: u8) -> Option<u32> {
     }
 }
 
+/// A forecast time of `value` units of `unit` (Code Table 4.4) in minutes after `reference`.
+///
+/// Fixed-length units (minute, hour, day, 3/6/12 hours, second) need no reference time.
+/// Calendar units (month 3, year 4, decade 5, normal 6, century 7) are added to the
+/// reference time on the calendar, as wgrib2 does: 1 month after 25 October is 25 November,
+/// 31 days later. `None` for those without a reference time, for an unknown unit, and when
+/// the result does not fit.
+pub fn lead_minutes_from(unit: u8, value: u32, reference: Option<DateTime<Utc>>) -> Option<u32> {
+    if unit == 13 {
+        return Some(value / 60);
+    }
+    if let Some(per_unit) = time_unit_minutes(unit) {
+        return value.checked_mul(per_unit);
+    }
+    let months_per_unit: u32 = match unit {
+        3 => 1,
+        4 => 12,
+        5 => 120,
+        6 => 360,
+        7 => 1200,
+        _ => return None,
+    };
+    let reference = reference?;
+    let valid =
+        reference.checked_add_months(chrono::Months::new(value.checked_mul(months_per_unit)?))?;
+    u32::try_from((valid - reference).num_minutes()).ok()
+}
+
 /// A forecast time given as `value` units of `unit` (Code Table 4.4), in minutes.
 ///
-/// A unit this parser does not know (months, years, ...) keeps the behaviour it had before the
-/// unit was read at all, which is to take the value as hours; saturating arithmetic stops a
+/// A unit this function cannot convert without a reference time (months, years, reserved
+/// codes) is taken as hours, which is what it always did; the message parser does not use it
+/// for the lead time any more (see [`lead_minutes_from`]). Saturating arithmetic stops a
 /// corrupt value overflowing.
 pub fn lead_minutes(unit: u8, value: u32) -> u32 {
     if unit == 13 {

@@ -10,6 +10,9 @@ use crate::Grib2Error;
 /// Unpack simple packed GRIB2 data
 ///
 /// Simple packing formula: value = (reference_value + (packed_value * 2^binary_scale)) * 10^(-decimal_scale)
+///
+/// `num_points` is the number of GRID points. With a bitmap, Section 7 holds a value only
+/// for the points whose bit is 1; the others come back as `None` and take no bits.
 pub fn unpack_simple(
     packed_data: &[u8],
     num_points: u32,
@@ -19,36 +22,43 @@ pub fn unpack_simple(
     decimal_scale_factor: i16,
     bitmap: Option<&[u8]>,
 ) -> Result<Vec<Option<f32>>, Grib2Error> {
-    if bits_per_value == 0 {
-        // All values are the reference value
-        return Ok(vec![Some(reference_value); num_points as usize]);
+    // Never size the output from a header field alone
+    if num_points as u64 > crate::Grib2Message::MAX_GRID_POINTS {
+        return Err(Grib2Error::UnpackingError(format!(
+            "{num_points} points exceed the limit of {}",
+            crate::Grib2Message::MAX_GRID_POINTS
+        )));
     }
+    if let Some(bm) = bitmap {
+        if (bm.len() as u64) < (num_points as u64).div_ceil(8) {
+            return Err(Grib2Error::UnpackingError(format!(
+                "Bitmap of {} octets does not cover {num_points} points",
+                bm.len()
+            )));
+        }
+    }
+    let present = |i: usize| bitmap.is_none_or(|bm| (bm[i / 8] >> (7 - (i % 8))) & 1 == 1);
 
     let binary_scale = 2.0_f32.powi(binary_scale_factor as i32);
     let decimal_scale = 10.0_f32.powi(-(decimal_scale_factor as i32));
 
-    let mut values = Vec::new();
-    let mut bit_position = 0;
+    if bits_per_value == 0 {
+        // Every point that is present has the reference value
+        let constant = reference_value * decimal_scale;
+        return Ok((0..num_points as usize)
+            .map(|i| present(i).then_some(constant))
+            .collect());
+    }
+
     let bits_per_value = bits_per_value as usize;
+    let needed = packed_data.len() as u64 * 8 / bits_per_value as u64;
+    let mut values = Vec::with_capacity((num_points as u64).min(needed + 8) as usize);
+    let mut bit_position = 0;
 
     for i in 0..(num_points as usize) {
-        // Check bitmap if present
-        let has_value = if let Some(bm) = bitmap {
-            // Bitmap: 1 bit per data point, 1 = value present, 0 = missing
-            let byte_idx = i / 8;
-            let bit_idx = 7 - (i % 8);
-            if byte_idx < bm.len() {
-                (bm[byte_idx] >> bit_idx) & 1 == 1
-            } else {
-                true
-            }
-        } else {
-            true
-        };
-
-        if !has_value {
+        if !present(i) {
+            // a masked point is not stored in Section 7 at all
             values.push(None);
-            bit_position += bits_per_value;
             continue;
         }
 
