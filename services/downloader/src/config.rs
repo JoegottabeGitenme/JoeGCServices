@@ -219,6 +219,12 @@ pub struct ScheduleConfig {
     /// `forecast_hours`.
     #[serde(default)]
     pub extended_forecast_hours: Option<ForecastHoursConfig>,
+    /// A run counts as complete (becomes the default, is protected by retention) once
+    /// every scheduled forecast hour up to this one has data (WX-133). Read by
+    /// `storage::run_completeness`; the downloader itself does not use it. Absent: all
+    /// scheduled hours are required.
+    #[serde(default)]
+    pub complete_through_hour: Option<u32>,
     /// Hours after cycle time that data becomes available
     #[serde(default)]
     pub delay_hours: u32,

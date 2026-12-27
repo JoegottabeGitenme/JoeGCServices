@@ -59,6 +59,10 @@ schedule:
     ranges:
       - { start: 0, end: 120, step: 1 } # hourly (5 days)
       - { start: 123, end: 384, step: 3 } # 3-hourly (days 5-16)
+  # A run becomes the default (and counts as complete for retention) once f000-f120 are
+  # all in; default requests for valid times the run does not reach yet are answered from
+  # the previous run until it catches up. Without this key every scheduled hour is needed.
+  complete_through_hour: 120
   poll_interval_secs: 3600 # Check for new data every hour
   delay_hours: 4 # Data typically available 4 hours after cycle time
   max_concurrent: 3 # Allow up to 3 concurrent downloads
