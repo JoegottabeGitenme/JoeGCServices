@@ -2,7 +2,7 @@
   "version": "1.0",
   "metadata": {
     "name": "Geopotential Height Styles",
-    "description": "Styles for geopotential height in decameters (dkm). Standard meteorological unit for upper-air charts. Data is stored in geopotential meters, so the transform is x 0.1 (5500 gpm = 550 dkm). Colour range and contours are tuned for the 500 mb surface (typically ~540-580 dkm); other pressure levels sit outside it (1000 mb is about 0 dkm, 100 mb about 1650 dkm) and draw in the end colours or without contours."
+    "description": "Styles for geopotential height in decameters (dkm). Standard meteorological unit for upper-air charts. Data is stored in geopotential meters, so the transform is x 0.1 (5500 gpm = 550 dkm). 'gradient' is tuned for the 500 mb surface (480-600 dkm); the 'height_<level>mb' styles carry the same colours over the range of each other standard pressure surface and are selected per level through 'level_styles' in the layer config (config/layers/gfs.yaml, gfs_HGT). The 'isolines' contours are tuned for 500 mb."
   },
   "styles": {
     "gradient": {
@@ -21,22 +21,1081 @@
         "max": 600
       },
       "stops": [
-        { "value": 480, "color": "#313695", "label": "480" },
-        { "value": 500, "color": "#4575B4", "label": "500" },
-        { "value": 520, "color": "#74ADD1", "label": "520" },
-        { "value": 540, "color": "#ABD9E9", "label": "540" },
-        { "value": 550, "color": "#E0F3F8", "label": "550" },
-        { "value": 560, "color": "#FFFFBF", "label": "560" },
-        { "value": 570, "color": "#FEE090", "label": "570" },
-        { "value": 580, "color": "#FDAE61", "label": "580" },
-        { "value": 590, "color": "#F46D43", "label": "590" },
-        { "value": 600, "color": "#D73027", "label": "600" }
+        {
+          "value": 480,
+          "color": "#313695",
+          "label": "480"
+        },
+        {
+          "value": 500,
+          "color": "#4575B4",
+          "label": "500"
+        },
+        {
+          "value": 520,
+          "color": "#74ADD1",
+          "label": "520"
+        },
+        {
+          "value": 540,
+          "color": "#ABD9E9",
+          "label": "540"
+        },
+        {
+          "value": 550,
+          "color": "#E0F3F8",
+          "label": "550"
+        },
+        {
+          "value": 560,
+          "color": "#FFFFBF",
+          "label": "560"
+        },
+        {
+          "value": 570,
+          "color": "#FEE090",
+          "label": "570"
+        },
+        {
+          "value": 580,
+          "color": "#FDAE61",
+          "label": "580"
+        },
+        {
+          "value": 590,
+          "color": "#F46D43",
+          "label": "590"
+        },
+        {
+          "value": 600,
+          "color": "#D73027",
+          "label": "600"
+        }
       ],
       "interpolation": "linear",
       "out_of_range": "clamp",
       "legend": {
         "title": "Geopotential Height (dkm)",
-        "labels": ["480", "520", "560", "600"]
+        "labels": [
+          "480",
+          "520",
+          "560",
+          "600"
+        ]
+      }
+    },
+    "height_1000mb": {
+      "name": "Geopotential Height (1000 mb)",
+      "description": "Geopotential height of the 1000 mb surface in decameters (-30 to 42 dkm; standard atmosphere 11 dkm)",
+      "type": "gradient",
+      "units": "dkm",
+      "transform": {
+        "type": "linear",
+        "scale": 0.1,
+        "offset": 0
+      },
+      "range": {
+        "min": -30,
+        "max": 42
+      },
+      "stops": [
+        {
+          "value": -30,
+          "color": "#313695",
+          "label": "-30"
+        },
+        {
+          "value": -22,
+          "color": "#4575B4",
+          "label": "-22"
+        },
+        {
+          "value": -14,
+          "color": "#74ADD1",
+          "label": "-14"
+        },
+        {
+          "value": -6,
+          "color": "#ABD9E9",
+          "label": "-6"
+        },
+        {
+          "value": 2,
+          "color": "#E0F3F8",
+          "label": "2"
+        },
+        {
+          "value": 10,
+          "color": "#FFFFBF",
+          "label": "10"
+        },
+        {
+          "value": 18,
+          "color": "#FEE090",
+          "label": "18"
+        },
+        {
+          "value": 26,
+          "color": "#FDAE61",
+          "label": "26"
+        },
+        {
+          "value": 34,
+          "color": "#F46D43",
+          "label": "34"
+        },
+        {
+          "value": 42,
+          "color": "#D73027",
+          "label": "42"
+        }
+      ],
+      "interpolation": "linear",
+      "out_of_range": "clamp",
+      "legend": {
+        "title": "Geopotential Height at 1000 mb (dkm)",
+        "labels": [
+          "-30",
+          "-6",
+          "18",
+          "42"
+        ]
+      }
+    },
+    "height_925mb": {
+      "name": "Geopotential Height (925 mb)",
+      "description": "Geopotential height of the 925 mb surface in decameters (36 to 108 dkm; standard atmosphere 76 dkm)",
+      "type": "gradient",
+      "units": "dkm",
+      "transform": {
+        "type": "linear",
+        "scale": 0.1,
+        "offset": 0
+      },
+      "range": {
+        "min": 36,
+        "max": 108
+      },
+      "stops": [
+        {
+          "value": 36,
+          "color": "#313695",
+          "label": "36"
+        },
+        {
+          "value": 44,
+          "color": "#4575B4",
+          "label": "44"
+        },
+        {
+          "value": 52,
+          "color": "#74ADD1",
+          "label": "52"
+        },
+        {
+          "value": 60,
+          "color": "#ABD9E9",
+          "label": "60"
+        },
+        {
+          "value": 68,
+          "color": "#E0F3F8",
+          "label": "68"
+        },
+        {
+          "value": 76,
+          "color": "#FFFFBF",
+          "label": "76"
+        },
+        {
+          "value": 84,
+          "color": "#FEE090",
+          "label": "84"
+        },
+        {
+          "value": 92,
+          "color": "#FDAE61",
+          "label": "92"
+        },
+        {
+          "value": 100,
+          "color": "#F46D43",
+          "label": "100"
+        },
+        {
+          "value": 108,
+          "color": "#D73027",
+          "label": "108"
+        }
+      ],
+      "interpolation": "linear",
+      "out_of_range": "clamp",
+      "legend": {
+        "title": "Geopotential Height at 925 mb (dkm)",
+        "labels": [
+          "36",
+          "60",
+          "84",
+          "108"
+        ]
+      }
+    },
+    "height_850mb": {
+      "name": "Geopotential Height (850 mb)",
+      "description": "Geopotential height of the 850 mb surface in decameters (102 to 174 dkm; standard atmosphere 146 dkm)",
+      "type": "gradient",
+      "units": "dkm",
+      "transform": {
+        "type": "linear",
+        "scale": 0.1,
+        "offset": 0
+      },
+      "range": {
+        "min": 102,
+        "max": 174
+      },
+      "stops": [
+        {
+          "value": 102,
+          "color": "#313695",
+          "label": "102"
+        },
+        {
+          "value": 110,
+          "color": "#4575B4",
+          "label": "110"
+        },
+        {
+          "value": 118,
+          "color": "#74ADD1",
+          "label": "118"
+        },
+        {
+          "value": 126,
+          "color": "#ABD9E9",
+          "label": "126"
+        },
+        {
+          "value": 134,
+          "color": "#E0F3F8",
+          "label": "134"
+        },
+        {
+          "value": 142,
+          "color": "#FFFFBF",
+          "label": "142"
+        },
+        {
+          "value": 150,
+          "color": "#FEE090",
+          "label": "150"
+        },
+        {
+          "value": 158,
+          "color": "#FDAE61",
+          "label": "158"
+        },
+        {
+          "value": 166,
+          "color": "#F46D43",
+          "label": "166"
+        },
+        {
+          "value": 174,
+          "color": "#D73027",
+          "label": "174"
+        }
+      ],
+      "interpolation": "linear",
+      "out_of_range": "clamp",
+      "legend": {
+        "title": "Geopotential Height at 850 mb (dkm)",
+        "labels": [
+          "102",
+          "126",
+          "150",
+          "174"
+        ]
+      }
+    },
+    "height_700mb": {
+      "name": "Geopotential Height (700 mb)",
+      "description": "Geopotential height of the 700 mb surface in decameters (246 to 336 dkm; standard atmosphere 301 dkm)",
+      "type": "gradient",
+      "units": "dkm",
+      "transform": {
+        "type": "linear",
+        "scale": 0.1,
+        "offset": 0
+      },
+      "range": {
+        "min": 246,
+        "max": 336
+      },
+      "stops": [
+        {
+          "value": 246,
+          "color": "#313695",
+          "label": "246"
+        },
+        {
+          "value": 256,
+          "color": "#4575B4",
+          "label": "256"
+        },
+        {
+          "value": 266,
+          "color": "#74ADD1",
+          "label": "266"
+        },
+        {
+          "value": 276,
+          "color": "#ABD9E9",
+          "label": "276"
+        },
+        {
+          "value": 286,
+          "color": "#E0F3F8",
+          "label": "286"
+        },
+        {
+          "value": 296,
+          "color": "#FFFFBF",
+          "label": "296"
+        },
+        {
+          "value": 306,
+          "color": "#FEE090",
+          "label": "306"
+        },
+        {
+          "value": 316,
+          "color": "#FDAE61",
+          "label": "316"
+        },
+        {
+          "value": 326,
+          "color": "#F46D43",
+          "label": "326"
+        },
+        {
+          "value": 336,
+          "color": "#D73027",
+          "label": "336"
+        }
+      ],
+      "interpolation": "linear",
+      "out_of_range": "clamp",
+      "legend": {
+        "title": "Geopotential Height at 700 mb (dkm)",
+        "labels": [
+          "246",
+          "276",
+          "306",
+          "336"
+        ]
+      }
+    },
+    "height_300mb": {
+      "name": "Geopotential Height (300 mb)",
+      "description": "Geopotential height of the 300 mb surface in decameters (816 to 978 dkm; standard atmosphere 916 dkm)",
+      "type": "gradient",
+      "units": "dkm",
+      "transform": {
+        "type": "linear",
+        "scale": 0.1,
+        "offset": 0
+      },
+      "range": {
+        "min": 816,
+        "max": 978
+      },
+      "stops": [
+        {
+          "value": 816,
+          "color": "#313695",
+          "label": "816"
+        },
+        {
+          "value": 834,
+          "color": "#4575B4",
+          "label": "834"
+        },
+        {
+          "value": 852,
+          "color": "#74ADD1",
+          "label": "852"
+        },
+        {
+          "value": 870,
+          "color": "#ABD9E9",
+          "label": "870"
+        },
+        {
+          "value": 888,
+          "color": "#E0F3F8",
+          "label": "888"
+        },
+        {
+          "value": 906,
+          "color": "#FFFFBF",
+          "label": "906"
+        },
+        {
+          "value": 924,
+          "color": "#FEE090",
+          "label": "924"
+        },
+        {
+          "value": 942,
+          "color": "#FDAE61",
+          "label": "942"
+        },
+        {
+          "value": 960,
+          "color": "#F46D43",
+          "label": "960"
+        },
+        {
+          "value": 978,
+          "color": "#D73027",
+          "label": "978"
+        }
+      ],
+      "interpolation": "linear",
+      "out_of_range": "clamp",
+      "legend": {
+        "title": "Geopotential Height at 300 mb (dkm)",
+        "labels": [
+          "816",
+          "870",
+          "924",
+          "978"
+        ]
+      }
+    },
+    "height_250mb": {
+      "name": "Geopotential Height (250 mb)",
+      "description": "Geopotential height of the 250 mb surface in decameters (936 to 1098 dkm; standard atmosphere 1036 dkm)",
+      "type": "gradient",
+      "units": "dkm",
+      "transform": {
+        "type": "linear",
+        "scale": 0.1,
+        "offset": 0
+      },
+      "range": {
+        "min": 936,
+        "max": 1098
+      },
+      "stops": [
+        {
+          "value": 936,
+          "color": "#313695",
+          "label": "936"
+        },
+        {
+          "value": 954,
+          "color": "#4575B4",
+          "label": "954"
+        },
+        {
+          "value": 972,
+          "color": "#74ADD1",
+          "label": "972"
+        },
+        {
+          "value": 990,
+          "color": "#ABD9E9",
+          "label": "990"
+        },
+        {
+          "value": 1008,
+          "color": "#E0F3F8",
+          "label": "1008"
+        },
+        {
+          "value": 1026,
+          "color": "#FFFFBF",
+          "label": "1026"
+        },
+        {
+          "value": 1044,
+          "color": "#FEE090",
+          "label": "1044"
+        },
+        {
+          "value": 1062,
+          "color": "#FDAE61",
+          "label": "1062"
+        },
+        {
+          "value": 1080,
+          "color": "#F46D43",
+          "label": "1080"
+        },
+        {
+          "value": 1098,
+          "color": "#D73027",
+          "label": "1098"
+        }
+      ],
+      "interpolation": "linear",
+      "out_of_range": "clamp",
+      "legend": {
+        "title": "Geopotential Height at 250 mb (dkm)",
+        "labels": [
+          "936",
+          "990",
+          "1044",
+          "1098"
+        ]
+      }
+    },
+    "height_200mb": {
+      "name": "Geopotential Height (200 mb)",
+      "description": "Geopotential height of the 200 mb surface in decameters (1080 to 1260 dkm; standard atmosphere 1178 dkm)",
+      "type": "gradient",
+      "units": "dkm",
+      "transform": {
+        "type": "linear",
+        "scale": 0.1,
+        "offset": 0
+      },
+      "range": {
+        "min": 1080,
+        "max": 1260
+      },
+      "stops": [
+        {
+          "value": 1080,
+          "color": "#313695",
+          "label": "1080"
+        },
+        {
+          "value": 1100,
+          "color": "#4575B4",
+          "label": "1100"
+        },
+        {
+          "value": 1120,
+          "color": "#74ADD1",
+          "label": "1120"
+        },
+        {
+          "value": 1140,
+          "color": "#ABD9E9",
+          "label": "1140"
+        },
+        {
+          "value": 1160,
+          "color": "#E0F3F8",
+          "label": "1160"
+        },
+        {
+          "value": 1180,
+          "color": "#FFFFBF",
+          "label": "1180"
+        },
+        {
+          "value": 1200,
+          "color": "#FEE090",
+          "label": "1200"
+        },
+        {
+          "value": 1220,
+          "color": "#FDAE61",
+          "label": "1220"
+        },
+        {
+          "value": 1240,
+          "color": "#F46D43",
+          "label": "1240"
+        },
+        {
+          "value": 1260,
+          "color": "#D73027",
+          "label": "1260"
+        }
+      ],
+      "interpolation": "linear",
+      "out_of_range": "clamp",
+      "legend": {
+        "title": "Geopotential Height at 200 mb (dkm)",
+        "labels": [
+          "1080",
+          "1140",
+          "1200",
+          "1260"
+        ]
+      }
+    },
+    "height_100mb": {
+      "name": "Geopotential Height (100 mb)",
+      "description": "Geopotential height of the 100 mb surface in decameters (1512 to 1692 dkm; standard atmosphere 1618 dkm)",
+      "type": "gradient",
+      "units": "dkm",
+      "transform": {
+        "type": "linear",
+        "scale": 0.1,
+        "offset": 0
+      },
+      "range": {
+        "min": 1512,
+        "max": 1692
+      },
+      "stops": [
+        {
+          "value": 1512,
+          "color": "#313695",
+          "label": "1512"
+        },
+        {
+          "value": 1532,
+          "color": "#4575B4",
+          "label": "1532"
+        },
+        {
+          "value": 1552,
+          "color": "#74ADD1",
+          "label": "1552"
+        },
+        {
+          "value": 1572,
+          "color": "#ABD9E9",
+          "label": "1572"
+        },
+        {
+          "value": 1592,
+          "color": "#E0F3F8",
+          "label": "1592"
+        },
+        {
+          "value": 1612,
+          "color": "#FFFFBF",
+          "label": "1612"
+        },
+        {
+          "value": 1632,
+          "color": "#FEE090",
+          "label": "1632"
+        },
+        {
+          "value": 1652,
+          "color": "#FDAE61",
+          "label": "1652"
+        },
+        {
+          "value": 1672,
+          "color": "#F46D43",
+          "label": "1672"
+        },
+        {
+          "value": 1692,
+          "color": "#D73027",
+          "label": "1692"
+        }
+      ],
+      "interpolation": "linear",
+      "out_of_range": "clamp",
+      "legend": {
+        "title": "Geopotential Height at 100 mb (dkm)",
+        "labels": [
+          "1512",
+          "1572",
+          "1632",
+          "1692"
+        ]
+      }
+    },
+    "height_70mb": {
+      "name": "Geopotential Height (70 mb)",
+      "description": "Geopotential height of the 70 mb surface in decameters (1710 to 1890 dkm; standard atmosphere 1844 dkm)",
+      "type": "gradient",
+      "units": "dkm",
+      "transform": {
+        "type": "linear",
+        "scale": 0.1,
+        "offset": 0
+      },
+      "range": {
+        "min": 1710,
+        "max": 1890
+      },
+      "stops": [
+        {
+          "value": 1710,
+          "color": "#313695",
+          "label": "1710"
+        },
+        {
+          "value": 1730,
+          "color": "#4575B4",
+          "label": "1730"
+        },
+        {
+          "value": 1750,
+          "color": "#74ADD1",
+          "label": "1750"
+        },
+        {
+          "value": 1770,
+          "color": "#ABD9E9",
+          "label": "1770"
+        },
+        {
+          "value": 1790,
+          "color": "#E0F3F8",
+          "label": "1790"
+        },
+        {
+          "value": 1810,
+          "color": "#FFFFBF",
+          "label": "1810"
+        },
+        {
+          "value": 1830,
+          "color": "#FEE090",
+          "label": "1830"
+        },
+        {
+          "value": 1850,
+          "color": "#FDAE61",
+          "label": "1850"
+        },
+        {
+          "value": 1870,
+          "color": "#F46D43",
+          "label": "1870"
+        },
+        {
+          "value": 1890,
+          "color": "#D73027",
+          "label": "1890"
+        }
+      ],
+      "interpolation": "linear",
+      "out_of_range": "clamp",
+      "legend": {
+        "title": "Geopotential Height at 70 mb (dkm)",
+        "labels": [
+          "1710",
+          "1770",
+          "1830",
+          "1890"
+        ]
+      }
+    },
+    "height_50mb": {
+      "name": "Geopotential Height (50 mb)",
+      "description": "Geopotential height of the 50 mb surface in decameters (1872 to 2106 dkm; standard atmosphere 2058 dkm)",
+      "type": "gradient",
+      "units": "dkm",
+      "transform": {
+        "type": "linear",
+        "scale": 0.1,
+        "offset": 0
+      },
+      "range": {
+        "min": 1872,
+        "max": 2106
+      },
+      "stops": [
+        {
+          "value": 1872,
+          "color": "#313695",
+          "label": "1872"
+        },
+        {
+          "value": 1898,
+          "color": "#4575B4",
+          "label": "1898"
+        },
+        {
+          "value": 1924,
+          "color": "#74ADD1",
+          "label": "1924"
+        },
+        {
+          "value": 1950,
+          "color": "#ABD9E9",
+          "label": "1950"
+        },
+        {
+          "value": 1976,
+          "color": "#E0F3F8",
+          "label": "1976"
+        },
+        {
+          "value": 2002,
+          "color": "#FFFFBF",
+          "label": "2002"
+        },
+        {
+          "value": 2028,
+          "color": "#FEE090",
+          "label": "2028"
+        },
+        {
+          "value": 2054,
+          "color": "#FDAE61",
+          "label": "2054"
+        },
+        {
+          "value": 2080,
+          "color": "#F46D43",
+          "label": "2080"
+        },
+        {
+          "value": 2106,
+          "color": "#D73027",
+          "label": "2106"
+        }
+      ],
+      "interpolation": "linear",
+      "out_of_range": "clamp",
+      "legend": {
+        "title": "Geopotential Height at 50 mb (dkm)",
+        "labels": [
+          "1872",
+          "1950",
+          "2028",
+          "2106"
+        ]
+      }
+    },
+    "height_30mb": {
+      "name": "Geopotential Height (30 mb)",
+      "description": "Geopotential height of the 30 mb surface in decameters (2160 to 2448 dkm; standard atmosphere 2385 dkm)",
+      "type": "gradient",
+      "units": "dkm",
+      "transform": {
+        "type": "linear",
+        "scale": 0.1,
+        "offset": 0
+      },
+      "range": {
+        "min": 2160,
+        "max": 2448
+      },
+      "stops": [
+        {
+          "value": 2160,
+          "color": "#313695",
+          "label": "2160"
+        },
+        {
+          "value": 2192,
+          "color": "#4575B4",
+          "label": "2192"
+        },
+        {
+          "value": 2224,
+          "color": "#74ADD1",
+          "label": "2224"
+        },
+        {
+          "value": 2256,
+          "color": "#ABD9E9",
+          "label": "2256"
+        },
+        {
+          "value": 2288,
+          "color": "#E0F3F8",
+          "label": "2288"
+        },
+        {
+          "value": 2320,
+          "color": "#FFFFBF",
+          "label": "2320"
+        },
+        {
+          "value": 2352,
+          "color": "#FEE090",
+          "label": "2352"
+        },
+        {
+          "value": 2384,
+          "color": "#FDAE61",
+          "label": "2384"
+        },
+        {
+          "value": 2416,
+          "color": "#F46D43",
+          "label": "2416"
+        },
+        {
+          "value": 2448,
+          "color": "#D73027",
+          "label": "2448"
+        }
+      ],
+      "interpolation": "linear",
+      "out_of_range": "clamp",
+      "legend": {
+        "title": "Geopotential Height at 30 mb (dkm)",
+        "labels": [
+          "2160",
+          "2256",
+          "2352",
+          "2448"
+        ]
+      }
+    },
+    "height_20mb": {
+      "name": "Geopotential Height (20 mb)",
+      "description": "Geopotential height of the 20 mb surface in decameters (2394 to 2718 dkm; standard atmosphere 2648 dkm)",
+      "type": "gradient",
+      "units": "dkm",
+      "transform": {
+        "type": "linear",
+        "scale": 0.1,
+        "offset": 0
+      },
+      "range": {
+        "min": 2394,
+        "max": 2718
+      },
+      "stops": [
+        {
+          "value": 2394,
+          "color": "#313695",
+          "label": "2394"
+        },
+        {
+          "value": 2430,
+          "color": "#4575B4",
+          "label": "2430"
+        },
+        {
+          "value": 2466,
+          "color": "#74ADD1",
+          "label": "2466"
+        },
+        {
+          "value": 2502,
+          "color": "#ABD9E9",
+          "label": "2502"
+        },
+        {
+          "value": 2538,
+          "color": "#E0F3F8",
+          "label": "2538"
+        },
+        {
+          "value": 2574,
+          "color": "#FFFFBF",
+          "label": "2574"
+        },
+        {
+          "value": 2610,
+          "color": "#FEE090",
+          "label": "2610"
+        },
+        {
+          "value": 2646,
+          "color": "#FDAE61",
+          "label": "2646"
+        },
+        {
+          "value": 2682,
+          "color": "#F46D43",
+          "label": "2682"
+        },
+        {
+          "value": 2718,
+          "color": "#D73027",
+          "label": "2718"
+        }
+      ],
+      "interpolation": "linear",
+      "out_of_range": "clamp",
+      "legend": {
+        "title": "Geopotential Height at 20 mb (dkm)",
+        "labels": [
+          "2394",
+          "2502",
+          "2610",
+          "2718"
+        ]
+      }
+    },
+    "height_10mb": {
+      "name": "Geopotential Height (10 mb)",
+      "description": "Geopotential height of the 10 mb surface in decameters (2772 to 3222 dkm; standard atmosphere 3106 dkm)",
+      "type": "gradient",
+      "units": "dkm",
+      "transform": {
+        "type": "linear",
+        "scale": 0.1,
+        "offset": 0
+      },
+      "range": {
+        "min": 2772,
+        "max": 3222
+      },
+      "stops": [
+        {
+          "value": 2772,
+          "color": "#313695",
+          "label": "2772"
+        },
+        {
+          "value": 2822,
+          "color": "#4575B4",
+          "label": "2822"
+        },
+        {
+          "value": 2872,
+          "color": "#74ADD1",
+          "label": "2872"
+        },
+        {
+          "value": 2922,
+          "color": "#ABD9E9",
+          "label": "2922"
+        },
+        {
+          "value": 2972,
+          "color": "#E0F3F8",
+          "label": "2972"
+        },
+        {
+          "value": 3022,
+          "color": "#FFFFBF",
+          "label": "3022"
+        },
+        {
+          "value": 3072,
+          "color": "#FEE090",
+          "label": "3072"
+        },
+        {
+          "value": 3122,
+          "color": "#FDAE61",
+          "label": "3122"
+        },
+        {
+          "value": 3172,
+          "color": "#F46D43",
+          "label": "3172"
+        },
+        {
+          "value": 3222,
+          "color": "#D73027",
+          "label": "3222"
+        }
+      ],
+      "interpolation": "linear",
+      "out_of_range": "clamp",
+      "legend": {
+        "title": "Geopotential Height at 10 mb (dkm)",
+        "labels": [
+          "2772",
+          "2922",
+          "3072",
+          "3222"
+        ]
       }
     },
     "isolines": {
