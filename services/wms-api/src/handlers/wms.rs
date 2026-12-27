@@ -38,8 +38,11 @@ use wms_protocol::xml_escape;
 /// Supported CRS codes for WMS requests
 const SUPPORTED_CRS: &[&str] = &["EPSG:4326", "EPSG:3857", "CRS:84"];
 
-/// Supported output formats for GetMap
-const SUPPORTED_FORMATS: &[&str] = &["image/png", "image/jpeg", "image/gif", "image/webp"];
+/// Supported output formats for GetMap: exactly the formats the capabilities
+/// advertise and the handler can produce. (`image/gif` used to be accepted here
+/// and answered with a PNG; WMS 1.3.0 7.3.3.7 requires `InvalidFormat` for a
+/// format the server does not offer.)
+const SUPPORTED_FORMATS: &[&str] = &["image/png", "image/jpeg", "image/webp"];
 
 /// WMS rendering errors with OGC-compliant exception codes
 #[derive(Debug)]
@@ -54,7 +57,7 @@ pub enum WmsError {
     InvalidFormat(String),
     /// BBOX is invalid (InvalidParameterValue)
     InvalidBBox(String),
-    /// No data available for the requested layer/dimension combination (MissingDimensionValue)
+    /// No data available for the requested layer/dimension combination (InvalidDimensionValue)
     MissingData(String),
     /// A dimension value (TIME, RUN, FORECAST, ELEVATION) is invalid or names
     /// data the layer does not have (InvalidDimensionValue)
@@ -72,7 +75,11 @@ impl WmsError {
             WmsError::InvalidCRS(_) => "InvalidCRS",
             WmsError::InvalidFormat(_) => "InvalidFormat",
             WmsError::InvalidBBox(_) => "InvalidParameterValue",
-            WmsError::MissingData(_) => "MissingDimensionValue",
+            // A dimension value (hour, level, time) for which the layer has no data.
+            // Table E.1: InvalidDimensionValue = "Request contains an invalid sample
+            // dimension value"; MissingDimensionValue is only for a dimension that
+            // was NOT given and has no default.
+            WmsError::MissingData(_) => "InvalidDimensionValue",
             WmsError::InvalidDimensionValue(_) => "InvalidDimensionValue",
             WmsError::RenderingError(_) => "NoApplicableCode",
         }
