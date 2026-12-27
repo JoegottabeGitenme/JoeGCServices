@@ -140,6 +140,13 @@ pub fn wms_exception(code: &str, msg: &str, status: StatusCode) -> Response {
         // WMS 1.3.0 spec requires text/xml for exceptions
         .header(header::CONTENT_TYPE, "text/xml")
         .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        // What the report says, for the WMS entry point: it re-issues the
+        // exception in the form the request asked for (WMS 1.1.1 report,
+        // EXCEPTIONS=INIMAGE / BLANK). See `wms_versions::ExceptionStyle`.
+        .extension(crate::wms_versions::WmsExceptionInfo {
+            code: code.to_string(),
+            message: msg.to_string(),
+        })
         .body(xml.into())
         .unwrap()
 }

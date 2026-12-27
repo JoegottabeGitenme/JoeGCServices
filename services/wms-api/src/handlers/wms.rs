@@ -1,6 +1,8 @@
 //! WMS (Web Map Service) request handlers.
 //!
-//! This module handles WMS 1.3.0 protocol requests:
+//! This module handles WMS 1.3.0 and WMS 1.1.1 protocol requests (the 1.1.1
+//! forms of the capabilities document and of exceptions are in
+//! `crate::wms_versions`):
 //! - GetCapabilities: Returns service metadata and available layers
 //! - GetMap: Renders weather data as map images
 //! - GetFeatureInfo: Returns data values at a specific point
@@ -29,6 +31,10 @@ use crate::wms_checks::{
     check_layer_count, check_styles_count, crs_is_web_mercator, layer_limit, parse_bgcolor,
     parse_map_bbox, parse_map_dimension, parse_pixel_coordinate, MapSizeLimits, RequestError,
     WmsVersion,
+};
+use crate::wms_versions::{
+    capabilities_130_to_111, capabilities_content_type, ExceptionFormat, ExceptionImage,
+    ExceptionStyle,
 };
 use storage::ParameterAvailability;
 use wms_protocol::xml_escape;
@@ -293,6 +299,10 @@ pub struct WmsParams {
     pub j: Option<u32>,
     #[serde(alias = "FEATURE_COUNT")]
     pub feature_count: Option<u32>,
+    /// EXCEPTIONS: `XML` / `INIMAGE` / `BLANK` (1.3.0) or
+    /// `application/vnd.ogc.se_xml` / `se_inimage` / `se_blank` (1.1.1)
+    #[serde(alias = "EXCEPTIONS")]
+    pub exceptions: Option<String>,
     /// WIDTH exactly as sent (`width` is `None` both when WIDTH is absent and when
     /// it is malformed; the handlers need to tell the two apart).
     #[serde(skip)]
@@ -349,7 +359,9 @@ impl WmsParams {
         WmsParams {
             service: get_str("SERVICE"),
             request: get_str("REQUEST"),
-            version: get_str("VERSION"),
+            // WMTVER is the WMS 1.0.0 name of VERSION, which 1.1.1 servers
+            // still accept (1.1.1 6.2.4); VERSION wins when both are sent
+            version: get_str("VERSION").or_else(|| get_str("WMTVER")),
             layers: get_str("LAYERS"),
             layer: get_str("LAYER"),
             styles: get_str("STYLES"),
@@ -371,6 +383,7 @@ impl WmsParams {
             i: get_u32("I").or_else(|| get_u32("X")),
             j: get_u32("J").or_else(|| get_u32("Y")),
             feature_count: get_u32("FEATURE_COUNT"),
+            exceptions: get_str("EXCEPTIONS"),
             width_raw: get_str("WIDTH"),
             height_raw: get_str("HEIGHT"),
             i_raw: get_str("I").or_else(|| get_str("X")),
@@ -403,6 +416,57 @@ pub async fn wms_handler(
     let params =
         WmsParams::from_query_pairs(query_pairs.iter().map(|(k, v)| (k.as_str(), v.as_str())));
 
+    // Every exception of this request is reported in the form the request asks
+    // for: the 1.1.1 report for a 1.1.1 request, an image for EXCEPTIONS=INIMAGE
+    // / BLANK on a GetMap. The handlers below produce the 1.3.0 XML report.
+    let exception_style = exception_style(&params);
+    exception_style.apply(wms_dispatch(state, headers, params).await)
+}
+
+/// How the exceptions of this request are reported (WX-036).
+///
+/// The form follows the request's VERSION by the negotiation rule (no VERSION:
+/// 1.3.0). Image exceptions exist for GetMap only (1.3.0 7.3.3.11, 1.1.1
+/// 7.2.3.11) and need a usable WIDTH / HEIGHT; without one the report is XML.
+pub fn exception_style(params: &WmsParams) -> ExceptionStyle {
+    let is_get_map = params
+        .request
+        .as_deref()
+        .is_some_and(|r| r.eq_ignore_ascii_case("GetMap"));
+    let image = if is_get_map {
+        params
+            .map_size()
+            .ok()
+            .filter(|(width, height)| MapSizeLimits::from_env().check(*width, *height).is_ok())
+            .map(|(width, height)| {
+                let format = params
+                    .format
+                    .as_deref()
+                    .map(str::to_lowercase)
+                    .filter(|f| SUPPORTED_FORMATS.contains(&f.as_str()))
+                    .unwrap_or_else(|| "image/png".to_string());
+                ExceptionImage {
+                    width,
+                    height,
+                    format,
+                    transparent: params
+                        .transparent
+                        .as_deref()
+                        .is_some_and(|t| t.eq_ignore_ascii_case("TRUE")),
+                    bgcolor: params.bgcolor.as_deref().and_then(parse_bgcolor),
+                }
+            })
+    } else {
+        None
+    };
+    ExceptionStyle {
+        version: WmsVersion::negotiate(params.version.as_deref()),
+        format: ExceptionFormat::parse(params.exceptions.as_deref()),
+        image,
+    }
+}
+
+async fn wms_dispatch(state: Arc<AppState>, headers: HeaderMap, params: WmsParams) -> Response {
     // Normalize request parameter to match pattern
     let request = params.request.as_deref().map(|s| s.to_uppercase());
 
@@ -461,10 +525,10 @@ pub async fn wms_handler(
 // ============================================================================
 
 async fn wms_get_capabilities(state: Arc<AppState>, params: WmsParams, base_url: &str) -> Response {
-    // Negotiate to a version we implement (WMS 1.3.0 6.2.4). The requested string
-    // itself never reaches the document: a 1.1.1 / 9.9.9 / malformed VERSION is
-    // answered with the 1.3.0 document, labelled 1.3.0. The cached document is
-    // therefore the same whatever any client asked for.
+    // Negotiate to a version we implement (WMS 1.3.0 6.2.4): 1.1.1 or 1.3.0.
+    // The requested string itself never reaches a document. One 1.3.0 document
+    // is built and cached; the 1.1.1 form is derived from it (and cached too),
+    // so both versions always advertise the same layers.
     let version = WmsVersion::negotiate(params.version.as_deref());
 
     // Optional layer filter (`layer=` / `layers=`): answer for just those layers.
@@ -479,7 +543,7 @@ async fn wms_get_capabilities(state: Arc<AppState>, params: WmsParams, base_url:
     // service URL (which may come from this request's headers), so nothing one
     // client sends is ever served to another; the URL is filled in per request.
     if let Some(cached_xml) = state.capabilities_cache.get_wms().await {
-        return capabilities_response(fill_base_url(&cached_xml, base_url));
+        return versioned_capabilities_response(&state, version, &cached_xml, base_url, true).await;
     }
 
     // Build capabilities from layer configs (config-driven approach)
@@ -533,25 +597,73 @@ async fn wms_get_capabilities(state: Arc<AppState>, params: WmsParams, base_url:
     }
 
     let xml = build_wms_capabilities_xml_v2(
-        version,
         &layer_configs,
         &param_availability,
         &state.model_dimensions,
         None,
     )
     .xml;
+    drop(layer_configs);
 
     // Cache the result (still carrying the base-URL placeholder)
     state.capabilities_cache.set_wms(xml.clone()).await;
 
-    capabilities_response(fill_base_url(&xml, base_url))
+    versioned_capabilities_response(&state, version, &xml, base_url, true).await
 }
 
-/// 200 `text/xml` capabilities response (OGC WMS 1.3.0 requires text/xml).
-fn capabilities_response(xml: String) -> Response {
+/// Stand-in for [`BASE_URL_PLACEHOLDER`] while a document goes through the XML
+/// parser: the placeholder itself contains a character XML does not allow.
+const BASE_URL_XML_SAFE_TOKEN: &str = "urn:x-weather-wms:public-base-url";
+
+/// The WMS 1.1.1 form of a 1.3.0 capabilities document that still carries the
+/// base-URL placeholder (which is preserved).
+fn capabilities_111_from_130(xml_130: &str) -> Result<String, String> {
+    let safe = xml_130.replace(BASE_URL_PLACEHOLDER, BASE_URL_XML_SAFE_TOKEN);
+    Ok(capabilities_130_to_111(&safe)?.replace(BASE_URL_XML_SAFE_TOKEN, BASE_URL_PLACEHOLDER))
+}
+
+/// The capabilities response in the negotiated version, from the 1.3.0
+/// document `xml_130` (base-URL placeholder not yet filled). `full_document`:
+/// this is the unfiltered document, whose 1.1.1 form is cached.
+async fn versioned_capabilities_response(
+    state: &Arc<AppState>,
+    version: WmsVersion,
+    xml_130: &str,
+    base_url: &str,
+    full_document: bool,
+) -> Response {
+    if version == WmsVersion::V1_3_0 {
+        return capabilities_response(fill_base_url(xml_130, base_url), version);
+    }
+    if full_document {
+        if let Some(cached) = state.capabilities_cache.get_wms_111().await {
+            return capabilities_response(fill_base_url(&cached, base_url), version);
+        }
+    }
+    match capabilities_111_from_130(xml_130) {
+        Ok(xml_111) => {
+            if full_document {
+                state.capabilities_cache.set_wms_111(xml_111.clone()).await;
+            }
+            capabilities_response(fill_base_url(&xml_111, base_url), version)
+        }
+        Err(e) => {
+            error!(error = %e, "could not derive the WMS 1.1.1 capabilities document");
+            wms_exception(
+                "NoApplicableCode",
+                "Could not produce the WMS 1.1.1 capabilities document.",
+                StatusCode::INTERNAL_SERVER_ERROR,
+            )
+        }
+    }
+}
+
+/// 200 capabilities response: `text/xml` for 1.3.0 (6.5.3 / 7.2.3.1),
+/// `application/vnd.ogc.wms_xml` for 1.1.1 (7.1.3.1).
+fn capabilities_response(xml: String, version: WmsVersion) -> Response {
     Response::builder()
         .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, "text/xml")
+        .header(header::CONTENT_TYPE, capabilities_content_type(version))
         .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
         .body(xml.into())
         .unwrap()
@@ -610,12 +722,12 @@ async fn wms_get_filtered_capabilities(
     }
 
     let doc = build_wms_capabilities_xml_v2(
-        version,
         &layer_configs,
         &param_availability,
         &state.model_dimensions,
         Some(&filter.allowed),
     );
+    drop(layer_configs);
 
     let mut without_data: Vec<String> = filter
         .allowed
@@ -628,7 +740,7 @@ async fn wms_get_filtered_capabilities(
         return layer_not_defined(layers_message(&without_data, "has no data available"));
     }
 
-    capabilities_response(fill_base_url(&doc.xml, base_url))
+    versioned_capabilities_response(&state, version, &doc.xml, base_url, false).await
 }
 
 // ============================================================================
@@ -2004,7 +2116,6 @@ fn parse_bbox(bbox_str: &str, crs: Option<&str>, version: Option<&str>) -> Optio
 /// result through [`fill_base_url`] before sending it.
 ///TODO we only need the one correct method to create a capabilities document CLAUDE!
 fn build_wms_capabilities_xml_v2(
-    version: WmsVersion,
     layer_configs: &LayerConfigRegistry,
     param_availability: &HashMap<String, ParameterAvailability>,
     dimension_registry: &ModelDimensionRegistry,
@@ -2229,7 +2340,7 @@ fn build_wms_capabilities_xml_v2(
         <DCPType><HTTP><Get><OnlineResource xlink:href="{base}/wms?"/></Get></HTTP></DCPType>
       </GetFeatureInfo>
     </Request>
-    <Exception><Format>XML</Format></Exception>
+    <Exception><Format>XML</Format><Format>INIMAGE</Format><Format>BLANK</Format></Exception>
     <Layer>
       <Title>WMS Server Root Layer</Title>
       <CRS>EPSG:4326</CRS>
@@ -2246,7 +2357,7 @@ fn build_wms_capabilities_xml_v2(
     </Layer>
   </Capability>
 </WMS_Capabilities>"#,
-        version.as_str(),
+        WmsVersion::V1_3_0.as_str(),
         size_limits.max_width,
         size_limits.max_height,
         cite_layers,
@@ -2609,13 +2720,7 @@ mod tests {
         let (layers, dims) = real_config();
         let set: Option<std::collections::HashSet<String>> =
             allowed.map(|a| a.iter().map(|s| s.to_string()).collect());
-        build_wms_capabilities_xml_v2(
-            WmsVersion::V1_3_0,
-            &layers,
-            &hrrr_availability(),
-            &dims,
-            set.as_ref(),
-        )
+        build_wms_capabilities_xml_v2(&layers, &hrrr_availability(), &dims, set.as_ref())
     }
 
     #[test]
@@ -2699,13 +2804,7 @@ mod tests {
         );
         let allowed: std::collections::HashSet<String> =
             ["hrrr_WIND_BARBS".to_string()].into_iter().collect();
-        let doc = build_wms_capabilities_xml_v2(
-            WmsVersion::V1_3_0,
-            &layers,
-            &only_dpt,
-            &dims,
-            Some(&allowed),
-        );
+        let doc = build_wms_capabilities_xml_v2(&layers, &only_dpt, &dims, Some(&allowed));
         assert!(doc.layers.is_empty());
     }
 
@@ -2811,32 +2910,256 @@ mod tests {
 
     #[test]
     fn capabilities_version_attribute_is_always_a_supported_version() {
-        // F-OGC-12: whatever VERSION a client sends, the document (and so the cache
-        // slot shared by all clients) says 1.3.0 and stays well-formed.
+        // F-OGC-12: whatever VERSION a client sends, the request text never reaches
+        // a document: the 1.3.0 document says 1.3.0, and a request that negotiates
+        // to 1.1.1 gets the 1.1.1 document derived from it (WX-036).
+        let doc = build(None);
+        assert!(is_well_formed(&doc.xml));
+        assert!(doc
+            .xml
+            .contains("<WMS_Capabilities version=\"1.3.0\" xmlns=\"http://www.opengis.net/wms\""));
+        let doc_111 = capabilities_111_from_130(&doc.xml).unwrap();
+        assert!(is_well_formed(&doc_111));
         for requested in [
             None,
             Some("1.1.1"),
             Some("9.9.9"),
             Some("1.3.0\"><injected/><x a=\""),
         ] {
-            let (layers, dims) = real_config();
-            let doc = build_wms_capabilities_xml_v2(
-                WmsVersion::negotiate(requested),
-                &layers,
-                &hrrr_availability(),
-                &dims,
-                None,
-            );
-            assert!(is_well_formed(&doc.xml), "{requested:?}");
+            let served = match WmsVersion::negotiate(requested) {
+                WmsVersion::V1_3_0 => &doc.xml,
+                WmsVersion::V1_1_1 => &doc_111,
+            };
+            assert!(!served.contains("injected"), "{requested:?}");
+            let version = WmsVersion::negotiate(requested).as_str();
             assert!(
-                doc.xml.contains(
-                    "<WMS_Capabilities version=\"1.3.0\" xmlns=\"http://www.opengis.net/wms\""
-                ),
+                served.contains(&format!("_Capabilities version=\"{version}\"")),
                 "{requested:?}"
             );
-            assert!(!doc.xml.contains("injected"), "{requested:?}");
-            assert_eq!(doc.xml, build(None).xml, "one document for every client");
         }
+    }
+
+    // ------------------------------------------------------------------
+    // WX-036: WMS 1.1.1
+    // ------------------------------------------------------------------
+
+    /// The 1.1.1 document derived from the real configuration: 1.1.1
+    /// vocabulary throughout, same layers as the 1.3.0 document, the base-URL
+    /// placeholder intact.
+    #[test]
+    fn the_111_capabilities_document_is_a_wmt_ms_capabilities_document() {
+        let doc = build(None);
+        let xml = capabilities_111_from_130(&doc.xml).unwrap();
+        assert!(xml.contains("<!DOCTYPE WMT_MS_Capabilities SYSTEM \"http://schemas.opengis.net/wms/1.1.1/WMS_MS_Capabilities.dtd\">"));
+        assert!(xml.contains("<WMT_MS_Capabilities version=\"1.1.1\">"));
+        assert!(xml.contains("<Name>OGC:WMS</Name>"));
+        for absent in [
+            "<CRS>",
+            " CRS=",
+            "EX_GeographicBoundingBox",
+            "xmlns=\"http://www.opengis.net/wms\"",
+            "MaxWidth",
+            "LayerLimit",
+            "1.3.0",
+        ] {
+            assert!(!xml.contains(absent), "{absent}");
+        }
+        assert!(xml.contains("<SRS>EPSG:4326</SRS>") && xml.contains("<LatLonBoundingBox "));
+        assert!(xml.contains("<Extent name=\"RUN\""));
+        // same named layers in both documents
+        let names = |text: &str| -> Vec<String> {
+            let mut names: Vec<String> = text
+                .split("<Layer")
+                .skip(1)
+                .filter_map(|l| {
+                    let l = &l[..l.find("<Title>")?];
+                    Some(l[l.find("<Name>")? + 6..l.find("</Name>")?].to_string())
+                })
+                .collect();
+            names.sort();
+            names
+        };
+        assert!(!names(&doc.xml).is_empty());
+        assert_eq!(names(&doc.xml), names(&xml));
+        // the service URL is still filled per request
+        assert!(xml.contains(BASE_URL_PLACEHOLDER));
+        let filled = fill_base_url(&xml, "https://weather.example.org");
+        assert!(filled.contains("xlink:href=\"https://weather.example.org/wms?\""));
+        assert!(!filled.contains(BASE_URL_XML_SAFE_TOKEN) && !filled.contains('\u{1}'));
+    }
+
+    /// The generated 1.1.1 capabilities document and exception report are
+    /// valid against the OGC DTDs (copies under tests/data/wms_1_1_1). Needs
+    /// `xmllint`; without it only the structural tests above apply.
+    #[test]
+    fn the_111_documents_validate_against_the_ogc_dtds() {
+        let data = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/wms_1_1_1");
+        let have_xmllint = std::process::Command::new("xmllint")
+            .arg("--version")
+            .output()
+            .is_ok();
+        if !have_xmllint {
+            eprintln!("xmllint not found: DTD validation skipped");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("wx036-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let validate = |name: &str, dtd: &str, xml: &str| {
+            let file = dir.join(name);
+            std::fs::write(&file, xml).unwrap();
+            let out = std::process::Command::new("xmllint")
+                .args(["--noout", "--nonet", "--dtdvalid"])
+                .arg(data.join(dtd))
+                .arg(&file)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{name} is not valid against {dtd}:\n{}",
+                String::from_utf8_lossy(&out.stderr)
+                    .lines()
+                    .take(40)
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            );
+        };
+        // full document (CITE layers included) and a layer-filtered one
+        for (name, doc) in [
+            ("caps_full.xml", build(None)),
+            (
+                "caps_filtered.xml",
+                build(Some(&["hrrr_TMP", "hrrr_WIND_BARBS"])),
+            ),
+        ] {
+            let xml = capabilities_111_from_130(&doc.xml).unwrap();
+            validate(
+                name,
+                "WMS_MS_Capabilities.dtd",
+                &fill_base_url(&xml, "https://weather.example.org"),
+            );
+        }
+        validate(
+            "exception.xml",
+            "exception_1_1_1.dtd",
+            &crate::wms_versions::exception_xml_111("InvalidCRS", "SRS 'x&y' <is> not supported"),
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The exception form follows VERSION; image exceptions need a GetMap with
+    /// a usable size.
+    #[test]
+    fn exception_style_follows_the_request() {
+        let style = |pairs: &[(&str, &str)]| {
+            exception_style(&WmsParams::from_query_pairs(pairs.iter().copied()))
+        };
+        let s = style(&[
+            ("REQUEST", "GetMap"),
+            ("VERSION", "1.1.1"),
+            ("SRS", "EPSG:4326"),
+        ]);
+        assert_eq!(s.version, WmsVersion::V1_1_1);
+        assert_eq!(s.format, ExceptionFormat::Xml);
+        assert_eq!(style(&[("REQUEST", "GetMap")]).version, WmsVersion::V1_3_0);
+        assert_eq!(style(&[("WMTVER", "1.0.0")]).version, WmsVersion::V1_1_1);
+        assert_eq!(
+            style(&[("version", "1.3.0"), ("WMTVER", "1.0.0")]).version,
+            WmsVersion::V1_3_0
+        );
+
+        let s = style(&[
+            ("request", "getmap"),
+            ("version", "1.1.1"),
+            ("exceptions", "application/vnd.ogc.se_inimage"),
+            ("width", "300"),
+            ("height", "200"),
+            ("format", "image/jpeg"),
+            ("transparent", "true"),
+            ("bgcolor", "0x102030"),
+        ]);
+        assert_eq!(s.format, ExceptionFormat::InImage);
+        assert_eq!(
+            s.image,
+            Some(ExceptionImage {
+                width: 300,
+                height: 200,
+                format: "image/jpeg".to_string(),
+                transparent: true,
+                bgcolor: Some([16, 32, 48]),
+            })
+        );
+        // unsupported FORMAT: the image is a PNG; bad size or not a GetMap: no image
+        let s = style(&[
+            ("REQUEST", "GetMap"),
+            ("EXCEPTIONS", "BLANK"),
+            ("FORMAT", "image/gif"),
+        ]);
+        assert_eq!(
+            s.image.as_ref().map(|i| i.format.as_str()),
+            Some("image/png")
+        );
+        assert_eq!(
+            s.image.as_ref().map(|i| (i.width, i.height)),
+            Some((256, 256))
+        );
+        assert!(style(&[
+            ("REQUEST", "GetMap"),
+            ("EXCEPTIONS", "BLANK"),
+            ("WIDTH", "0")
+        ])
+        .image
+        .is_none());
+        assert!(style(&[
+            ("REQUEST", "GetMap"),
+            ("EXCEPTIONS", "BLANK"),
+            ("WIDTH", "999999")
+        ])
+        .image
+        .is_none());
+        assert!(
+            style(&[("REQUEST", "GetFeatureInfo"), ("EXCEPTIONS", "BLANK")])
+                .image
+                .is_none()
+        );
+        assert!(
+            style(&[("REQUEST", "GetCapabilities"), ("EXCEPTIONS", "INIMAGE")])
+                .image
+                .is_none()
+        );
+    }
+
+    /// 1.1.1 request parameters: SRS, x,y BBOX order for EPSG:4326, X / Y.
+    #[test]
+    fn the_111_request_parameters_are_read_as_111() {
+        let p = WmsParams::from_query_pairs([
+            ("VERSION", "1.1.1"),
+            ("REQUEST", "GetFeatureInfo"),
+            ("SRS", "EPSG:4326"),
+            ("BBOX", "-100,30,-90,40"),
+            ("X", "10"),
+            ("Y", "20"),
+        ]);
+        assert_eq!(p.crs.as_deref(), Some("EPSG:4326"));
+        assert_eq!(
+            (p.i_raw.as_deref(), p.j_raw.as_deref()),
+            (Some("10"), Some("20"))
+        );
+        // 1.1.1: minx,miny,maxx,maxy = lon,lat
+        assert_eq!(
+            parse_map_bbox(
+                p.bbox.as_deref().unwrap(),
+                p.crs.as_deref(),
+                p.version.as_deref()
+            )
+            .unwrap(),
+            [-100.0, 30.0, -90.0, 40.0]
+        );
+        // the same numbers in a 1.3.0 EPSG:4326 request are lat,lon
+        assert_eq!(
+            parse_map_bbox("30,-100,40,-90", Some("EPSG:4326"), Some("1.3.0")).unwrap(),
+            [-100.0, 30.0, -90.0, 40.0]
+        );
+        assert!(validate_crs(p.crs.as_deref()).is_ok());
     }
 
     /// WX-028: an explicit RUN must be one of the advertised runs.
@@ -2967,8 +3290,17 @@ mod tests {
         let Ok(path) = std::env::var("WMS_CAPS_OUT") else {
             return;
         };
-        let xml = fill_base_url(&build(None).xml, "https://weather.example.org");
-        std::fs::write(path, xml).unwrap();
+        let doc = build(None);
+        let xml = fill_base_url(&doc.xml, "https://weather.example.org");
+        std::fs::write(&path, xml).unwrap();
+        // the WMS 1.1.1 form next to it: `xmllint --noout --dtdvalid
+        // tests/data/wms_1_1_1/WMS_MS_Capabilities.dtd <path>.111.xml`
+        let xml_111 = capabilities_111_from_130(&doc.xml).unwrap();
+        std::fs::write(
+            format!("{path}.111.xml"),
+            fill_base_url(&xml_111, "https://weather.example.org"),
+        )
+        .unwrap();
     }
 
     // ------------------------------------------------------------------

@@ -25,6 +25,8 @@ struct CachedCapabilities {
 /// - Configuration reload
 pub struct CapabilitiesCache {
     wms_xml: RwLock<Option<CachedCapabilities>>,
+    /// WMS 1.1.1 form of `wms_xml`, derived from it on first use
+    wms_111_xml: RwLock<Option<String>>,
     wmts_xml: RwLock<Option<CachedCapabilities>>,
     ttl: Duration,
 }
@@ -35,6 +37,7 @@ impl CapabilitiesCache {
         info!(ttl_secs = ttl_secs, "Initializing capabilities cache");
         Self {
             wms_xml: RwLock::new(None),
+            wms_111_xml: RwLock::new(None),
             wmts_xml: RwLock::new(None),
             ttl: Duration::from_secs(ttl_secs),
         }
@@ -53,14 +56,26 @@ impl CapabilitiesCache {
         None
     }
 
-    /// Store WMS capabilities in cache.
+    /// Store WMS capabilities in cache. The 1.1.1 form of the previous
+    /// document is dropped with it.
     pub async fn set_wms(&self, xml: String) {
         let mut guard = self.wms_xml.write().await;
+        *self.wms_111_xml.write().await = None;
         *guard = Some(CachedCapabilities {
             xml,
             generated_at: Instant::now(),
         });
         debug!("WMS capabilities cached");
+    }
+
+    /// The WMS 1.1.1 form of the cached WMS document, if it has been derived.
+    pub async fn get_wms_111(&self) -> Option<String> {
+        self.wms_111_xml.read().await.clone()
+    }
+
+    /// Store the WMS 1.1.1 form of the document currently in the WMS slot.
+    pub async fn set_wms_111(&self, xml: String) {
+        *self.wms_111_xml.write().await = Some(xml);
     }
 
     /// Get cached WMTS capabilities if still valid.
@@ -91,6 +106,7 @@ impl CapabilitiesCache {
     pub async fn invalidate(&self) {
         let mut wms_guard = self.wms_xml.write().await;
         let mut wmts_guard = self.wmts_xml.write().await;
+        *self.wms_111_xml.write().await = None;
         *wms_guard = None;
         *wmts_guard = None;
         debug!("Capabilities cache invalidated");

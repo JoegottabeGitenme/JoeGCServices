@@ -152,28 +152,33 @@ impl MapSizeLimits {
 /// capabilities cache.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum WmsVersion {
-    /// WMS 1.3.0 (ISO 19128) — the only capabilities schema implemented.
+    /// WMS 1.1.1 (OGC 01-068r3): `WMT_MS_Capabilities`, `SRS`, x,y axis order,
+    /// `application/vnd.ogc.se_xml` exceptions. See `wms_versions`.
+    V1_1_1,
+    /// WMS 1.3.0 (ISO 19128).
     V1_3_0,
 }
 
 impl WmsVersion {
     /// Every supported version, ascending.
-    pub const SUPPORTED: &'static [WmsVersion] = &[WmsVersion::V1_3_0];
+    pub const SUPPORTED: &'static [WmsVersion] = &[WmsVersion::V1_1_1, WmsVersion::V1_3_0];
 
     /// The version string as written in documents.
     pub fn as_str(self) -> &'static str {
         match self {
+            WmsVersion::V1_1_1 => "1.1.1",
             WmsVersion::V1_3_0 => "1.3.0",
         }
     }
 
     fn number(self) -> (u32, u32, u32) {
         match self {
+            WmsVersion::V1_1_1 => (1, 1, 1),
             WmsVersion::V1_3_0 => (1, 3, 0),
         }
     }
 
-    /// Version negotiation for GetCapabilities (WMS 1.3.0 6.2.4).
+    /// Version negotiation (WMS 1.3.0 6.2.4, same rule in WMS 1.1.1 6.2.4).
     ///
     /// - no VERSION: the highest supported version;
     /// - a supported version: that version;
@@ -181,8 +186,11 @@ impl WmsVersion {
     ///   lowest supported version if the request is lower than all of them;
     /// - not a version number at all: the highest supported version.
     ///
-    /// With a single supported version every request negotiates to 1.3.0, which
-    /// is what 6.2.4 requires of a 1.3.0-only server asked for 1.1.1 or 9.9.9.
+    /// So `1.1.1` is 1.1.1, `1.2.0` is 1.1.1 (highest below it), `1.0.0` and
+    /// `1.1.0` are 1.1.1 (lowest supported), `1.3.0`, `1.4` and `9.9.9` are 1.3.0.
+    ///
+    /// The same rule picks the form of the exceptions of a GetMap /
+    /// GetFeatureInfo request from its VERSION.
     pub fn negotiate(requested: Option<&str>) -> WmsVersion {
         let highest = *Self::SUPPORTED.last().expect("at least one version");
         let lowest = Self::SUPPORTED[0];
@@ -629,9 +637,39 @@ mod tests {
             Some("<script>"),
         ] {
             let v = WmsVersion::negotiate(requested);
-            assert_eq!(v, WmsVersion::V1_3_0, "{requested:?}");
-            assert_eq!(v.as_str(), "1.3.0");
+            assert!(WmsVersion::SUPPORTED.contains(&v), "{requested:?}");
+            assert!(["1.1.1", "1.3.0"].contains(&v.as_str()));
         }
+    }
+
+    /// WX-036: negotiation between the two implemented versions, per 6.2.4.
+    #[test]
+    fn negotiation_follows_the_standard_between_111_and_130() {
+        use WmsVersion::*;
+        for (requested, expected) in [
+            (None, V1_3_0),
+            (Some("1.3.0"), V1_3_0),
+            (Some("1.3"), V1_3_0),
+            (Some("1.1.1"), V1_1_1),
+            (Some(" 1.1.1 "), V1_1_1),
+            // unknown, above the lowest: the highest supported below it
+            (Some("1.2.0"), V1_1_1),
+            (Some("1.1.2"), V1_1_1),
+            (Some("1.3.1"), V1_3_0),
+            (Some("1.4.0"), V1_3_0),
+            (Some("9.9.9"), V1_3_0),
+            // below everything: the lowest supported
+            (Some("1.1.0"), V1_1_1),
+            (Some("1.0.0"), V1_1_1),
+            (Some("0.9"), V1_1_1),
+            // not a version number: the highest
+            (Some(""), V1_3_0),
+            (Some("garbage"), V1_3_0),
+            (Some("1.1.1\"><x/>"), V1_3_0),
+        ] {
+            assert_eq!(WmsVersion::negotiate(requested), expected, "{requested:?}");
+        }
+        assert!(V1_1_1 < V1_3_0);
     }
 
     #[test]
