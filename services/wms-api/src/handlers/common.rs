@@ -251,6 +251,46 @@ impl DimensionParams {
         }
     }
 
+    /// Dimensions as GetFeatureInfo reads them for one layer.
+    ///
+    /// WMS 1.3.0 7.4.3.2 requires the map-request part of GetFeatureInfo to be
+    /// interpreted exactly as GetMap interprets it, so this is
+    /// [`parse_for_layer`](Self::parse_for_layer) — FORECAST / RUN for forecast
+    /// models, TIME for observation layers — with one addition kept for
+    /// backwards compatibility: on a forecast layer with no FORECAST parameter,
+    /// `TIME=<non-negative integer>` is read as the forecast hour. That is the
+    /// form GetFeatureInfo used to require and the bundled web client still
+    /// sends. An explicit FORECAST always wins.
+    pub fn parse_for_feature_info(
+        &self,
+        model: &str,
+        registry: &ModelDimensionRegistry,
+    ) -> (
+        Option<u32>,
+        Option<chrono::DateTime<chrono::Utc>>,
+        Option<chrono::DateTime<chrono::Utc>>,
+    ) {
+        let (mut forecast_hour, observation_time, reference_time) =
+            self.parse_for_layer(model, registry);
+        let forecast_given = self.forecast.as_deref().is_some_and(|f| !f.is_empty());
+        if !registry.is_observation(model) && !forecast_given {
+            if let Some(hour) = self.legacy_time_forecast_hour() {
+                forecast_hour = Some(hour);
+            }
+        }
+        (forecast_hour, observation_time, reference_time)
+    }
+
+    /// `TIME` when it is a bare forecast-hour integer (legacy GetFeatureInfo form).
+    pub fn legacy_time_forecast_hour(&self) -> Option<u32> {
+        let t = self.time.as_deref()?;
+        if !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit()) {
+            t.parse::<u32>().ok()
+        } else {
+            None
+        }
+    }
+
     /// Get the effective elevation value, treating "default" as None.
     /// Per WMTS 1.0.0 spec, "default" means use the advertised default value.
     pub fn effective_elevation(&self) -> Option<&str> {

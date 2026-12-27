@@ -548,9 +548,86 @@ fn char_f_ogc_07_time_is_ignored_on_forecast_layers() {
         dims(Some("2026-12-01T06:00:00Z"), None, None).parse_for_layer("gfs", &r),
         (None, None, None)
     );
-    // ... while GetFeatureInfo (wms.rs:1027-1047) reads ONLY `TIME` (as an integer forecast
-    // hour or an ISO instant) and never RUN / FORECAST, so the two operations cannot be given
-    // the same forecast hour with the same parameters. See F-OGC-04.
+    // ... while GetFeatureInfo used to read ONLY `TIME` (as an integer forecast hour or an ISO
+    // instant) and never RUN / FORECAST. Fixed by WX-024, see the next test.
+}
+
+/// F-OGC-04 (WX-024). GetFeatureInfo resolves the dimension parameters exactly as GetMap
+/// does (WMS 1.3.0 7.4.3.2), so the same parameter set names the same dataset in both.
+#[test]
+fn ok_f_ogc_04_getfeatureinfo_reads_dimensions_like_getmap() {
+    let r = registry();
+    let t = "2026-12-01T06:30:00Z";
+    let cases = [
+        dims(None, None, Some("48")),
+        dims(None, Some("2026-12-01T00:00:00Z"), Some("6")),
+        dims(None, Some("latest"), None),
+        dims(Some(t), None, None),
+        dims(Some(t), None, Some("12")),
+        dims(None, None, None),
+    ];
+    for d in &cases {
+        for model in ["gfs", "hrrr", "mrms"] {
+            assert_eq!(
+                d.parse_for_feature_info(model, &r),
+                d.parse_for_layer(model, &r),
+                "{model} {d:?}: GetFeatureInfo and GetMap disagree"
+            );
+        }
+    }
+    // The ticket's trigger: FORECAST=48 must query f048, not the default hour.
+    assert_eq!(
+        dims(None, None, Some("48"))
+            .parse_for_feature_info("gfs", &r)
+            .0,
+        Some(48)
+    );
+    // Observation layer: TIME is the instant, as in GetMap.
+    let want = chrono::DateTime::parse_from_rfc3339(t)
+        .unwrap()
+        .with_timezone(&chrono::Utc);
+    assert_eq!(
+        dims(Some(t), None, None).parse_for_feature_info("mrms", &r),
+        (None, Some(want), None)
+    );
+}
+
+/// Backwards compatibility kept by WX-024: GetFeatureInfo used to take the forecast hour
+/// as `TIME=<integer>` and the bundled web client (web/app.js) still sends that. It is
+/// honoured on forecast layers when FORECAST is absent; FORECAST wins when both are given;
+/// it never applies to observation layers.
+#[test]
+fn ok_f_ogc_04_getfeatureinfo_legacy_integer_time_is_a_forecast_hour() {
+    let r = registry();
+    assert_eq!(
+        dims(Some("6"), None, None).parse_for_feature_info("gfs", &r),
+        (Some(6), None, None)
+    );
+    assert_eq!(
+        dims(Some("6"), None, Some("48"))
+            .parse_for_feature_info("gfs", &r)
+            .0,
+        Some(48)
+    );
+    assert_eq!(
+        dims(Some("6"), None, Some(""))
+            .parse_for_feature_info("gfs", &r)
+            .0,
+        Some(6)
+    );
+    for not_an_hour in ["", "-6", "+6", "6.0", "six", "2026-12-01T06:30:00Z"] {
+        assert_eq!(
+            dims(Some(not_an_hour), None, None)
+                .parse_for_feature_info("gfs", &r)
+                .0,
+            None,
+            "TIME={not_an_hour:?}"
+        );
+    }
+    assert_eq!(
+        dims(Some("6"), None, None).parse_for_feature_info("mrms", &r),
+        (None, None, None)
+    );
 }
 
 /// The FORECAST default advertised in WMS capabilities is the string "N hours"

@@ -1032,30 +1032,15 @@ async fn wms_get_feature_info(state: Arc<AppState>, params: WmsParams) -> Respon
         }
     };
 
-    // Parse TIME parameter - can be either:
-    // 1. A forecast hour integer (e.g., "6" for GFS/HRRR forecast models)
-    // 2. An ISO 8601 timestamp (e.g., "2024-12-21T21:01:00Z" for GOES satellite/observation data)
-    let (forecast_hour, valid_time): (Option<u32>, Option<chrono::DateTime<chrono::Utc>>) =
-        if let Some(time_str) = params.time.as_ref() {
-            // First try parsing as integer (forecast hour)
-            if let Ok(hour) = time_str.parse::<u32>() {
-                (Some(hour), None)
-            } else {
-                // Try parsing as ISO 8601 timestamp
-                use chrono::{DateTime, Utc};
-                if let Ok(dt) = DateTime::parse_from_rfc3339(time_str) {
-                    (None, Some(dt.with_timezone(&Utc)))
-                } else if let Ok(dt) = time_str.parse::<DateTime<Utc>>() {
-                    (None, Some(dt))
-                } else {
-                    // Could not parse - log warning but continue
-                    tracing::warn!(time = %time_str, "Could not parse TIME parameter as forecast hour or ISO timestamp");
-                    (None, None)
-                }
-            }
-        } else {
-            (None, None)
-        };
+    // Dimension parameters: the same set GetMap reads (TIME for observation layers,
+    // RUN + FORECAST for forecast models, ELEVATION), resolved per layer below so
+    // that GetFeatureInfo answers for the data GetMap draws (WMS 1.3.0 7.4.3.2).
+    let dimensions = DimensionParams {
+        time: params.time.clone(),
+        run: params.run.clone(),
+        forecast: params.forecast.clone(),
+        elevation: params.elevation.clone(),
+    };
 
     // Parse ELEVATION parameter
     let elevation = params.elevation.clone();
@@ -1069,8 +1054,9 @@ async fn wms_get_feature_info(state: Arc<AppState>, params: WmsParams) -> Respon
         j = j,
         crs = crs,
         info_format = ?info_format,
-        forecast_hour = ?forecast_hour,
-        valid_time = ?valid_time,
+        time = ?dimensions.time,
+        run = ?dimensions.run,
+        forecast = ?dimensions.forecast,
         elevation = ?elevation,
         "GetFeatureInfo request"
     );
@@ -1203,6 +1189,11 @@ async fn wms_get_feature_info(state: Arc<AppState>, params: WmsParams) -> Respon
 
         // Get layer configs for unit conversion
         let layer_configs = state.layer_configs.read().await;
+
+        // Resolve the dimensions for this layer's model exactly as GetMap does
+        let model = layer.split('_').next().unwrap_or(layer);
+        let (forecast_hour, valid_time, _reference_time) =
+            dimensions.parse_for_feature_info(model, &state.model_dimensions);
 
         match crate::rendering::query_point_value(
             &state.catalog,

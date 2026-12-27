@@ -101,6 +101,7 @@ pub async fn query_point_value(
             lon,
             lat,
             forecast_hour,
+            valid_time,
             level,
         )
         .await;
@@ -272,6 +273,77 @@ pub async fn query_point_value(
     }])
 }
 
+/// Catalog entry for one wind component (`UGRD` / `VGRD`).
+///
+/// Selection order matches the scalar path in [`query_point_value`]: an explicit
+/// valid time (observation-style TIME) first, then forecast hour / level, then
+/// the latest run's earliest forecast.
+async fn find_wind_component(
+    catalog: &Catalog,
+    model: &str,
+    component: &str,
+    forecast_hour: Option<u32>,
+    valid_time: Option<chrono::DateTime<chrono::Utc>>,
+    level: Option<&str>,
+) -> Result<storage::CatalogEntry, String> {
+    let failed = |e| format!("Failed to get {}: {}", component, e);
+    if let Some(vt) = valid_time {
+        let found = match level {
+            Some(lev) => catalog
+                .find_by_time_and_level(model, component, vt, lev)
+                .await
+                .map_err(failed)?,
+            None => catalog
+                .find_by_time(model, component, vt)
+                .await
+                .map_err(failed)?,
+        };
+        return found.ok_or_else(|| {
+            format!(
+                "No data found: no {} data available at time {}",
+                component, vt
+            )
+        });
+    }
+    match (forecast_hour, level) {
+        (Some(hour), Some(lev)) => catalog
+            .find_by_forecast_hour_and_level(model, component, hour, lev)
+            .await
+            .map_err(failed)?
+            .ok_or_else(|| {
+                format!(
+                    "No data found: no {} data available for hour {} level {}",
+                    component, hour, lev
+                )
+            }),
+        (Some(hour), None) => catalog
+            .find_by_forecast_hour(model, component, hour)
+            .await
+            .map_err(failed)?
+            .ok_or_else(|| {
+                format!(
+                    "No data found: no {} data available for hour {}",
+                    component, hour
+                )
+            }),
+        (None, Some(lev)) => catalog
+            .get_latest_run_earliest_forecast_at_level(model, component, lev)
+            .await
+            .map_err(failed)?
+            .ok_or_else(|| {
+                format!(
+                    "No data found: no {} data available at level {}",
+                    component, lev
+                )
+            }),
+        (None, None) => catalog
+            .get_latest_run_earliest_forecast(model, component)
+            .await
+            .map_err(failed)?
+            .ok_or_else(|| format!("No data found: no {} data available", component)),
+    }
+}
+
 /// Query wind barbs value (combines UGRD and VGRD) using Zarr data
 pub async fn query_wind_barbs_value(
     catalog: &Catalog,
@@ -280,57 +352,16 @@ pub async fn query_wind_barbs_value(
     lon: f64,
     lat: f64,
     forecast_hour: Option<u32>,
+    valid_time: Option<chrono::DateTime<chrono::Utc>>,
     level: Option<&str>,
 ) -> Result<Vec<wms_protocol::FeatureInfo>, String> {
     use wms_protocol::{FeatureInfo, Location};
 
-    // Load U component, optionally at a specific level
-    let u_entry = match (forecast_hour, level) {
-        (Some(hour), Some(lev)) => catalog
-            .find_by_forecast_hour_and_level(model, "UGRD", hour, lev)
-            .await
-            .map_err(|e| format!("Failed to get UGRD: {}", e))?
-            .ok_or_else(|| format!("No UGRD data available for hour {} level {}", hour, lev))?,
-        (Some(hour), None) => catalog
-            .find_by_forecast_hour(model, "UGRD", hour)
-            .await
-            .map_err(|e| format!("Failed to get UGRD: {}", e))?
-            .ok_or_else(|| format!("No UGRD data available for hour {}", hour))?,
-        (None, Some(lev)) => catalog
-            .get_latest_run_earliest_forecast_at_level(model, "UGRD", lev)
-            .await
-            .map_err(|e| format!("Failed to get UGRD: {}", e))?
-            .ok_or_else(|| format!("No UGRD data available at level {}", lev))?,
-        (None, None) => catalog
-            .get_latest_run_earliest_forecast(model, "UGRD")
-            .await
-            .map_err(|e| format!("Failed to get UGRD: {}", e))?
-            .ok_or_else(|| "No UGRD data available".to_string())?,
-    };
-
-    // Load V component, optionally at a specific level
-    let v_entry = match (forecast_hour, level) {
-        (Some(hour), Some(lev)) => catalog
-            .find_by_forecast_hour_and_level(model, "VGRD", hour, lev)
-            .await
-            .map_err(|e| format!("Failed to get VGRD: {}", e))?
-            .ok_or_else(|| format!("No VGRD data available for hour {} level {}", hour, lev))?,
-        (Some(hour), None) => catalog
-            .find_by_forecast_hour(model, "VGRD", hour)
-            .await
-            .map_err(|e| format!("Failed to get VGRD: {}", e))?
-            .ok_or_else(|| format!("No VGRD data available for hour {}", hour))?,
-        (None, Some(lev)) => catalog
-            .get_latest_run_earliest_forecast_at_level(model, "VGRD", lev)
-            .await
-            .map_err(|e| format!("Failed to get VGRD: {}", e))?
-            .ok_or_else(|| format!("No VGRD data available at level {}", lev))?,
-        (None, None) => catalog
-            .get_latest_run_earliest_forecast(model, "VGRD")
-            .await
-            .map_err(|e| format!("Failed to get VGRD: {}", e))?
-            .ok_or_else(|| "No VGRD data available".to_string())?,
-    };
+    // Load U and V components for the same time / level selection the map uses
+    let u_entry =
+        find_wind_component(catalog, model, "UGRD", forecast_hour, valid_time, level).await?;
+    let v_entry =
+        find_wind_component(catalog, model, "VGRD", forecast_hour, valid_time, level).await?;
 
     // Ensure both components have Zarr metadata
     if u_entry.zarr_metadata.is_none() {
