@@ -54,7 +54,7 @@ collections:
         valid_range: { min: 0, max: 2 }  # meters
       - name: FZRA06
         levels: [surface]
-        valid_range: { min: 0, max: 0.5 }  # meters
+        valid_range: { min: 0, max: 200 }  # kg/m^2 (mm of flat ice, FICEAC)
       - name: PSNOW06
         levels: [surface]
         valid_range: { min: 0, max: 100 }  # percent
