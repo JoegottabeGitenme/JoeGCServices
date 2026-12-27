@@ -1971,6 +1971,79 @@ fn finding_pdt_4_48_level_and_time_are_read_from_template_4_0_octets() {
         "wgrib2: 2 m above ground, valid {}",
         w.end_ft
     );
+    // a chemical / aerosol field is never the plain field of its parameter code
+    assert!(!pd.product.is_deterministic());
+
+    // Every other template with a horizontal-level block that this wgrib2 can write
+    let mut bad = Vec::new();
+    let mut checked = Vec::new();
+    for t in [
+        1u16, 2, 5, 6, 8, 9, 10, 11, 12, 15, 40, 41, 42, 43, 45, 46, 47, 49,
+    ] {
+        let out = tmp_dir().join(format!("p_pdt{t}.grib2"));
+        let _ = std::fs::remove_file(&out);
+        let made = Command::new("wgrib2")
+            .args([p(&base), "-set_pdt", &format!("+{t}"), "-grib", p(&out)])
+            .output()
+            .unwrap();
+        if !made.status.success() || !out.exists() {
+            continue;
+        }
+        let Some(w) = inventory(&out).into_iter().next() else {
+            continue;
+        };
+        if w.pdt != t {
+            continue;
+        }
+        let m = &read_all(&out)[0];
+        let pd = &m.product_definition;
+        // -set_pdt leaves the statistical block of 4.8-4.12 / 4.42+ all-missing, so those
+        // have no meaningful time; the level proves the layout.
+        let statistical = matches!(t, 8..=12 | 42 | 43 | 46 | 47);
+        let time = |s: String| if statistical { String::new() } else { s };
+        let got = (
+            pd.template,
+            pd.level_type,
+            pd.level_value,
+            time(ts(m.valid_time())),
+        );
+        let want = (
+            t,
+            w.lvl1_type,
+            w.lvl1_value.unwrap_or(-1.0) as u32,
+            time(w.end_ft.clone()),
+        );
+        if got != want {
+            bad.push(format!("PDT 4.{t}: parser {got:?}, wgrib2 {want:?}"));
+        }
+        checked.push(t);
+    }
+    eprintln!("templates checked against wgrib2: {checked:?}");
+    assert!(checked.len() >= 8, "wgrib2 made only {checked:?}");
+    report(bad);
+
+    // A template without a known layout has no level and no lead time
+    let mut raw = std::fs::read(&f).unwrap();
+    let s4 = (16..raw.len() - 5)
+        .scan(16usize, |off, _| {
+            let here = *off;
+            if here + 5 > raw.len() {
+                return None;
+            }
+            *off += u32::from_be_bytes([raw[here], raw[here + 1], raw[here + 2], raw[here + 3]])
+                as usize;
+            Some(here)
+        })
+        .find(|off| raw[off + 4] == 4)
+        .unwrap();
+    raw[s4 + 7..s4 + 9].copy_from_slice(&1000u16.to_be_bytes());
+    let mut r = Grib2Reader::new(Bytes::from(raw), Arc::new(Grib2Tables::new()));
+    let pd = r.next_message().unwrap().unwrap().product_definition;
+    assert_eq!(
+        (pd.template, pd.level_type, pd.lead_minutes),
+        (1000, 255, 0)
+    );
+    assert!(!pd.product.is_deterministic());
 }
 
 /// Packings the build cannot decode (IEEE 5.4, CCSDS/AEC 5.42 - the `grib` crate's

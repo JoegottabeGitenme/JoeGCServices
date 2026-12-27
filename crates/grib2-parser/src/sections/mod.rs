@@ -665,7 +665,45 @@ pub fn parse_product_definition_at(
     let parameter_category = section_data[9];
     let parameter_number = section_data[10];
     let template = u16::from_be_bytes([section_data[7], section_data[8]]);
-    let (product, time_range) = product_kind_and_time_range(section_data, template, reference);
+
+    // Where the "horizontal level at a point in time" block (generating process ... second
+    // fixed surface) sits depends on the template: the chemical and aerosol templates put
+    // their constituent description before it. A template this parser has no layout for
+    // gets NO level and NO lead time rather than ones made of unrelated octets.
+    let Some((base_template, shift)) = horizontal_layout(template) else {
+        return Ok(ProductDefinition {
+            template,
+            product: ProductKind::Other { template },
+            time_range: None,
+            parameter_category,
+            parameter_number,
+            parameter_short_name: tables.get_parameter_name(
+                discipline,
+                parameter_category,
+                parameter_number,
+            ),
+            level_type: 255,
+            level_value: 0,
+            level_scale_factor: 0,
+            level_value_scaled: f64::NAN,
+            second_level: None,
+            level_description: format!("unknown (product template 4.{template})"),
+            forecast_hour: 0,
+            lead_minutes: 0,
+        });
+    };
+    // From here on octet numbers are those of template 4.0; `section_data` is re-based so
+    // that they hold for this template too.
+    let section_full = section_data;
+    let section_data = &section_full[shift.min(section_full.len())..];
+    let (product, time_range) = product_kind_and_time_range(section_data, base_template, reference);
+    // A constituent (4.40-4.49) is part of the field's identity and is not parsed: such a
+    // field is never "the" deterministic field of its parameter code.
+    let product = if shift > 0 {
+        ProductKind::Other { template }
+    } else {
+        product
+    };
 
     // For template 0 (analysis/forecast at horizontal level):
     // Byte 17: Indicator of unit of time range (Code Table 4.4: 0 minute, 1 hour, ...)
@@ -735,6 +773,31 @@ pub fn parse_product_definition_at(
         forecast_hour,
         lead_minutes,
     })
+}
+
+/// Layout of a product definition template: `(equivalent plain template, octets inserted
+/// before the generating-process block)`, or `None` for a template without that block or
+/// one this parser does not know.
+///
+/// Templates 4.0-4.15 share the layout of 4.0 up to the second fixed surface. 4.40-4.43 put
+/// the atmospheric chemical constituent type (2 octets) first; 4.45-4.47 the aerosol type
+/// and size interval (13 octets); 4.48 and 4.49 aerosol type, size and wavelength intervals
+/// (24 octets). What follows is laid out as in 4.0 / 4.1 / 4.8 / 4.11. (4.44 is left out:
+/// its forecast time is 2 octets in files written to the original specification.)
+fn horizontal_layout(template: u16) -> Option<(u16, usize)> {
+    match template {
+        0..=15 => Some((template, 0)),
+        40 => Some((0, 2)),
+        41 => Some((1, 2)),
+        42 => Some((8, 2)),
+        43 => Some((11, 2)),
+        45 => Some((1, 13)),
+        46 => Some((8, 13)),
+        47 => Some((11, 13)),
+        48 => Some((0, 24)),
+        49 => Some((1, 24)),
+        _ => None,
+    }
 }
 
 /// A GRIB2 one-octet sign-magnitude integer (scale factors).
