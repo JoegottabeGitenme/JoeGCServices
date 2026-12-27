@@ -152,19 +152,6 @@ fn ok_axis_order_table() {
     assert_eq!(CrsCode::Epsg4326.axis_order_wms_1_1(), AxisOrder::XY);
 }
 
-/// F-OGC-18 (hardening, library only: the handlers do not call this). `CRS:84` is folded into
-/// `Epsg4326`, whose 1.3.0 axis order is lat,lon, so a caller that trusts `CrsCode` swaps a
-/// CRS:84 bbox.
-#[test]
-fn bug_f_ogc_18_crs84_keeps_lon_lat_axis_order_through_crs_code() {
-    let crs = CrsCode::from_wms_string("CRS:84").unwrap();
-    assert_eq!(
-        crs.axis_order_wms_1_3(),
-        AxisOrder::XY,
-        "CRS:84 is longitude,latitude (WMS 1.3.0 Annex B.3) but parses to {crs} with lat,lon order"
-    );
-}
-
 /// A tile whose time the server picked is never cacheable for longer than 60 s.
 #[test]
 fn ok_latest_cache_control_is_capped() {

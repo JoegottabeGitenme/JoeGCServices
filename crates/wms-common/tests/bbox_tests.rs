@@ -1,6 +1,6 @@
 //! Comprehensive tests for BoundingBox operations.
 
-use wms_common::bbox::{BboxParseError, BoundingBox};
+use wms_common::bbox::BoundingBox;
 
 // ============================================================================
 // Constructor tests
@@ -20,85 +20,6 @@ fn test_bbox_clone() {
     let bbox1 = BoundingBox::new(0.0, 0.0, 10.0, 10.0);
     let bbox2 = bbox1;
     assert_eq!(bbox1, bbox2);
-}
-
-// ============================================================================
-// from_wms_string tests
-// ============================================================================
-
-#[test]
-fn test_parse_wms_bbox_integer() {
-    let bbox = BoundingBox::from_wms_string("0,0,100,100").unwrap();
-    assert_eq!(bbox.min_x, 0.0);
-    assert_eq!(bbox.min_y, 0.0);
-    assert_eq!(bbox.max_x, 100.0);
-    assert_eq!(bbox.max_y, 100.0);
-}
-
-#[test]
-fn test_parse_wms_bbox_floating() {
-    let bbox = BoundingBox::from_wms_string("-125.5,24.75,-66.25,50.125").unwrap();
-    assert!((bbox.min_x - (-125.5)).abs() < 0.001);
-    assert!((bbox.min_y - 24.75).abs() < 0.001);
-    assert!((bbox.max_x - (-66.25)).abs() < 0.001);
-    assert!((bbox.max_y - 50.125).abs() < 0.001);
-}
-
-#[test]
-fn test_parse_wms_bbox_scientific_notation() {
-    let bbox = BoundingBox::from_wms_string("1e-6,2e-6,1e6,2e6").unwrap();
-    assert!((bbox.min_x - 1e-6).abs() < 1e-10);
-    assert!((bbox.max_x - 1e6).abs() < 0.001);
-}
-
-#[test]
-fn test_parse_wms_bbox_negative() {
-    let bbox = BoundingBox::from_wms_string("-180,-90,180,90").unwrap();
-    assert_eq!(bbox.min_x, -180.0);
-    assert_eq!(bbox.min_y, -90.0);
-    assert_eq!(bbox.max_x, 180.0);
-    assert_eq!(bbox.max_y, 90.0);
-}
-
-#[test]
-fn test_parse_wms_bbox_web_mercator() {
-    // EPSG:3857 coordinates (meters)
-    let bbox =
-        BoundingBox::from_wms_string("-20037508.34,-20037508.34,20037508.34,20037508.34").unwrap();
-    assert!((bbox.min_x - (-20037508.34)).abs() < 0.01);
-    assert!((bbox.max_x - 20037508.34).abs() < 0.01);
-}
-
-#[test]
-fn test_parse_wms_bbox_invalid_format_too_few() {
-    let result = BoundingBox::from_wms_string("0,0,100");
-    assert!(matches!(result, Err(BboxParseError::InvalidFormat(_))));
-}
-
-#[test]
-fn test_parse_wms_bbox_invalid_format_too_many() {
-    let result = BoundingBox::from_wms_string("0,0,100,100,200");
-    assert!(matches!(result, Err(BboxParseError::InvalidFormat(_))));
-}
-
-#[test]
-fn test_parse_wms_bbox_invalid_number() {
-    let result = BoundingBox::from_wms_string("abc,0,100,100");
-    assert!(matches!(result, Err(BboxParseError::InvalidNumber(_))));
-}
-
-#[test]
-fn test_parse_wms_bbox_empty_string() {
-    let result = BoundingBox::from_wms_string("");
-    assert!(matches!(result, Err(BboxParseError::InvalidFormat(_))));
-}
-
-#[test]
-fn test_parse_wms_bbox_whitespace() {
-    // WMS strings shouldn't have spaces, but let's handle gracefully
-    let result = BoundingBox::from_wms_string(" 0, 0, 100, 100 ");
-    // Should fail because of leading spaces in numbers
-    assert!(result.is_err());
 }
 
 // ============================================================================

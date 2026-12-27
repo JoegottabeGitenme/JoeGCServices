@@ -21,38 +21,6 @@ pub enum CrsCode {
 }
 
 impl CrsCode {
-    /// Parse a CRS string from WMS request (supports both SRS and CRS parameter formats).
-    ///
-    /// Accepts formats like:
-    /// - "EPSG:4326"
-    /// - "epsg:4326"
-    /// - "CRS:84" (the WGS84 datum of EPSG:4326, but with lon/lat axis order)
-    ///
-    /// The result is a [`WmsCrs`]: the coordinate system (`code`) TOGETHER with the
-    /// name it was requested under, because the name decides the axis order.
-    /// `CRS:84` and `EPSG:4326` are the same `CrsCode` (same datum, same cache keys)
-    /// but `CRS:84` is longitude,latitude in every WMS version (WMS 1.3.0 Annex
-    /// B.3), while `EPSG:4326` is latitude,longitude in 1.3.0. Returning a bare
-    /// `CrsCode::Epsg4326` for `CRS:84` made `axis_order_wms_1_3()` answer lat/lon.
-    pub fn from_wms_string(s: &str) -> Result<WmsCrs, CrsParseError> {
-        let normalized = s.trim().to_uppercase();
-
-        let (code, lon_lat_by_name) = match normalized.as_str() {
-            "EPSG:4326" => (CrsCode::Epsg4326, false),
-            "CRS:84" | "OGC:CRS84" => (CrsCode::Epsg4326, true),
-            "EPSG:3857" | "EPSG:900913" => (CrsCode::Epsg3857, false),
-            "EPSG:4269" => (CrsCode::Epsg4269, false),
-            "EPSG:5070" => (CrsCode::Epsg5070, false),
-            "EPSG:3413" => (CrsCode::Epsg3413, false),
-            "EPSG:3031" => (CrsCode::Epsg3031, false),
-            _ => return Err(CrsParseError::UnsupportedCrs(s.to_string())),
-        };
-        Ok(WmsCrs {
-            code,
-            lon_lat_by_name,
-        })
-    }
-
     /// Get the axis order for this CRS in WMS 1.3.0.
     ///
     /// WMS 1.3.0 uses the "natural" axis order of the CRS:
@@ -87,66 +55,6 @@ impl fmt::Display for CrsCode {
             CrsCode::Epsg3031 => "EPSG:3031",
         };
         write!(f, "{}", code)
-    }
-}
-
-/// A CRS as named in a WMS request: the coordinate system plus what the NAME says
-/// about the axis order (see [`CrsCode::from_wms_string`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct WmsCrs {
-    /// The coordinate system (datum / projection); `CRS:84` is `Epsg4326`.
-    pub code: CrsCode,
-    /// True when the request named the CRS `CRS:84`: longitude,latitude order.
-    lon_lat_by_name: bool,
-}
-
-impl WmsCrs {
-    /// True for `CRS:84` (as opposed to `EPSG:4326`).
-    pub fn is_crs84(&self) -> bool {
-        self.lon_lat_by_name
-    }
-
-    /// Axis order of a BBOX given in this CRS in a WMS 1.3.0 request: `CRS:84` is
-    /// always x = longitude, y = latitude; otherwise the EPSG axis order.
-    pub fn axis_order_wms_1_3(&self) -> AxisOrder {
-        if self.lon_lat_by_name {
-            AxisOrder::XY
-        } else {
-            self.code.axis_order_wms_1_3()
-        }
-    }
-
-    /// Axis order for WMS 1.1.1 (always x, y regardless of CRS).
-    pub fn axis_order_wms_1_1(&self) -> AxisOrder {
-        AxisOrder::XY
-    }
-
-    /// Check if this is a geographic (lat/lon) CRS.
-    pub fn is_geographic(&self) -> bool {
-        self.code.is_geographic()
-    }
-}
-
-impl fmt::Display for WmsCrs {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.lon_lat_by_name {
-            write!(f, "CRS:84")
-        } else {
-            write!(f, "{}", self.code)
-        }
-    }
-}
-
-impl From<WmsCrs> for CrsCode {
-    fn from(crs: WmsCrs) -> Self {
-        crs.code
-    }
-}
-
-impl PartialEq<CrsCode> for WmsCrs {
-    /// Same coordinate system (the axis order of the name is not compared).
-    fn eq(&self, other: &CrsCode) -> bool {
-        self.code == *other
     }
 }
 
@@ -196,69 +104,9 @@ impl Crs {
     }
 }
 
-#[derive(Debug, thiserror::Error)]
-pub enum CrsParseError {
-    #[error("Unsupported CRS: {0}")]
-    UnsupportedCrs(String),
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_parse_crs() {
-        assert_eq!(
-            CrsCode::from_wms_string("EPSG:4326").unwrap(),
-            CrsCode::Epsg4326
-        );
-        assert_eq!(
-            CrsCode::from_wms_string("epsg:3857").unwrap(),
-            CrsCode::Epsg3857
-        );
-        assert_eq!(
-            CrsCode::from_wms_string("CRS:84").unwrap(),
-            CrsCode::Epsg4326
-        );
-        assert!(CrsCode::from_wms_string("EPSG:99999").is_err());
-    }
-
-    #[test]
-    fn test_parse_crs_all_supported() {
-        assert_eq!(
-            CrsCode::from_wms_string("EPSG:4269").unwrap(),
-            CrsCode::Epsg4269
-        );
-        assert_eq!(
-            CrsCode::from_wms_string("EPSG:5070").unwrap(),
-            CrsCode::Epsg5070
-        );
-        assert_eq!(
-            CrsCode::from_wms_string("EPSG:3413").unwrap(),
-            CrsCode::Epsg3413
-        );
-        assert_eq!(
-            CrsCode::from_wms_string("EPSG:3031").unwrap(),
-            CrsCode::Epsg3031
-        );
-    }
-
-    #[test]
-    fn test_parse_crs_web_mercator_alias() {
-        // EPSG:900913 is the legacy code for Web Mercator
-        assert_eq!(
-            CrsCode::from_wms_string("EPSG:900913").unwrap(),
-            CrsCode::Epsg3857
-        );
-    }
-
-    #[test]
-    fn test_parse_crs_error() {
-        let err = CrsCode::from_wms_string("INVALID:CRS").unwrap_err();
-        assert!(matches!(err, CrsParseError::UnsupportedCrs(_)));
-        let msg = format!("{}", err);
-        assert!(msg.contains("Unsupported CRS"));
-    }
 
     #[test]
     fn test_axis_order() {
@@ -356,29 +204,5 @@ mod tests {
         let bounds = crs.valid_bounds();
         assert_eq!(bounds.min_x, -4000000.0);
         assert_eq!(bounds.max_x, 4000000.0);
-    }
-
-    /// WX-005: CRS:84 keeps its lon/lat axis order through the parser.
-    #[test]
-    fn test_crs84_is_lon_lat_in_every_wms_version() {
-        let crs84 = CrsCode::from_wms_string("CRS:84").unwrap();
-        assert_eq!(crs84.code, CrsCode::Epsg4326);
-        assert!(crs84.is_crs84());
-        assert_eq!(crs84.axis_order_wms_1_3(), AxisOrder::XY);
-        assert_eq!(crs84.axis_order_wms_1_1(), AxisOrder::XY);
-        assert_eq!(crs84.to_string(), "CRS:84");
-        assert!(crs84.is_geographic());
-
-        let epsg = CrsCode::from_wms_string("epsg:4326").unwrap();
-        assert_eq!(epsg.code, CrsCode::Epsg4326);
-        assert!(!epsg.is_crs84());
-        assert_eq!(epsg.axis_order_wms_1_3(), AxisOrder::LatLon);
-        assert_eq!(epsg.axis_order_wms_1_1(), AxisOrder::XY);
-        assert_eq!(epsg.to_string(), "EPSG:4326");
-        assert_ne!(crs84, epsg);
-
-        let merc = CrsCode::from_wms_string("EPSG:3857").unwrap();
-        assert_eq!(merc.axis_order_wms_1_3(), AxisOrder::XY);
-        assert_eq!(CrsCode::from(merc), CrsCode::Epsg3857);
     }
 }
