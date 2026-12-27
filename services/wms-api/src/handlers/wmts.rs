@@ -516,20 +516,17 @@ pub async fn wmts_rest_handler(
     Path(path): Path<String>,
     Query(params): Query<WmtsDimensionParams>,
 ) -> Response {
-    let Some(RestTilePath {
+    let RestTilePath {
         layer,
         style,
         tile_matrix_set,
         z,
         row,
         col,
-    }) = parse_rest_tile_path(&path)
-    else {
-        return wmts_exception(
-            "InvalidParameterValue",
-            "Invalid path",
-            StatusCode::BAD_REQUEST,
-        );
+        format,
+    } = match parse_rest_tile_path(&path) {
+        Ok(parsed) => parsed,
+        Err(e) => return e.into_response(),
     };
 
     // Validate TileMatrixSet
@@ -659,7 +656,8 @@ pub async fn wmts_rest_handler(
     let (forecast_hour, observation_time, run) =
         dimensions.parse_for_layer(model, &state.model_dimensions);
 
-    // REST always uses PNG (format determined by file extension)
+    // The format is the one the URL's extension names, i.e. the `format` of the
+    // ResourceURL template the client used.
     wmts_get_tile(
         state,
         layer,
@@ -672,7 +670,7 @@ pub async fn wmts_rest_handler(
         observation_time,
         run,
         dimensions.elevation.as_deref(),
-        "image/png",
+        format,
     )
     .await
 }
@@ -690,26 +688,84 @@ struct RestTilePath<'a> {
     row: u32,
     /// `{TileCol}` (x)
     col: u32,
+    /// MIME type named by the file extension: the `format` of the
+    /// `ResourceURL` whose template the request was built from.
+    format: &'static str,
+}
+
+/// Why a RESTful / XYZ tile path was rejected.
+#[derive(Debug, PartialEq, Eq)]
+enum TilePathError {
+    /// Too few path segments.
+    Malformed,
+    /// The file extension names no format this service produces.
+    UnsupportedExtension(String),
+}
+
+impl TilePathError {
+    fn into_response(self) -> Response {
+        match self {
+            TilePathError::Malformed => wmts_exception(
+                "InvalidParameterValue",
+                "Invalid path",
+                StatusCode::BAD_REQUEST,
+            ),
+            TilePathError::UnsupportedExtension(ext) => wmts_exception_with_locator(
+                "InvalidParameterValue",
+                &format!(
+                    "Tile extension '.{}' is not supported. Supported: .png, .jpg, .webp",
+                    ext
+                ),
+                Some("format"),
+                StatusCode::BAD_REQUEST,
+            ),
+        }
+    }
+}
+
+/// The MIME type a tile file extension stands for, per the `ResourceURL`
+/// elements in GetCapabilities (`.png` image/png, `.jpg` image/jpeg, `.webp`
+/// image/webp). No extension means PNG, the long-standing default of the XYZ
+/// route. `None` for an extension this service does not produce.
+fn tile_format_for_extension(extension: Option<&str>) -> Option<&'static str> {
+    match extension.map(str::to_ascii_lowercase).as_deref() {
+        None | Some("png") => Some("image/png"),
+        Some("jpg") | Some("jpeg") => Some("image/jpeg"),
+        Some("webp") => Some("image/webp"),
+        Some(_) => None,
+    }
+}
+
+/// Split the last path segment of a tile URL (`7.png`) into the index and the
+/// format its extension names.
+fn split_tile_file_name(file_name: &str) -> Result<(&str, &'static str), TilePathError> {
+    let (index, extension) = match file_name.rsplit_once('.') {
+        Some((index, extension)) => (index, Some(extension)),
+        None => (file_name, None),
+    };
+    let format = tile_format_for_extension(extension)
+        .ok_or_else(|| TilePathError::UnsupportedExtension(extension.unwrap_or("").to_string()))?;
+    Ok((index, format))
 }
 
 /// Parse the path below `/wmts/rest/` according to the advertised template
 /// `{layer}/{Style}/{TileMatrixSet}/{TileMatrix}/{TileRow}/{TileCol}.{ext}`
 /// (WMTS 1.0.0 section 10.2.1). The row comes BEFORE the column here; only the
 /// separate `/tiles/{layer}/{style}/{z}/{x}/{y}` route uses the XYZ order.
-fn parse_rest_tile_path(path: &str) -> Option<RestTilePath<'_>> {
+fn parse_rest_tile_path(path: &str) -> Result<RestTilePath<'_>, TilePathError> {
     let parts: Vec<&str> = path.trim_start_matches('/').split('/').collect();
     if parts.len() < 6 {
-        return None;
+        return Err(TilePathError::Malformed);
     }
-    let last = parts[5];
-    let (col_str, _) = last.rsplit_once('.').unwrap_or((last, "png"));
-    Some(RestTilePath {
+    let (col_str, format) = split_tile_file_name(parts[5])?;
+    Ok(RestTilePath {
         layer: parts[0],
         style: parts[1],
         tile_matrix_set: parts[2],
         z: parts[3].parse().unwrap_or(0),
         row: parts[4].parse().unwrap_or(0),
         col: col_str.parse().unwrap_or(0),
+        format,
     })
 }
 
@@ -720,7 +776,10 @@ pub async fn xyz_tile_handler(
     Path((layer, style, z, x, y)): Path<(String, String, u32, u32, String)>,
     Query(params): Query<WmtsDimensionParams>,
 ) -> Response {
-    let (y_str, _) = y.rsplit_once('.').unwrap_or((&y, "png"));
+    let (y_str, format) = match split_tile_file_name(&y) {
+        Ok(parts) => parts,
+        Err(e) => return e.into_response(),
+    };
     let y_val: u32 = y_str.parse().unwrap_or(0);
 
     let dimensions = DimensionParams {
@@ -734,7 +793,7 @@ pub async fn xyz_tile_handler(
     let (forecast_hour, observation_time, run) =
         dimensions.parse_for_layer(model, &state.model_dimensions);
 
-    // XYZ always uses WebMercatorQuad and PNG
+    // XYZ always uses WebMercatorQuad; the format follows the file extension
     wmts_get_tile(
         state,
         &layer,
@@ -747,7 +806,7 @@ pub async fn xyz_tile_handler(
         observation_time,
         run,
         dimensions.elevation.as_deref(),
-        "image/png",
+        format,
     )
     .await
 }
@@ -2289,12 +2348,55 @@ mod tests {
                 z: 4,
                 row: 5,
                 col: 29,
+                format: "image/png",
             }
         );
         // Leading slash (axum wildcard) and other extensions parse the same.
         let parsed = parse_rest_tile_path("/gfs_TMP/default/WebMercatorQuad/3/2/6.jpg").unwrap();
         assert_eq!((parsed.z, parsed.row, parsed.col), (3, 2, 6));
-        assert!(parse_rest_tile_path("gfs_TMP/default/WebMercatorQuad/3/2").is_none());
+        assert_eq!(
+            parse_rest_tile_path("gfs_TMP/default/WebMercatorQuad/3/2"),
+            Err(TilePathError::Malformed)
+        );
+    }
+
+    /// WX-052: the three `ResourceURL` templates in GetCapabilities differ only
+    /// in extension and declare `format="image/png" | "image/jpeg" |
+    /// "image/webp"`. The resource behind each must have that format; the REST
+    /// handler used to discard the extension and answer image/png for all.
+    #[test]
+    fn rest_and_xyz_extension_selects_the_advertised_format() {
+        let source = include_str!("wmts.rs");
+        for (extension, format) in [
+            ("png", "image/png"),
+            ("jpg", "image/jpeg"),
+            ("webp", "image/webp"),
+        ] {
+            // the capabilities builder advertises this pair ...
+            let advertised = format!(
+                "<ResourceURL format=\"{format}\" resourceType=\"tile\" template=\"http://localhost:8080/wmts/rest/{{}}/{{{{Style}}}}/{{{{TileMatrixSet}}}}/{{{{TileMatrix}}}}/{{{{TileRow}}}}/{{{{TileCol}}}}.{extension}"
+            );
+            assert!(source.contains(&advertised), "not advertised: {advertised}");
+            // ... and the handlers serve it
+            let path = format!("gfs_TMP/default/WebMercatorQuad/3/2/6.{extension}");
+            assert_eq!(parse_rest_tile_path(&path).unwrap().format, format);
+            assert_eq!(
+                split_tile_file_name(&format!("6.{extension}")),
+                Ok(("6", format))
+            );
+        }
+        assert_eq!(split_tile_file_name("6.JPEG"), Ok(("6", "image/jpeg")));
+        // no extension keeps meaning PNG (XYZ clients)
+        assert_eq!(split_tile_file_name("6"), Ok(("6", "image/png")));
+        // an extension the service cannot produce is an error, not a PNG
+        assert_eq!(
+            parse_rest_tile_path("gfs_TMP/default/WebMercatorQuad/3/2/6.gif"),
+            Err(TilePathError::UnsupportedExtension("gif".to_string()))
+        );
+        assert_eq!(
+            split_tile_file_name("6.pbf"),
+            Err(TilePathError::UnsupportedExtension("pbf".to_string()))
+        );
     }
 
     // ---- Cache-Control on tile responses ----
