@@ -206,6 +206,9 @@ pub async fn load_grid_data_from_zarr(
     // Check if this dataset has multiscale (pyramid) data
     // If so, use resolution-aware loading to fetch from the optimal pyramid level
     let multiscale_metadata = parse_multiscale_metadata(zarr_json);
+    // The catalog's revision of the dataset: with it the arrays' zarr.json documents
+    // are read from the store once per revision, not for every request.
+    let revision = grid_processor::catalog_revision(zarr_json);
 
     let mut level_placement = LevelPlacement::NATIVE;
     let (region, pyramid_level_used) = if let (Some(ms_meta), Some(out_size)) =
@@ -219,7 +222,8 @@ pub async fn load_grid_data_from_zarr(
                 ms_meta,
                 factory.chunk_cache(),
                 factory.config().clone(),
-            );
+            )
+            .with_revision(revision.clone());
 
             let start = Instant::now();
             // Which level: by the REQUEST's footprint on the grid, not by the box
@@ -263,16 +267,28 @@ pub async fn load_grid_data_from_zarr(
             (region, Some(level))
         } else {
             // Only native level available, use standard loading
-            let region =
-                load_region_from_native(store.clone(), &zarr_path, &zarr_meta, &read_bbox, factory)
-                    .await?;
+            let region = load_region_from_native(
+                store.clone(),
+                &zarr_path,
+                &zarr_meta,
+                revision.as_deref(),
+                &read_bbox,
+                factory,
+            )
+            .await?;
             (region, Some(0u32))
         }
     } else {
         // No multiscale metadata or no output_size specified - use standard single-level loading
-        let region =
-            load_region_from_native(store.clone(), &zarr_path, &zarr_meta, &read_bbox, factory)
-                .await?;
+        let region = load_region_from_native(
+            store.clone(),
+            &zarr_path,
+            &zarr_meta,
+            revision.as_deref(),
+            &read_bbox,
+            factory,
+        )
+        .await?;
         (region, None)
     };
 
@@ -365,6 +381,7 @@ async fn load_region_from_native<S>(
     store: S,
     zarr_path: &str,
     zarr_meta: &grid_processor::ZarrMetadata,
+    revision: Option<&str>,
     read_bbox: &grid_processor::BoundingBox,
     factory: &GridProcessorFactory,
 ) -> Result<grid_processor::GridRegion, String>
@@ -398,14 +415,16 @@ where
         zarr_path.to_string()
     };
 
-    // Create processor with metadata from catalog (avoids metadata fetch from MinIO)
-    let processor = ZarrGridProcessor::with_metadata(
+    // Create processor with metadata from catalog (zarr.json is read once per catalog revision)
+    let processor = ZarrGridProcessor::with_catalog_metadata(
         store,
         &level_path,
         grid_metadata.clone(),
+        revision,
         factory.chunk_cache(),
         factory.config().clone(),
     )
+    .await
     .map_err(|e| {
         error!(
             error = %e,
@@ -554,14 +573,16 @@ pub async fn query_point_from_zarr_sampled(
         projection: zarr_meta.projection,
     };
 
-    // Create processor with metadata from catalog
-    let processor = ZarrGridProcessor::with_metadata(
+    // Create processor with metadata from catalog (zarr.json is read once per catalog revision)
+    let processor = ZarrGridProcessor::with_catalog_metadata(
         store,
         &zarr_path,
         grid_metadata,
+        grid_processor::catalog_revision(zarr_json).as_deref(),
         factory.chunk_cache(),
         factory.config().clone(),
     )
+    .await
     .map_err(|e| {
         error!(error = %e, zarr_path = %zarr_path, "Failed to open Zarr array");
         format!("Failed to open Zarr: {}", e)

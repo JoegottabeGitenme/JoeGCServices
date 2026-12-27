@@ -757,13 +757,15 @@ pub(crate) async fn load_wind_components_from_zarr(
     };
 
     // Create U processor
-    let u_processor = ZarrGridProcessor::with_metadata(
+    let u_processor = ZarrGridProcessor::with_catalog_metadata(
         store.clone(),
         &u_zarr_path,
         u_grid_metadata,
+        grid_processor::catalog_revision(u_zarr_json).as_deref(),
         factory.chunk_cache(),
         factory.config().clone(),
     )
+    .await
     .map_err(|e| format!("Failed to open U Zarr: {}", e))?;
 
     // Create GridMetadata for V processor
@@ -784,13 +786,15 @@ pub(crate) async fn load_wind_components_from_zarr(
     };
 
     // Create V processor
-    let v_processor = ZarrGridProcessor::with_metadata(
+    let v_processor = ZarrGridProcessor::with_catalog_metadata(
         store,
         &v_zarr_path,
         v_grid_metadata,
+        grid_processor::catalog_revision(v_zarr_json).as_deref(),
         factory.chunk_cache(),
         factory.config().clone(),
     )
+    .await
     .map_err(|e| format!("Failed to open V Zarr: {}", e))?;
 
     // Determine bbox to read
@@ -1238,13 +1242,15 @@ async fn load_wind_speed_direction_from_zarr(
     };
 
     // Create speed processor
-    let speed_processor = ZarrGridProcessor::with_metadata(
+    let speed_processor = ZarrGridProcessor::with_catalog_metadata(
         store.clone(),
         &speed_zarr_path,
         speed_grid_metadata,
+        grid_processor::catalog_revision(speed_zarr_json).as_deref(),
         factory.chunk_cache(),
         factory.config().clone(),
     )
+    .await
     .map_err(|e| format!("Failed to open WSPD Zarr: {}", e))?;
 
     // Create GridMetadata for direction processor
@@ -1265,13 +1271,15 @@ async fn load_wind_speed_direction_from_zarr(
     };
 
     // Create direction processor
-    let dir_processor = ZarrGridProcessor::with_metadata(
+    let dir_processor = ZarrGridProcessor::with_catalog_metadata(
         store,
         &dir_zarr_path,
         dir_grid_metadata,
+        grid_processor::catalog_revision(dir_zarr_json).as_deref(),
         factory.chunk_cache(),
         factory.config().clone(),
     )
+    .await
     .map_err(|e| format!("Failed to open WDIR Zarr: {}", e))?;
 
     // Determine bbox to read
