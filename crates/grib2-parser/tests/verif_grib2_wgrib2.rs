@@ -472,10 +472,8 @@ fn fixtures_grid_corners_match_wgrib2() {
                     bad.push(format!("{name}: {what} {ours} millideg != {theirs}"));
                 }
             }
-            // NOTE (F-GRIB-13): the parser stores Di in `latitude_increment_millidegrees` and
-            // Dj in `longitude_increment_millidegrees`. All fixtures have Di == Dj, so only
-            // the magnitudes are compared here; the swap is proven in
-            // `finding_di_dj_are_stored_in_swapped_fields`.
+            // Di belongs to longitude and Dj to latitude (F-GRIB-13; all fixtures have
+            // Di == Dj, the rectangular case is `finding_di_dj_are_stored_in_swapped_fields`).
             if !near(g.latitude_increment_millidegrees as i64, lat[2])
                 || !near(g.longitude_increment_millidegrees as i64, lon[2])
             {

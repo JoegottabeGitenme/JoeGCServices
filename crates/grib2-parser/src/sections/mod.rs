@@ -417,8 +417,10 @@ pub fn parse_grid_definition(data: &[u8]) -> Result<GridDefinition, Grib2Error> 
             first_longitude_millidegrees: micro_to_milli(lo1),
             last_latitude_millidegrees: micro_to_milli(la2),
             last_longitude_millidegrees: micro_to_milli(lo2),
-            latitude_increment_millidegrees: micro_to_milli_u(di),
-            longitude_increment_millidegrees: micro_to_milli_u(dj),
+            // Di is the i-direction (along a parallel: longitude) increment, Dj the
+            // j-direction (along a meridian: latitude) one
+            latitude_increment_millidegrees: micro_to_milli_u(dj),
+            longitude_increment_millidegrees: micro_to_milli_u(di),
             scanning_mode,
         })
     } else if grid_template == 10 {
