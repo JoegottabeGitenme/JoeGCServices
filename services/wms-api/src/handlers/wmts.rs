@@ -1337,15 +1337,16 @@ async fn wmts_get_tile(
     // The layer config lookup is case-insensitive, so "AVGSURFT" matches "AvgSurfT".
     // Using the config's parameter name ensures catalog queries match what the ingester stored
     // (important for CF-convention NetCDF data with mixed-case variable names like AvgSurfT).
-    let key_style_file: Option<String> = {
+    let (key_style_file, key_config_revision): (Option<String>, String) = {
         let configs = state.layer_configs.read().await;
-        match configs.get_layer_by_param(model, &parameter) {
+        let style_file = match configs.get_layer_by_param(model, &parameter) {
             Some(lc) => {
                 parameter = lc.parameter.clone();
                 Some(configs.get_style_path(lc))
             }
             None => None,
-        }
+        };
+        (style_file, configs.config_revision(model).to_string())
     };
     let layer_configured = key_style_file.is_some();
 
@@ -1435,6 +1436,7 @@ async fn wmts_get_tile(
         y,
         dimension_suffix.as_deref(),
         key_style_file.as_deref().unwrap_or(""),
+        &key_config_revision,
     );
 
     // Get tile bounds based on TileMatrixSet
@@ -2065,12 +2067,15 @@ async fn prefetch_single_tile(state: Arc<AppState>, job: &PrefetchJob, coord: Ti
     // to render with. Prefetch is only reached after a successful render of
     // the same layer, so this is a config reload racing the prefetch; skip the
     // tile rather than panic.
-    let style_file = {
+    let (style_file, config_revision) = {
         let configs = state.layer_configs.read().await;
         match configs.get_layer_by_param(model, &parameter) {
             Some(lc) => {
                 parameter = lc.parameter.clone();
-                configs.get_style_path(lc)
+                (
+                    configs.get_style_path(lc),
+                    configs.config_revision(model).to_string(),
+                )
             }
             None => return,
         }
@@ -2112,6 +2117,7 @@ async fn prefetch_single_tile(state: Arc<AppState>, job: &PrefetchJob, coord: Ti
         coord.y,
         dimension_suffix.as_deref(),
         &style_file,
+        &config_revision,
     );
 
     {
@@ -3115,6 +3121,7 @@ mod tests {
             neighbour.y,
             prefetch_suffix.as_deref(),
             STYLE,
+            "c1",
         );
         // ... and what a later GetTile for that tile builds from its own request
         // (again without ELEVATION, so again the default level).
@@ -3136,6 +3143,7 @@ mod tests {
             2,
             gettile_suffix.as_deref(),
             STYLE,
+            "c1",
         );
         assert_eq!(prefetch_keys.l1, gettile_keys.l1);
         assert_eq!(prefetch_keys.l2.to_string(), gettile_keys.l2.to_string());
@@ -3157,6 +3165,7 @@ mod tests {
             2,
             prefetch_suffix.as_deref(),
             STYLE,
+            "c1",
         );
         assert_ne!(mercator.l1, prefetch_keys.l1);
         assert_ne!(mercator.l2.to_string(), prefetch_keys.l2.to_string());

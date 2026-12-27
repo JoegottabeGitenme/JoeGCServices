@@ -563,7 +563,9 @@ pub fn style_revision(style_file: &str) -> String {
 /// L1 and L2 keys of a tile, for every reader and writer of the tile caches
 /// (GetTile, neighbour prefetch, startup warming). `dimension_suffix` is
 /// [`TileCachePlan::dimension_suffix`]; `style_file` is the layer's style file,
-/// whose [`style_revision`] is appended to it.
+/// whose [`style_revision`] is appended to it, followed by `config_revision`:
+/// `LayerConfigRegistry::config_revision` of the layer's model (nothing is
+/// appended when it is empty).
 #[allow(clippy::too_many_arguments)]
 pub fn tile_cache_keys(
     tile_matrix_set: &str,
@@ -574,8 +576,13 @@ pub fn tile_cache_keys(
     y: u32,
     dimension_suffix: Option<&str>,
     style_file: &str,
+    config_revision: &str,
 ) -> TileCacheKeys {
-    let revision = style_revision(style_file);
+    let mut revision = style_revision(style_file);
+    if !config_revision.is_empty() {
+        revision.push('.');
+        revision.push_str(config_revision);
+    }
     let suffix = match dimension_suffix {
         Some(dimensions) => format!("{dimensions}.{revision}"),
         None => revision,
@@ -1865,6 +1872,7 @@ mod tests {
                 2,
                 Some(&suffix),
                 file.to_str().unwrap(),
+                "",
             )
         };
         let (a, b) = (key(&old), key(&new));
@@ -1888,8 +1896,29 @@ mod tests {
             0,
             None,
             old.to_str().unwrap(),
+            "",
         );
         assert!(bare.l1.ends_with(&revision));
+
+        // WX-057: the layer file's revision is part of the key as well
+        let with_config = |config_revision: &str| {
+            tile_cache_keys(
+                "WebMercatorQuad",
+                "gfs_TMP",
+                "temperature",
+                3,
+                1,
+                2,
+                Some("t3"),
+                old.to_str().unwrap(),
+                config_revision,
+            )
+        };
+        let (before, after) = (with_config("c00000001"), with_config("c00000002"));
+        assert_ne!(before.l1, after.l1);
+        assert_ne!(before.l2.to_string(), after.l2.to_string());
+        assert!(before.l1.ends_with(&format!("{revision}.c00000001")));
+        assert_eq!(before.l1, with_config("c00000001").l1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

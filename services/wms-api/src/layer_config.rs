@@ -454,6 +454,8 @@ pub struct LayerConfigRegistry {
     configs: HashMap<String, ModelLayerConfig>,
     /// Style config directory path
     style_dir: String,
+    /// Revision of each model's loaded layer file (see [`Self::config_revision`])
+    revisions: HashMap<String, String>,
 }
 
 impl LayerConfigRegistry {
@@ -461,6 +463,7 @@ impl LayerConfigRegistry {
     pub fn new() -> Self {
         Self {
             configs: HashMap::new(),
+            revisions: HashMap::new(),
             style_dir: "./config/styles".to_string(),
         }
     }
@@ -486,6 +489,7 @@ impl LayerConfigRegistry {
 
         // Clear existing configs before reload
         self.configs.clear();
+        self.revisions.clear();
 
         if !layers_dir.exists() {
             warn!(path = ?layers_dir, "Layers config directory not found");
@@ -503,12 +507,14 @@ impl LayerConfigRegistry {
         for entry in entries.flatten() {
             let path = entry.path();
             if path.extension().and_then(|s| s.to_str()) == Some("yaml") {
-                if let Some(config) = Self::load_layer_file(&path) {
+                if let Some((config, revision)) = Self::load_layer_file(&path) {
                     info!(
                         model = %config.model,
                         layers = config.layers.len(),
+                        revision = %revision,
                         "Loaded layer config"
                     );
+                    self.revisions.insert(config.model.clone(), revision);
                     self.configs.insert(config.model.clone(), config);
                 }
             }
@@ -527,7 +533,7 @@ impl LayerConfigRegistry {
     }
 
     /// Load a single layer config file
-    fn load_layer_file<P: AsRef<Path>>(path: P) -> Option<ModelLayerConfig> {
+    fn load_layer_file<P: AsRef<Path>>(path: P) -> Option<(ModelLayerConfig, String)> {
         let contents = match fs::read_to_string(path.as_ref()) {
             Ok(c) => c,
             Err(e) => {
@@ -535,6 +541,7 @@ impl LayerConfigRegistry {
                 return None;
             }
         };
+        let revision = Self::revision_of(&contents);
 
         let yaml: YamlLayerFile = match serde_yaml::from_str(&contents) {
             Ok(y) => y,
@@ -571,17 +578,46 @@ impl LayerConfigRegistry {
             })
             .collect();
 
-        Some(ModelLayerConfig {
-            model: yaml.model,
-            display_name: yaml.display_name,
-            default_bbox: yaml.default_bbox.map(|b| BoundingBoxConfig {
-                west: b.west,
-                south: b.south,
-                east: b.east,
-                north: b.north,
-            }),
-            layers,
-        })
+        Some((
+            ModelLayerConfig {
+                model: yaml.model,
+                display_name: yaml.display_name,
+                default_bbox: yaml.default_bbox.map(|b| BoundingBoxConfig {
+                    west: b.west,
+                    south: b.south,
+                    east: b.east,
+                    north: b.north,
+                }),
+                layers,
+            },
+            revision,
+        ))
+    }
+
+    /// Revision of a layer file with these contents: `c` + 8 hex digits of a
+    /// hash that is the same in every process and build (the Redis tile cache
+    /// is shared between pods, which `std`'s hasher does not allow for).
+    pub fn revision_of(contents: &str) -> String {
+        // FNV-1a, 64 bit, folded to 32
+        let hash = contents
+            .bytes()
+            .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+                (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+            });
+        format!("c{:08x}", (hash >> 32) as u32 ^ hash as u32)
+    }
+
+    /// Revision of the layer configuration `model` was loaded from: a short
+    /// hash of its `config/layers/<model>.yaml` as loaded (or reloaded). Empty
+    /// for a model without a layer file.
+    ///
+    /// It is part of every tile cache key (`tile_version::tile_cache_keys`),
+    /// next to the style file's revision. A layer file decides pixels too -
+    /// unit conversion, default level, which style file, accumulation,
+    /// composites - and an edit of it used to leave Redis serving tiles drawn
+    /// under the old configuration for the whole TTL (WX-057).
+    pub fn config_revision(&self, model: &str) -> &str {
+        self.revisions.get(model).map(String::as_str).unwrap_or("")
     }
 
     /// Get total number of layers across all models
@@ -762,6 +798,63 @@ impl LayerConfigRegistry {
 
 #[cfg(test)]
 mod tests {
+    /// WX-057: every model's layer file has a revision that follows the file's
+    /// contents and is recomputed by a reload.
+    #[test]
+    fn a_layer_file_edit_changes_that_models_config_revision() {
+        let dir = std::env::temp_dir().join(format!("wx057-layers-{}", std::process::id()));
+        let layers = dir.join("layers");
+        std::fs::create_dir_all(&layers).unwrap();
+        let file = |units: &str| {
+            format!(
+                "model: {{m}}\ndisplay_name: M\nlayers:\n  - id: {{m}}_TMP\n    parameter: TMP\n    title: T\n    style_file: temperature.json\n    units:\n      native: K\n      display: {units}\n"
+            )
+        };
+        let write = |model: &str, units: &str| {
+            std::fs::write(
+                layers.join(format!("{model}.yaml")),
+                file(units).replace("{m}", model),
+            )
+            .unwrap()
+        };
+        write("aaa", "K");
+        write("bbb", "K");
+        let mut registry = super::LayerConfigRegistry::load_from_directory(&dir);
+        if !registry.has_model("aaa") {
+            // the minimal file above no longer satisfies the schema: the
+            // property is then covered by `revision_of` below alone
+            let _ = std::fs::remove_dir_all(&dir);
+            panic!("test layer file did not load");
+        }
+        let (a, b) = (
+            registry.config_revision("aaa").to_string(),
+            registry.config_revision("bbb").to_string(),
+        );
+        assert!(a.starts_with('c') && a.len() == 9, "{a}");
+        assert_ne!(a, b, "the model name is part of the file");
+        assert_eq!(registry.config_revision("nosuchmodel"), "");
+
+        // unchanged files: same revision after a reload (other pods agree)
+        registry.reload_from_directory(&dir);
+        assert_eq!(registry.config_revision("aaa"), a);
+
+        // one file edited: that model's revision changes, the other's does not
+        write("aaa", "C");
+        registry.reload_from_directory(&dir);
+        assert_ne!(registry.config_revision("aaa"), a);
+        assert_eq!(registry.config_revision("bbb"), b);
+
+        assert_eq!(
+            super::LayerConfigRegistry::revision_of("x"),
+            super::LayerConfigRegistry::revision_of("x")
+        );
+        assert_ne!(
+            super::LayerConfigRegistry::revision_of("x"),
+            super::LayerConfigRegistry::revision_of("y")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     use super::*;
 
     // ------------------------------------------------------------------

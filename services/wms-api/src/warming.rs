@@ -219,7 +219,7 @@ async fn warm_single_tile(
     // Get default level and style file from the layer config registry (single
     // source of truth, as GetTile). A layer named in CACHE_WARMING_LAYERS that
     // is not configured cannot be rendered; report it instead of panicking.
-    let (default_level, style_file): (Option<String>, String) = {
+    let (default_level, style_file, config_revision): (Option<String>, String, String) = {
         let configs = state.layer_configs.read().await;
         match configs.get_layer_by_param(model, &parameter) {
             Some(lc) => {
@@ -227,6 +227,7 @@ async fn warm_single_tile(
                 (
                     lc.default_level().map(|s| s.to_string()),
                     configs.get_style_path(lc),
+                    configs.config_revision(model).to_string(),
                 )
             }
             None => {
@@ -278,6 +279,7 @@ async fn warm_single_tile(
         coord.y,
         dimension_suffix.as_deref(),
         &style_file,
+        &config_revision,
     );
 
     // Check if already in L1 cache
