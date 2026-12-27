@@ -3,7 +3,6 @@
 use anyhow::Result;
 use std::env;
 use std::sync::Arc;
-use tokio::sync::Mutex;
 use tracing::info;
 
 use crate::capabilities_cache::CapabilitiesCache;
@@ -128,7 +127,11 @@ impl OptimizationConfig {
 /// Shared application state.
 pub struct AppState {
     pub catalog: Catalog,
-    pub cache: Mutex<TileCache>,
+    /// Redis (L2) tile cache. Not behind a lock: `TileCache` is `Clone` and its
+    /// clones share one multiplexed connection, so call sites take
+    /// `state.cache.clone()` and concurrent requests pipeline their commands
+    /// instead of queueing one round trip at a time (WX-129).
+    pub cache: TileCache,
     pub tile_memory_cache: TileMemoryCache, // L1 cache for rendered tiles
     pub storage: Arc<ObjectStorage>,
     pub grid_processor_factory: GridProcessorFactory, // Factory for Zarr-based grid processors
@@ -266,7 +269,7 @@ impl AppState {
 
         Ok(Self {
             catalog,
-            cache: Mutex::new(cache),
+            cache,
             tile_memory_cache,
             storage,
             grid_processor_factory,

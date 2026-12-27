@@ -1469,7 +1469,7 @@ async fn wmts_get_tile(
     // Check L2 cache. The connection lock is released before anything else is
     // done with the tile.
     let l2_hit = {
-        let mut cache = state.cache.lock().await;
+        let mut cache = state.cache.clone();
         cache.get(&cache_key).await.ok().flatten()
     };
     if let Some(cached_data) = l2_hit {
@@ -1789,7 +1789,7 @@ async fn render_and_cache_tile(
     }
     let (l2_data, l2_key, entry_ttl) = (png.clone(), job.l2_key, job.entry_ttl);
     tokio::spawn(async move {
-        let mut cache = state.cache.lock().await;
+        let mut cache = state.cache.clone();
         let _ = cache.set(&l2_key, &l2_data, entry_ttl).await;
     });
     Ok(png)
@@ -2121,7 +2121,7 @@ async fn prefetch_single_tile(state: Arc<AppState>, job: &PrefetchJob, coord: Ti
     );
 
     {
-        let mut cache = state.cache.lock().await;
+        let mut cache = state.cache.clone();
         if let Ok(Some(_)) = cache.get(&cache_key).await {
             return;
         }

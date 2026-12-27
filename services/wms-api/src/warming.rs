@@ -290,7 +290,7 @@ async fn warm_single_tile(
 
     // Check if already in L2 cache
     {
-        let mut cache = state.cache.lock().await;
+        let mut cache = state.cache.clone();
         if let Ok(Some(_)) = cache.get(&cache_key).await {
             debug!(layer = %layer, z = coord.z, x = coord.x, y = coord.y, "Already in L2 cache");
             return WarmResult::AlreadyCached;
@@ -329,7 +329,7 @@ async fn warm_single_tile(
 
             // Store in L2 cache
             {
-                let mut cache = state.cache.lock().await;
+                let mut cache = state.cache.clone();
                 if let Err(e) = cache.set(&cache_key, &tile_data, entry_ttl).await {
                     warn!(error = %e, layer = %layer, "Failed to store in L2 cache");
                 }

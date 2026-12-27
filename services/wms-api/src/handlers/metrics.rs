@@ -308,7 +308,7 @@ pub async fn api_metrics_handler(
 
     // Get Redis (L2) cache stats
     let (l2_connected, l2_key_count, l2_memory_used) = {
-        let mut cache = state.cache.lock().await;
+        let mut cache = state.cache.clone();
         match cache.stats().await {
             Ok(stats) => (true, stats.key_count, stats.memory_used),
             Err(_) => (false, 0, 0),
