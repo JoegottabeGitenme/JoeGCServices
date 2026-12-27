@@ -81,6 +81,54 @@ pub struct GridDefinition {
     pub latitude_increment_millidegrees: u32,
     pub longitude_increment_millidegrees: u32,
     pub scanning_mode: u8,
+    /// Grid definition template number (octets 13-14, Code Table 3.1): 0 latitude/longitude,
+    /// 10 Mercator, 20 polar stereographic, 30 Lambert conformal, ...
+    pub grid_template: u16,
+    /// Resolution and component flags (Flag Table 3.3; octet 55 of template 3.0, octet 47 of
+    /// templates 3.10, 3.20 and 3.30). Bit 5 (mask 0x08) set means the U and V components of
+    /// vector quantities are relative to the GRID's x and y directions, not to east and
+    /// north (wgrib2: `winds(grid)`). 0 for a template this parser does not decode.
+    pub resolution_and_component_flags: u8,
+    /// Parameters of a projected grid (templates 3.20 and 3.30), exactly as the message
+    /// encodes them; `None` for every other template.
+    pub projection: Option<GridProjection>,
+}
+
+/// Projection parameters of a polar stereographic (3.20) or Lambert conformal (3.30) grid.
+/// Angles in degrees (longitudes as encoded, 0..360), lengths in metres.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum GridProjection {
+    PolarStereographic {
+        lat1_deg: f64,
+        lon1_deg: f64,
+        /// LaD: latitude where Dx and Dy are specified.
+        lad_deg: f64,
+        /// LoV: orientation of the grid.
+        lov_deg: f64,
+        dx_m: f64,
+        dy_m: f64,
+        /// Projection centre flag (bit 1 / mask 0x80 set = SOUTH pole on the plane).
+        projection_centre_flag: u8,
+    },
+    LambertConformal {
+        lat1_deg: f64,
+        lon1_deg: f64,
+        lad_deg: f64,
+        lov_deg: f64,
+        dx_m: f64,
+        dy_m: f64,
+        projection_centre_flag: u8,
+        latin1_deg: f64,
+        latin2_deg: f64,
+    },
+}
+
+impl GridDefinition {
+    /// U/V of vector quantities follow the grid's x/y axes rather than east/north
+    /// (Flag Table 3.3 bit 5).
+    pub fn uv_is_grid_relative(&self) -> bool {
+        self.resolution_and_component_flags & 0x08 != 0
+    }
 }
 
 /// What kind of product a field is, from its product definition template (Code Table 4.0).
@@ -422,6 +470,9 @@ pub fn parse_grid_definition(data: &[u8]) -> Result<GridDefinition, Grib2Error> 
             latitude_increment_millidegrees: micro_to_milli_u(dj),
             longitude_increment_millidegrees: micro_to_milli_u(di),
             scanning_mode,
+            grid_template,
+            resolution_and_component_flags: gd[40],
+            projection: None,
         })
     } else if grid_template == 10 {
         // Template 10: Mercator Projection
@@ -477,6 +528,9 @@ pub fn parse_grid_definition(data: &[u8]) -> Result<GridDefinition, Grib2Error> 
             latitude_increment_millidegrees: 0, // Dx/Dy are in meters for Mercator
             longitude_increment_millidegrees: 0,
             scanning_mode,
+            grid_template,
+            resolution_and_component_flags: gd[32],
+            projection: None,
         })
     } else if grid_template == 20 {
         // Template 20: Polar Stereographic Projection
@@ -529,6 +583,17 @@ pub fn parse_grid_definition(data: &[u8]) -> Result<GridDefinition, Grib2Error> 
             latitude_increment_millidegrees: 0, // Dx/Dy are in meters
             longitude_increment_millidegrees: 0,
             scanning_mode,
+            grid_template,
+            resolution_and_component_flags: gd[32],
+            projection: Some(GridProjection::PolarStereographic {
+                lat1_deg: la1 as f64 / 1e6,
+                lon1_deg: lo1 as f64 / 1e6,
+                lad_deg: decode_grib2_signed(&gd[33..37]) as f64 / 1e6,
+                lov_deg: decode_grib2_signed(&gd[37..41]) as f64 / 1e6,
+                dx_m: u32::from_be_bytes([gd[41], gd[42], gd[43], gd[44]]) as f64 / 1e3,
+                dy_m: u32::from_be_bytes([gd[45], gd[46], gd[47], gd[48]]) as f64 / 1e3,
+                projection_centre_flag: gd[49],
+            }),
         })
     } else if grid_template == 30 {
         // Template 30: Lambert Conformal
@@ -581,6 +646,21 @@ pub fn parse_grid_definition(data: &[u8]) -> Result<GridDefinition, Grib2Error> 
             latitude_increment_millidegrees: 0, // Dx/Dy are in meters, not degrees
             longitude_increment_millidegrees: 0,
             scanning_mode,
+            grid_template,
+            resolution_and_component_flags: gd[32],
+            // octets 48-51 LaD, 52-55 LoV, 56-59 Dx, 60-63 Dy (10^-3 m), 64 projection
+            // centre flag, 66-69 Latin1, 70-73 Latin2
+            projection: Some(GridProjection::LambertConformal {
+                lat1_deg: la1 as f64 / 1e6,
+                lon1_deg: lo1 as f64 / 1e6,
+                lad_deg: decode_grib2_signed(&gd[33..37]) as f64 / 1e6,
+                lov_deg: decode_grib2_signed(&gd[37..41]) as f64 / 1e6,
+                dx_m: u32::from_be_bytes([gd[41], gd[42], gd[43], gd[44]]) as f64 / 1e3,
+                dy_m: u32::from_be_bytes([gd[45], gd[46], gd[47], gd[48]]) as f64 / 1e3,
+                projection_centre_flag: gd[49],
+                latin1_deg: decode_grib2_signed(&gd[51..55]) as f64 / 1e6,
+                latin2_deg: decode_grib2_signed(&gd[55..59]) as f64 / 1e6,
+            }),
         })
     } else {
         // Fallback for other templates - just get dimensions
@@ -616,6 +696,9 @@ pub fn parse_grid_definition(data: &[u8]) -> Result<GridDefinition, Grib2Error> 
             latitude_increment_millidegrees: 0,
             longitude_increment_millidegrees: 0,
             scanning_mode,
+            grid_template,
+            resolution_and_component_flags: 0,
+            projection: None,
         })
     }
 }
@@ -1406,6 +1489,9 @@ mod tests {
             latitude_increment_millidegrees: 250,
             longitude_increment_millidegrees: 250,
             scanning_mode: 0,
+            grid_template: 0,
+            resolution_and_component_flags: 0,
+            projection: None,
         };
 
         assert_eq!(gd.num_points_latitude, 721);

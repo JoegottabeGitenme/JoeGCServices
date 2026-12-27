@@ -29,6 +29,7 @@ pub mod metadata;
 mod netcdf;
 pub mod tables;
 mod upload;
+pub mod wind;
 
 // Re-exports
 pub use error::{IngestionError, Result};

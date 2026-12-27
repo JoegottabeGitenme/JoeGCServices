@@ -55,7 +55,7 @@ pub mod tables;
 pub mod unpacking;
 
 pub use ndfd::{strip_wmo_headers, NdfdReader};
-pub use sections::{FixedSurface, ProductKind, StatisticalRange};
+pub use sections::{FixedSurface, GridProjection, ProductKind, StatisticalRange};
 pub use tables::{Grib2Tables, LevelDescription};
 pub use unpacking::unpack_simple;
 
@@ -736,6 +736,9 @@ mod tests {
                 latitude_increment_millidegrees: 250,
                 longitude_increment_millidegrees: 250,
                 scanning_mode: 0,
+                grid_template: 0,
+                resolution_and_component_flags: 0,
+                projection: None,
             },
             product_definition: sections::ProductDefinition {
                 parameter_category: 0,

@@ -21,6 +21,7 @@ use crate::tables::{
     build_filter_for_model, build_tables_for_model, IngestionFilter, Preference, ValidRange,
 };
 use crate::upload::upload_zarr_directory;
+use crate::wind::{Staged, WindPairing, WindPairs, WindStage};
 use crate::{IngestOptions, IngestionResult};
 
 /// Ingest a GRIB2 file into Zarr format.
@@ -66,6 +67,8 @@ pub async fn ingest_grib2(
         info!(reference_time = %reference_time, "Extracted reference time");
     }
     let chosen_by_ordinal = plan.chosen;
+    // Grid-relative U/V (HRRR) are rotated to earth-relative in pairs before they are stored
+    let mut wind_stage = WindStage::new(plan.wind);
     // Pass 2: decode and store the chosen messages
     let mut reader = grib2_parser::Grib2Reader::new(data, tables);
 
@@ -78,318 +81,365 @@ pub async fn ingest_grib2(
     while let Some(message) = next_readable(&mut reader, file_path) {
         let this = ordinal;
         ordinal += 1;
-        let Some(planned) = chosen_by_ordinal.get(&this) else {
-            continue;
-        };
-        let param = &planned.param;
-
-        let level = &message.product_definition.level_description;
-
-        // Lead time of this message. Normally the one forecast hour from the file name; for
-        // models that opt in (sub-hourly files hold 15, 30, 45 and 60 minutes of the same
-        // parameter) the message's own, split into whole hours and minutes.
-        let (msg_hour, msg_minute) = if lead_from_messages {
-            let lead = message.product_definition.lead_minutes;
-            (lead / 60, lead % 60)
-        } else {
-            (forecast_hour, 0)
-        };
-
-        let reference_time = grib_reference_time.unwrap_or_else(Utc::now);
-
-        // Sanitize level for path
-        let level_sanitized = level.replace([' ', '/'], "_").to_lowercase();
-
-        // Storage path format
-        let zarr_storage_path = build_storage_path(
-            &model,
-            &reference_time,
-            param,
-            &level_sanitized,
-            msg_hour,
-            msg_minute,
-        );
-
-        // Extract grid dimensions
-        let width = message.grid_definition.num_points_longitude as usize;
-        let height = message.grid_definition.num_points_latitude as usize;
-
-        // Unpack the grid data
-        let grid_data = match message.unpack_data() {
-            Ok(data) => data,
-            Err(e) => {
-                warn!(error = %e, param = %param, "Failed to unpack GRIB2 data, skipping");
+        // The fields this message completes: itself, or (second half of a wind pair) both
+        // halves, rotated. `None` values are decoded below.
+        let ready: Vec<(usize, grib2_parser::Grib2Message, Option<Vec<f32>>)> =
+            match wind_stage.accept(this, message) {
+                Staged::NotWind(message) => vec![(this, *message, None)],
+                Staged::Held => continue,
+                Staged::Ready(pair) => pair
+                    .into_iter()
+                    .map(|(ordinal, message, values)| (ordinal, message, Some(values)))
+                    .collect(),
+                Staged::Skipped(reason) => {
+                    if let Some(planned) = chosen_by_ordinal.get(&this) {
+                        warn!(
+                            file = %file_path,
+                            param = %planned.param,
+                            reason = %reason,
+                            "Wind component NOT stored: it is grid-relative and was not rotated"
+                        );
+                    }
+                    continue;
+                }
+            };
+        for (this, message, decoded) in ready {
+            let Some(planned) = chosen_by_ordinal.get(&this) else {
                 continue;
-            }
-        };
+            };
+            let param = &planned.param;
+            let rotated = decoded.is_some();
 
-        // valid_range of this parameter AT THIS LEVEL: the config block that matched the
-        // message (required - config validation ensures it exists)
-        let valid_range = match planned.valid_range {
-            Some(range) => range,
-            None => {
-                // This should not happen if config is valid, but handle gracefully
-                warn!(
+            let level = &message.product_definition.level_description;
+
+            // Lead time of this message. Normally the one forecast hour from the file name; for
+            // models that opt in (sub-hourly files hold 15, 30, 45 and 60 minutes of the same
+            // parameter) the message's own, split into whole hours and minutes.
+            let (msg_hour, msg_minute) = if lead_from_messages {
+                let lead = message.product_definition.lead_minutes;
+                (lead / 60, lead % 60)
+            } else {
+                (forecast_hour, 0)
+            };
+
+            let reference_time = grib_reference_time.unwrap_or_else(Utc::now);
+
+            // Sanitize level for path
+            let level_sanitized = level.replace([' ', '/'], "_").to_lowercase();
+
+            // Storage path format
+            let zarr_storage_path = build_storage_path(
+                &model,
+                &reference_time,
+                param,
+                &level_sanitized,
+                msg_hour,
+                msg_minute,
+            );
+
+            // Extract grid dimensions
+            let width = message.grid_definition.num_points_longitude as usize;
+            let height = message.grid_definition.num_points_latitude as usize;
+
+            // Unpack the grid data
+            let grid_data = match decoded {
+                Some(values) => values,
+                None => match message.unpack_data() {
+                    Ok(data) => data,
+                    Err(e) => {
+                        warn!(error = %e, param = %param, "Failed to unpack GRIB2 data, skipping");
+                        continue;
+                    }
+                },
+            };
+
+            // valid_range of this parameter AT THIS LEVEL: the config block that matched the
+            // message (required - config validation ensures it exists)
+            let valid_range = match planned.valid_range {
+                Some(range) => range,
+                None => {
+                    // This should not happen if config is valid, but handle gracefully
+                    warn!(
+                        param = %param,
+                        "Missing valid_range in config, skipping parameter"
+                    );
+                    continue;
+                }
+            };
+
+            // Convert values outside valid_range to NaN (sentinel value handling)
+            let mut out_of_range_count = 0usize;
+            let grid_data: Vec<f32> = grid_data
+                .into_iter()
+                .map(|v| {
+                    if valid_range.is_valid(v) {
+                        v
+                    } else {
+                        out_of_range_count += 1;
+                        f32::NAN
+                    }
+                })
+                .collect();
+
+            // Masking is routine (land/sea masks, no-echo radar, fill values hit
+            // this on most files), so log at debug rather than warn
+            let total_points = grid_data.len();
+            let out_of_range_pct = (out_of_range_count as f64 / total_points as f64) * 100.0;
+            if out_of_range_count > 0 && out_of_range_pct > 0.1 {
+                debug!(
                     param = %param,
-                    "Missing valid_range in config, skipping parameter"
+                    level = %level,
+                    out_of_range = out_of_range_count,
+                    total = total_points,
+                    pct = format!("{:.2}%", out_of_range_pct),
+                    valid_min = valid_range.min,
+                    valid_max = valid_range.max,
+                    "Values outside valid_range converted to NaN - check valid_range config"
+                );
+            }
+
+            if grid_data.len() != width * height {
+                warn!(
+                    expected = width * height,
+                    actual = grid_data.len(),
+                    param = %param,
+                    "Grid data size mismatch, skipping"
                 );
                 continue;
             }
-        };
 
-        // Convert values outside valid_range to NaN (sentinel value handling)
-        let mut out_of_range_count = 0usize;
-        let grid_data: Vec<f32> = grid_data
-            .into_iter()
-            .map(|v| {
-                if valid_range.is_valid(v) {
-                    v
-                } else {
-                    out_of_range_count += 1;
-                    f32::NAN
+            // Row and column order of the decoded values.
+            //
+            // `Grib2Message::unpack_data` returns the rows in the order of the file (first row
+            // south when the scanning mode has +j, 0x40; north otherwise), each row west to
+            // east: it undoes alternating rows (0x10) and east-to-west scanning (0x80). The
+            // `grib` crate itself does NOT normalise anything. NDFD (scan mode 0x50) therefore
+            // arrives with j=0 at the south, data index = j * width + i, which is the Lambert
+            // convention used below; the row origin stored with the grid is taken from the flag.
+
+            // Log diagnostic values to verify correct indexing
+            if model == "ndfd" {
+                // LA at (-118.2°, 34°N): grid i=239, j=572
+                // NY at (-74°, 41°N): grid i=1810, j=856
+                let la_idx = 572 * width + 239;
+                let ny_idx = 856 * width + 1810;
+                let la_val = grid_data.get(la_idx).copied().unwrap_or(f32::NAN);
+                let ny_val = grid_data.get(ny_idx).copied().unwrap_or(f32::NAN);
+                info!(
+                    param = %param,
+                    la_idx = la_idx,
+                    la_val = la_val,
+                    ny_idx = ny_idx,
+                    ny_val = ny_val,
+                    width = width,
+                    height = height,
+                    "NDFD diagnostic: values at known coordinates (LA should be ~68, NY should be ~85 for SKY)"
+                );
+            }
+
+            // Calculate bounding box, row origin, and projection type
+            // Different models use different projections and scanning conventions:
+            //
+            // Lambert Conformal (HRRR, NDFD, NBM-CONUS):
+            //   - Row 0 is at the south (min_lat), row increases northward
+            //   - Requires projection transform for coordinate conversion
+            //
+            // Polar Stereographic (NBM-Alaska):
+            //   - Row 0 is at the south edge of the grid
+            //   - May cross the Date Line (180°/-180°)
+            //   - Requires projection transform
+            //
+            // Mercator (NBM-Hawaii, NBM-PuertoRico, NBM-Guam):
+            //   - Row 0 is at the south (min_lat)
+            //   - Requires projection transform (though simpler than Lambert)
+            //
+            // Geographic (GFS, MRMS, etc.):
+            //   - Row 0 is at the north (max_lat)
+            //   - Simple linear coordinate mapping
+            //
+            // Which row comes first is NOT a property of the model: it is the +j flag of the
+            // message's scanning mode (0x40 = south to north). unpack_data returns rows in file
+            // order and every row west to east. Today's sources agree with the list above (GFS,
+            // MRMS: 0x00; HRRR, NBM, NDFD: 0x40 / 0x50); a file that does not is stored with the
+            // origin its flag declares instead of upside down.
+            let row_origin = row_origin_of(message.grid_definition.scanning_mode);
+            let (gp_bbox, row_origin, projection_type) = if is_hrrr_grid(&model) {
+                let proj = LambertConformal::hrrr();
+                let (min_lon, min_lat, max_lon, max_lat) = proj.geographic_bounds();
+                (
+                    GpBoundingBox::new(min_lon, min_lat, max_lon, max_lat),
+                    row_origin,
+                    ProjectionType::LambertConformal,
+                )
+            } else if model == "ndfd" {
+                let proj = LambertConformal::ndfd();
+                let (min_lon, min_lat, max_lon, max_lat) = proj.geographic_bounds();
+                (
+                    GpBoundingBox::new(min_lon, min_lat, max_lon, max_lat),
+                    row_origin,
+                    ProjectionType::LambertConformal,
+                )
+            } else if model == "nbm-conus" {
+                // NBM CONUS uses Lambert Conformal
+                let proj = LambertConformal::nbm_conus();
+                let (min_lon, min_lat, max_lon, max_lat) = proj.geographic_bounds();
+                (
+                    GpBoundingBox::new(min_lon, min_lat, max_lon, max_lat),
+                    row_origin,
+                    ProjectionType::LambertConformal,
+                )
+            } else if model == "nbm-alaska" {
+                // NBM Alaska uses Polar Stereographic
+                let proj = PolarStereographic::nbm_alaska();
+                let (min_lon, min_lat, max_lon, max_lat) = proj.geographic_bounds();
+                (
+                    GpBoundingBox::new(min_lon, min_lat, max_lon, max_lat),
+                    row_origin,
+                    ProjectionType::PolarStereographic,
+                )
+            } else if model == "nbm-hawaii" {
+                // NBM Hawaii uses Mercator
+                let proj = Mercator::nbm_hawaii();
+                let (min_lon, min_lat, max_lon, max_lat) = proj.geographic_bounds_normalized();
+                (
+                    GpBoundingBox::new(min_lon, min_lat, max_lon, max_lat),
+                    row_origin,
+                    ProjectionType::Mercator,
+                )
+            } else if model == "nbm-puertorico" {
+                // NBM Puerto Rico uses Mercator
+                let proj = Mercator::nbm_puertorico();
+                let (min_lon, min_lat, max_lon, max_lat) = proj.geographic_bounds_normalized();
+                (
+                    GpBoundingBox::new(min_lon, min_lat, max_lon, max_lat),
+                    row_origin,
+                    ProjectionType::Mercator,
+                )
+            } else if model == "nbm-guam" {
+                // NBM Guam uses Mercator
+                let proj = Mercator::nbm_guam();
+                let (min_lon, min_lat, max_lon, max_lat) = proj.geographic_bounds();
+                (
+                    GpBoundingBox::new(min_lon, min_lat, max_lon, max_lat),
+                    row_origin,
+                    ProjectionType::Mercator,
+                )
+            } else if model.starts_with("goes") {
+                // GOES satellites use Geostationary projection
+                let grib_bbox = get_bbox_from_grid(&message.grid_definition);
+                (
+                    GpBoundingBox::new(
+                        grib_bbox.min_x,
+                        grib_bbox.min_y,
+                        grib_bbox.max_x,
+                        grib_bbox.max_y,
+                    ),
+                    row_origin,
+                    ProjectionType::Geostationary,
+                )
+            } else {
+                // Default: Geographic grid (GFS, MRMS, etc.)
+                let grib_bbox = get_bbox_from_grid(&message.grid_definition);
+                (
+                    GpBoundingBox::new(
+                        grib_bbox.min_x,
+                        grib_bbox.min_y,
+                        grib_bbox.max_x,
+                        grib_bbox.max_y,
+                    ),
+                    row_origin,
+                    ProjectionType::Geographic,
+                )
+            };
+
+            // Units of the matched config block ("unknown" if not specified)
+            let units = planned.units.as_str();
+
+            // Write Zarr and upload
+            match write_and_upload_zarr(
+                storage,
+                &grid_data,
+                width,
+                height,
+                &gp_bbox,
+                &model,
+                param,
+                level,
+                units,
+                reference_time,
+                msg_hour,
+                &zarr_storage_path,
+                row_origin,
+                projection_type,
+                planned.downsample,
+            )
+            .await
+            {
+                Ok((zarr_file_size, mut zarr_metadata)) => {
+                    // Record which upstream file this grid came from. For MRMS QPE_01H that is how
+                    // you tell a Pass2 hour from one filled in from Pass1.
+                    annotate_source_file(&mut zarr_metadata, file_path);
+                    if msg_minute != 0 {
+                        annotate_forecast_minute(&mut zarr_metadata, msg_minute);
+                    }
+                    // U/V are stored earth-relative (rotated above when the grid needed it)
+                    if crate::wind::vector_component(
+                        message.indicator.discipline,
+                        message.product_definition.parameter_category,
+                        message.product_definition.parameter_number,
+                    )
+                    .is_some()
+                    {
+                        crate::wind::annotate_earth_relative(&mut zarr_metadata, rotated);
+                    }
+
+                    // Register in catalog
+                    let bbox = get_model_bbox(&model);
+                    let entry = CatalogEntry {
+                        model: model.clone(),
+                        parameter: param.to_string(),
+                        level: level.clone(),
+                        reference_time,
+                        forecast_hour: msg_hour,
+                        forecast_minute: msg_minute,
+                        bbox,
+                        storage_path: zarr_storage_path,
+                        file_size: zarr_file_size,
+                        zarr_metadata: Some(zarr_metadata),
+                    };
+
+                    match catalog.register_dataset(&entry).await {
+                        Ok(id) => {
+                            debug!(id = %id, param = %param, level = %level, "Registered Zarr dataset");
+                            registered_param_names.insert(param.to_string());
+                            datasets_registered += 1;
+                            bytes_written += zarr_file_size;
+                        }
+                        Err(e) => {
+                            // Registration upserts, so an error here is a real failure (not a
+                            // duplicate), and a grid written but not registered is invisible.
+                            warn!(
+                                param = %param,
+                                level = %level,
+                                error = %e,
+                                "Could not register dataset in the catalog"
+                            );
+                        }
+                    }
                 }
-            })
-            .collect();
-
-        // Masking is routine (land/sea masks, no-echo radar, fill values hit
-        // this on most files), so log at debug rather than warn
-        let total_points = grid_data.len();
-        let out_of_range_pct = (out_of_range_count as f64 / total_points as f64) * 100.0;
-        if out_of_range_count > 0 && out_of_range_pct > 0.1 {
-            debug!(
-                param = %param,
-                level = %level,
-                out_of_range = out_of_range_count,
-                total = total_points,
-                pct = format!("{:.2}%", out_of_range_pct),
-                valid_min = valid_range.min,
-                valid_max = valid_range.max,
-                "Values outside valid_range converted to NaN - check valid_range config"
-            );
+                Err(e) => {
+                    warn!(error = %e, param = %param, "Failed to write/upload Zarr, skipping");
+                }
+            }
         }
-
-        if grid_data.len() != width * height {
+    }
+    for ordinal in wind_stage.left_over() {
+        if let Some(planned) = chosen_by_ordinal.get(&ordinal) {
             warn!(
-                expected = width * height,
-                actual = grid_data.len(),
-                param = %param,
-                "Grid data size mismatch, skipping"
+                file = %file_path,
+                param = %planned.param,
+                "Wind component NOT stored: its partner could not be read, so it was not rotated"
             );
-            continue;
-        }
-
-        // Row and column order of the decoded values.
-        //
-        // `Grib2Message::unpack_data` returns the rows in the order of the file (first row
-        // south when the scanning mode has +j, 0x40; north otherwise), each row west to
-        // east: it undoes alternating rows (0x10) and east-to-west scanning (0x80). The
-        // `grib` crate itself does NOT normalise anything. NDFD (scan mode 0x50) therefore
-        // arrives with j=0 at the south, data index = j * width + i, which is the Lambert
-        // convention used below; the row origin stored with the grid is taken from the flag.
-
-        // Log diagnostic values to verify correct indexing
-        if model == "ndfd" {
-            // LA at (-118.2°, 34°N): grid i=239, j=572
-            // NY at (-74°, 41°N): grid i=1810, j=856
-            let la_idx = 572 * width + 239;
-            let ny_idx = 856 * width + 1810;
-            let la_val = grid_data.get(la_idx).copied().unwrap_or(f32::NAN);
-            let ny_val = grid_data.get(ny_idx).copied().unwrap_or(f32::NAN);
-            info!(
-                param = %param,
-                la_idx = la_idx,
-                la_val = la_val,
-                ny_idx = ny_idx,
-                ny_val = ny_val,
-                width = width,
-                height = height,
-                "NDFD diagnostic: values at known coordinates (LA should be ~68, NY should be ~85 for SKY)"
-            );
-        }
-
-        // Calculate bounding box, row origin, and projection type
-        // Different models use different projections and scanning conventions:
-        //
-        // Lambert Conformal (HRRR, NDFD, NBM-CONUS):
-        //   - Row 0 is at the south (min_lat), row increases northward
-        //   - Requires projection transform for coordinate conversion
-        //
-        // Polar Stereographic (NBM-Alaska):
-        //   - Row 0 is at the south edge of the grid
-        //   - May cross the Date Line (180°/-180°)
-        //   - Requires projection transform
-        //
-        // Mercator (NBM-Hawaii, NBM-PuertoRico, NBM-Guam):
-        //   - Row 0 is at the south (min_lat)
-        //   - Requires projection transform (though simpler than Lambert)
-        //
-        // Geographic (GFS, MRMS, etc.):
-        //   - Row 0 is at the north (max_lat)
-        //   - Simple linear coordinate mapping
-        //
-        // Which row comes first is NOT a property of the model: it is the +j flag of the
-        // message's scanning mode (0x40 = south to north). unpack_data returns rows in file
-        // order and every row west to east. Today's sources agree with the list above (GFS,
-        // MRMS: 0x00; HRRR, NBM, NDFD: 0x40 / 0x50); a file that does not is stored with the
-        // origin its flag declares instead of upside down.
-        let row_origin = row_origin_of(message.grid_definition.scanning_mode);
-        let (gp_bbox, row_origin, projection_type) = if is_hrrr_grid(&model) {
-            let proj = LambertConformal::hrrr();
-            let (min_lon, min_lat, max_lon, max_lat) = proj.geographic_bounds();
-            (
-                GpBoundingBox::new(min_lon, min_lat, max_lon, max_lat),
-                row_origin,
-                ProjectionType::LambertConformal,
-            )
-        } else if model == "ndfd" {
-            let proj = LambertConformal::ndfd();
-            let (min_lon, min_lat, max_lon, max_lat) = proj.geographic_bounds();
-            (
-                GpBoundingBox::new(min_lon, min_lat, max_lon, max_lat),
-                row_origin,
-                ProjectionType::LambertConformal,
-            )
-        } else if model == "nbm-conus" {
-            // NBM CONUS uses Lambert Conformal
-            let proj = LambertConformal::nbm_conus();
-            let (min_lon, min_lat, max_lon, max_lat) = proj.geographic_bounds();
-            (
-                GpBoundingBox::new(min_lon, min_lat, max_lon, max_lat),
-                row_origin,
-                ProjectionType::LambertConformal,
-            )
-        } else if model == "nbm-alaska" {
-            // NBM Alaska uses Polar Stereographic
-            let proj = PolarStereographic::nbm_alaska();
-            let (min_lon, min_lat, max_lon, max_lat) = proj.geographic_bounds();
-            (
-                GpBoundingBox::new(min_lon, min_lat, max_lon, max_lat),
-                row_origin,
-                ProjectionType::PolarStereographic,
-            )
-        } else if model == "nbm-hawaii" {
-            // NBM Hawaii uses Mercator
-            let proj = Mercator::nbm_hawaii();
-            let (min_lon, min_lat, max_lon, max_lat) = proj.geographic_bounds_normalized();
-            (
-                GpBoundingBox::new(min_lon, min_lat, max_lon, max_lat),
-                row_origin,
-                ProjectionType::Mercator,
-            )
-        } else if model == "nbm-puertorico" {
-            // NBM Puerto Rico uses Mercator
-            let proj = Mercator::nbm_puertorico();
-            let (min_lon, min_lat, max_lon, max_lat) = proj.geographic_bounds_normalized();
-            (
-                GpBoundingBox::new(min_lon, min_lat, max_lon, max_lat),
-                row_origin,
-                ProjectionType::Mercator,
-            )
-        } else if model == "nbm-guam" {
-            // NBM Guam uses Mercator
-            let proj = Mercator::nbm_guam();
-            let (min_lon, min_lat, max_lon, max_lat) = proj.geographic_bounds();
-            (
-                GpBoundingBox::new(min_lon, min_lat, max_lon, max_lat),
-                row_origin,
-                ProjectionType::Mercator,
-            )
-        } else if model.starts_with("goes") {
-            // GOES satellites use Geostationary projection
-            let grib_bbox = get_bbox_from_grid(&message.grid_definition);
-            (
-                GpBoundingBox::new(
-                    grib_bbox.min_x,
-                    grib_bbox.min_y,
-                    grib_bbox.max_x,
-                    grib_bbox.max_y,
-                ),
-                row_origin,
-                ProjectionType::Geostationary,
-            )
-        } else {
-            // Default: Geographic grid (GFS, MRMS, etc.)
-            let grib_bbox = get_bbox_from_grid(&message.grid_definition);
-            (
-                GpBoundingBox::new(
-                    grib_bbox.min_x,
-                    grib_bbox.min_y,
-                    grib_bbox.max_x,
-                    grib_bbox.max_y,
-                ),
-                row_origin,
-                ProjectionType::Geographic,
-            )
-        };
-
-        // Units of the matched config block ("unknown" if not specified)
-        let units = planned.units.as_str();
-
-        // Write Zarr and upload
-        match write_and_upload_zarr(
-            storage,
-            &grid_data,
-            width,
-            height,
-            &gp_bbox,
-            &model,
-            param,
-            level,
-            units,
-            reference_time,
-            msg_hour,
-            &zarr_storage_path,
-            row_origin,
-            projection_type,
-            planned.downsample,
-        )
-        .await
-        {
-            Ok((zarr_file_size, mut zarr_metadata)) => {
-                // Record which upstream file this grid came from. For MRMS QPE_01H that is how
-                // you tell a Pass2 hour from one filled in from Pass1.
-                annotate_source_file(&mut zarr_metadata, file_path);
-                if msg_minute != 0 {
-                    annotate_forecast_minute(&mut zarr_metadata, msg_minute);
-                }
-
-                // Register in catalog
-                let bbox = get_model_bbox(&model);
-                let entry = CatalogEntry {
-                    model: model.clone(),
-                    parameter: param.to_string(),
-                    level: level.clone(),
-                    reference_time,
-                    forecast_hour: msg_hour,
-                    forecast_minute: msg_minute,
-                    bbox,
-                    storage_path: zarr_storage_path,
-                    file_size: zarr_file_size,
-                    zarr_metadata: Some(zarr_metadata),
-                };
-
-                match catalog.register_dataset(&entry).await {
-                    Ok(id) => {
-                        debug!(id = %id, param = %param, level = %level, "Registered Zarr dataset");
-                        registered_param_names.insert(param.to_string());
-                        datasets_registered += 1;
-                        bytes_written += zarr_file_size;
-                    }
-                    Err(e) => {
-                        // Registration upserts, so an error here is a real failure (not a
-                        // duplicate), and a grid written but not registered is invisible.
-                        warn!(
-                            param = %param,
-                            level = %level,
-                            error = %e,
-                            "Could not register dataset in the catalog"
-                        );
-                    }
-                }
-            }
-            Err(e) => {
-                warn!(error = %e, param = %param, "Failed to write/upload Zarr, skipping");
-            }
         }
     }
 
@@ -505,6 +555,9 @@ pub struct MessagePlan {
     pub chosen: HashMap<usize, PlannedDataset>,
     /// Reference time of the first message.
     pub reference_time: Option<DateTime<Utc>>,
+    /// Grid-relative vector components that are rotated to earth-relative in pairs before
+    /// they are stored (see [`crate::wind`]).
+    pub wind: WindPairs,
 }
 
 /// Decide which message of a file becomes which dataset.
@@ -529,6 +582,7 @@ pub fn plan_messages(
     let mut chosen: Vec<Candidate> = Vec::new();
     let mut chosen_by_key: HashMap<String, usize> = HashMap::new();
     let mut reference_time = None;
+    let mut wind_pairing = WindPairing::default();
 
     let mut reader = grib2_parser::Grib2Reader::new(data, tables);
     let mut ordinal = 0usize;
@@ -538,6 +592,7 @@ pub fn plan_messages(
         if reference_time.is_none() {
             reference_time = Some(message.identification.reference_time);
         }
+        wind_pairing.observe(this, &message);
 
         let pd = &message.product_definition;
         let Some(selection) = filter.select(
@@ -591,9 +646,13 @@ pub fn plan_messages(
         }
     }
 
+    let chosen: HashMap<usize, PlannedDataset> =
+        chosen.into_iter().map(|c| (c.ordinal, c.dataset)).collect();
+    let wind = wind_pairing.finish(|ordinal| chosen.contains_key(&ordinal));
     MessagePlan {
-        chosen: chosen.into_iter().map(|c| (c.ordinal, c.dataset)).collect(),
+        chosen,
         reference_time,
+        wind,
     }
 }
 

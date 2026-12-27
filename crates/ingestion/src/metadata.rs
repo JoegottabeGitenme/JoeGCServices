@@ -1421,6 +1421,9 @@ mod tests {
             latitude_increment_millidegrees: 500,
             longitude_increment_millidegrees: 500,
             scanning_mode: 0,
+            grid_template: 0,
+            resolution_and_component_flags: 0,
+            projection: None,
         };
 
         let bbox = get_bbox_from_grid(&grid);
@@ -1446,6 +1449,9 @@ mod tests {
             latitude_increment_millidegrees: 500,
             longitude_increment_millidegrees: 500,
             scanning_mode: 0,
+            grid_template: 0,
+            resolution_and_component_flags: 0,
+            projection: None,
         };
 
         let bbox = get_bbox_from_grid(&grid);

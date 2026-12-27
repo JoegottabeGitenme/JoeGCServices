@@ -30,6 +30,16 @@ What they establish (checked against `wgrib2` in
   second fixed surface) and the snow level `SNOWLVL` (NCEP local 0/19/236) at "0 m above mean
   sea level".
 
+- `hrrr_20261226_00z_f06_uv.grib2` (WX-002; messages 28, 29, 77, 78 of
+  `hrrr.t00z.wrfsfcf06.grib2`): `UGRD`/`VGRD:850 mb` cut at 1780:1791, 1040:1049 (north-east
+  corner, meridian convergence about +22 degrees) followed by `UGRD`/`VGRD:10 m above ground`
+  cut at 5:16, 1040:1049 (north-west corner, about -22 degrees). All four are `winds(grid)`
+  (`res 8`). `hrrr_20261226_00z_f06_uv.wgrib2_earth.txt` is the earth-relative reference:
+  each pair through
+  `wgrib2 <pair> -new_grid_winds earth -new_grid_interpolation neighbor -new_grid lambert:262.5:38.5:38.5 <Lon1>:12:3000 <Lat1>:10:3000 <out>`
+  (the cut-out's own grid, so nothing is interpolated; only the vectors are rotated), then
+  `wgrib2 <out> -no_header -text` (one value per line, 120 per message, same message order).
+
 One thing the cut does NOT preserve: `-ijsmall_grib` writes its output south to north
 (scanning mode 0x40). The HRRR and NBM originals are that already; real GFS messages are
 0x00 (north to south, "input WE:NS" in wgrib2), so the GFS fixtures must not be used as
