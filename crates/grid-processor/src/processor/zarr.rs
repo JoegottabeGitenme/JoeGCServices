@@ -1186,6 +1186,93 @@ impl<S: ReadableStorageTraits + Send + Sync + 'static> ZarrGridProcessor<S> {
         Ok(output)
     }
 
+    /// Carry a region's interpolation margin across the seam of a grid whose columns go all the
+    /// way round (GFS: 0 .. 359.75).
+    ///
+    /// `region` is what was read for `request` (already in the grid's longitude convention) plus
+    /// `margin_cells` of margin, clamped to the grid's first and last column. Where the margin
+    /// reaches past the last column the columns that follow it on the globe (0, 1, ...) are
+    /// appended, and where it reaches before the first column the last ones are prepended, so
+    /// that a consumer interpolating in the strip between the last column and the first (GFS
+    /// 359.75 .. 360) has both neighbours, as [`GridProcessor::read_point`] has. Without them a
+    /// tile ending at Greenwich repeated the last column there while the tile east of it started
+    /// at column 0: a step along the meridian.
+    ///
+    /// The region keeps its convention: cell `i` is at `bbox.min_lon + i * resolution`. Its bbox
+    /// therefore reaches past the grid's own range by the columns added (`max_lon` above 360, or
+    /// `min_lon` below 0, on a 0-360 grid); those longitudes are the same meridians as the
+    /// columns they hold. A region that would come to more than the whole circle is left as is.
+    async fn extend_across_seam(
+        &self,
+        request: &BoundingBox,
+        margin_cells: f64,
+        region: GridRegion,
+    ) -> Result<GridRegion> {
+        let (grid_w, _) = self.metadata.shape;
+        if region.is_empty() || !self.metadata.wraps_longitude() {
+            return Ok(region);
+        }
+        let (res_x, res_y) = self.metadata.resolution();
+        let grid = &self.metadata.bbox;
+
+        // The columns the margined request spans, counted from column 0 without wrapping
+        let first = ((request.min_lon - margin_cells * res_x - grid.min_lon) / res_x).floor();
+        let end =
+            ((request.max_lon + margin_cells * res_x - grid.min_lon) / res_x + 1e-9).floor() + 1.0;
+        let region_col0 = ((region.bbox.min_lon - grid.min_lon) / res_x).round() as usize;
+        let before = if first < 0.0 && region_col0 == 0 {
+            (-first) as usize
+        } else {
+            0
+        };
+        let after = if end > grid_w as f64 && region_col0 + region.width == grid_w {
+            (end - grid_w as f64) as usize
+        } else {
+            0
+        };
+        if before + after == 0 || region.width + before + after > grid_w {
+            return Ok(region);
+        }
+
+        let row0 = match self.metadata.row_origin {
+            RowOrigin::North => ((grid.max_lat - region.bbox.max_lat) / res_y).round(),
+            RowOrigin::South => ((region.bbox.min_lat - grid.min_lat) / res_y).round(),
+        } as usize;
+        let rows = row0..row0 + region.height;
+        let west = if before > 0 {
+            self.read_cells(grid_w - before..grid_w, rows.clone())
+                .await?
+        } else {
+            Vec::new()
+        };
+        let east = if after > 0 {
+            self.read_cells(0..after, rows).await?
+        } else {
+            Vec::new()
+        };
+
+        let width = before + region.width + after;
+        let mut data = Vec::with_capacity(width * region.height);
+        for row in 0..region.height {
+            data.extend_from_slice(&west[row * before..(row + 1) * before]);
+            data.extend_from_slice(&region.data[row * region.width..(row + 1) * region.width]);
+            data.extend_from_slice(&east[row * after..(row + 1) * after]);
+        }
+        let bbox = BoundingBox::new(
+            region.bbox.min_lon - before as f64 * res_x,
+            region.bbox.min_lat,
+            region.bbox.max_lon + after as f64 * res_x,
+            region.bbox.max_lat,
+        );
+        Ok(GridRegion::new(
+            data,
+            width,
+            region.height,
+            bbox,
+            region.resolution,
+        ))
+    }
+
     /// Read the window of this grid that `footprint` needs. This grid may be any pyramid level of
     /// a projected dataset; `scale` is how many level-0 cells make one cell of it (1 for level 0,
     /// 2 for level 1, ...). `None` when the footprint misses the grid.
@@ -1232,6 +1319,7 @@ impl<S: ReadableStorageTraits + Send + Sync + 'static> GridProcessor for ZarrGri
         //
         // The resampling code (resample_to_geographic) uses proper projection math
         // (geo_to_grid) to correctly transform coordinates.
+        let mut seam_request = None;
         let effective_bbox = if self.metadata.projection.requires_projection_transform() {
             tracing::debug!(
                 path = %self.path,
@@ -1280,6 +1368,7 @@ impl<S: ReadableStorageTraits + Send + Sync + 'static> GridProcessor for ZarrGri
                 buffer_cells = buffer_cells,
                 "Added interpolation buffer to bbox"
             );
+            seam_request = Some((norm_bbox, buffer_cells));
             buffered
         };
 
@@ -1310,7 +1399,16 @@ impl<S: ReadableStorageTraits + Send + Sync + 'static> GridProcessor for ZarrGri
         let chunk_data = self.read_chunks(&chunks).await?;
 
         // 3. Assemble chunks into contiguous region
-        self.assemble_region(&effective_bbox, &chunks, &chunk_data)
+        let region = self.assemble_region(&effective_bbox, &chunks, &chunk_data)?;
+
+        // 4. The margin does not stop at the 0/360 seam of a grid that goes all the way round
+        match seam_request {
+            Some((request, margin_cells)) => {
+                self.extend_across_seam(&request, margin_cells, region)
+                    .await
+            }
+            None => Ok(region),
+        }
     }
 
     async fn read_point(&self, lon: f64, lat: f64) -> Result<Option<f32>> {

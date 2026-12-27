@@ -294,31 +294,69 @@ async fn verif_boxes_in_either_longitude_convention_read_the_same_cells_of_a_0_3
     assert_eq!((globe.width, globe.height), (36, 19));
 }
 
-/// F-GRID-11 (characterisation, passes): a box entirely west of the seam (-25..-1, i.e.
-/// 335..359) needs column 0 to interpolate the strip between the last column (350) and 360, and
-/// the read promises 2 cells of margin for exactly that purpose. The margin is clamped at the
-/// last column instead of wrapping, so the region ends at column 35 and the strip can only be
-/// drawn by repeating the last column.
+/// F-GRID-11 (WX-060): a box entirely west of the seam (-25..-1, i.e. 335..359) needs column 0
+/// to interpolate the strip between the last column (350) and 360, and the read promises 2 cells
+/// of margin for exactly that purpose. The margin used to be clamped at the last column (this
+/// test pinned that: columns 31..36, `bbox.max_lon == 360`); it now carries on across the seam:
+/// columns 31..36 followed by columns 0 and 1, which the region's bbox places at 360 and 370.
+/// A box starting at Greenwich gets the last columns in front in the same way.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn verif_a_region_west_of_the_seam_ends_at_the_last_column_without_the_wrap_column() {
+async fn verif_a_region_west_of_the_seam_carries_the_wrap_columns() {
     let grid = mini_gfs();
     let p = grid.processor();
     let r = p
         .read_region(&BoundingBox::new(-25.0, 30.0, -1.0, 60.0))
         .await
         .unwrap();
-    assert_region_is_grid_window(&r, 31..36, "-25..-1");
-    // 359 lies between column 35 (350) and column 0 (360): the point reader wraps ...
+    // cell i is at bbox.min_lon + i * 10 degrees, on the meridian of column (31 + i) mod 36
+    assert_eq!(r.width, 7, "columns 31..36, then 0 and 1");
+    assert!((r.bbox.min_lon - 310.0).abs() < 1e-9, "{}", r.bbox.min_lon);
+    assert!((r.bbox.max_lon - 380.0).abs() < 1e-9, "{}", r.bbox.max_lon);
+    let r0 = ((90.0 - r.bbox.max_lat) / 10.0).round() as usize;
+    for j in 0..r.height {
+        for i in 0..r.width {
+            assert_eq!(
+                r.data[j * r.width + i],
+                field((31 + i) % 36, r0 + j),
+                "cell ({i},{j})"
+            );
+        }
+    }
+    // 359 lies between column 35 (350) and column 0 (360): the point reader wraps, and the
+    // region now holds the same two neighbours side by side
     let between = p.read_point(-5.0, 40.0).await.unwrap().unwrap();
     let want = 0.5 * field(35, 5) + 0.5 * field(0, 5);
     assert!((between - want).abs() < 1e-3, "{between} vs {want}");
-    // ... the region holds nothing east of column 35 to do the same with
+    let row = 5 - r0;
+    let from_region = 0.5 * r.data[row * r.width + 4] + 0.5 * r.data[row * r.width + 5];
+    assert!((from_region - want).abs() < 1e-3, "{from_region} vs {want}");
+
+    // East of the seam: 0..20 gets columns 34 and 35 in front, placed at -20 and -10
+    let east = p
+        .read_region(&BoundingBox::new(0.0, 30.0, 20.0, 60.0))
+        .await
+        .unwrap();
+    assert_eq!(east.width, 7, "columns 34, 35, then 0..5");
     assert!(
-        (r.bbox.max_lon - 360.0).abs() < 1e-9,
-        "region claims to reach {}",
-        r.bbox.max_lon
+        (east.bbox.min_lon + 20.0).abs() < 1e-9,
+        "{}",
+        east.bbox.min_lon
     );
-    assert_eq!(r.data[r.width - 1], field(35, 1));
+    assert!(
+        (east.bbox.max_lon - 50.0).abs() < 1e-9,
+        "{}",
+        east.bbox.max_lon
+    );
+    for i in 0..east.width {
+        assert_eq!(east.data[i], field((34 + i) % 36, r0), "east cell {i}");
+    }
+
+    // Away from the seam nothing changes
+    let mid = p
+        .read_region(&BoundingBox::new(100.0, 30.0, 130.0, 60.0))
+        .await
+        .unwrap();
+    assert_region_is_grid_window(&mid, 8..16, "100..130");
 }
 
 // ---------------------------------------------------------------------------------------------
