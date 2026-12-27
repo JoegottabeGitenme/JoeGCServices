@@ -23,21 +23,65 @@ pub enum UnitConversion {
     MToKm,
     /// Meters per second to miles per hour: mph = m/s * 2.237
     MsToMph,
+    /// Meters to feet: ft = m / 0.3048
+    MToFt,
+    /// Meters to kilofeet: kft = m / 304.8
+    MToKft,
+    /// Meters to inches: in = m / 0.0254
+    MToIn,
+    /// Meters per second to knots: kt = m/s * 3600 / 1852
+    MsToKt,
+    /// Fraction (0-1) to percent: % = fraction * 100
+    FractionToPercent,
     /// No conversion needed
     None,
 }
 
 impl UnitConversion {
-    /// Parse a conversion name from config
-    pub fn from_str(s: &str) -> Self {
-        match s {
+    /// Every conversion name accepted in layer YAML (`units.conversion`).
+    /// `config/models/validate.py` (`VALID_CONVERSIONS`) must not accept a name
+    /// that is missing here; a test keeps the two lists in step.
+    pub const KNOWN_NAMES: &'static [&'static str] = &[
+        "none",
+        "K_to_C",
+        "K_to_F",
+        "Pa_to_hPa",
+        "Pa_to_mb",
+        "m_to_km",
+        "m_to_ft",
+        "m_to_kft",
+        "m_to_in",
+        "ms_to_kt",
+        "ms_to_mph",
+        "fraction_to_percent",
+    ];
+
+    /// Parse a conversion name from config; `None` for a name this build does
+    /// not know. An unknown name must never be treated as "no conversion" while
+    /// keeping the display unit: that labels unconverted values with the wrong
+    /// unit (1500 m shown as "1500 ft").
+    pub fn try_from_name(s: &str) -> Option<Self> {
+        Some(match s {
+            "none" => Self::None,
             "K_to_C" => Self::KToC,
             "K_to_F" => Self::KToF,
-            "Pa_to_hPa" => Self::PaToHPa,
+            // 1 hPa = 1 mb
+            "Pa_to_hPa" | "Pa_to_mb" => Self::PaToHPa,
             "m_to_km" => Self::MToKm,
+            "m_to_ft" => Self::MToFt,
+            "m_to_kft" => Self::MToKft,
+            "m_to_in" => Self::MToIn,
+            "ms_to_kt" => Self::MsToKt,
             "ms_to_mph" => Self::MsToMph,
-            _ => Self::None,
-        }
+            "fraction_to_percent" => Self::FractionToPercent,
+            _ => return None,
+        })
+    }
+
+    /// Parse a conversion name from config (unknown names give `None`-conversion;
+    /// prefer [`try_from_name`](Self::try_from_name) where the caller can react).
+    pub fn from_str(s: &str) -> Self {
+        Self::try_from_name(s).unwrap_or(Self::None)
     }
 
     /// Apply the unit conversion to a value
@@ -48,6 +92,11 @@ impl UnitConversion {
             Self::PaToHPa => value / 100.0,
             Self::MToKm => value / 1000.0,
             Self::MsToMph => value * 2.23694,
+            Self::MToFt => value / 0.3048,
+            Self::MToKft => value / 304.8,
+            Self::MToIn => value / 0.0254,
+            Self::MsToKt => value * 3600.0 / 1852.0,
+            Self::FractionToPercent => value * 100.0,
             Self::None => value,
         }
     }
@@ -79,6 +128,16 @@ impl UnitConversion {
             ("M", "KM") | ("M", "KILOMETERS") => Self::MToKm,
             // Speed: meters per second to miles per hour
             ("M/S", "MPH") | ("M/S", "MI/H") => Self::MsToMph,
+            // Distance: meters to feet / kilofeet / inches
+            ("M", "FT") | ("M", "FEET") => Self::MToFt,
+            ("M", "KFT") => Self::MToKft,
+            ("M", "IN") | ("M", "INCHES") => Self::MToIn,
+            // Speed: meters per second to knots
+            ("M/S", "KT") | ("M/S", "KTS") | ("M/S", "KNOTS") => Self::MsToKt,
+            // Proportion (0-1) to percent
+            ("FRACTION", "%") | ("FRACTION", "PERCENT") | ("PROPORTION", "%") => {
+                Self::FractionToPercent
+            }
             // Same units - no conversion
             _ if native_upper == display_normalized => Self::None,
             // Unknown combination - no conversion
@@ -94,6 +153,11 @@ impl UnitConversion {
             Self::PaToHPa => "hPa",
             Self::MToKm => "km",
             Self::MsToMph => "mph",
+            Self::MToFt => "ft",
+            Self::MToKft => "kft",
+            Self::MToIn => "in",
+            Self::MsToKt => "kt",
+            Self::FractionToPercent => "%",
             Self::None => "",
         }
     }
@@ -121,6 +185,47 @@ impl Default for UnitConfig {
 }
 
 impl UnitConfig {
+    /// Build the unit config of one layer from its YAML `units` block.
+    ///
+    /// A conversion name this build does not know is reported and the layer falls
+    /// back to showing its NATIVE unit: the value cannot be converted, so the only
+    /// honest label is the unit it is actually in. (Silently ignoring the name
+    /// while keeping `display` is what labelled metres as "ft" / "in".)
+    pub fn from_yaml_fields(
+        layer_id: &str,
+        native: Option<String>,
+        display: Option<String>,
+        conversion: Option<String>,
+    ) -> Self {
+        let native = native.unwrap_or_default();
+        let display = display.unwrap_or_default();
+        match conversion.as_deref().map(UnitConversion::try_from_name) {
+            None => Self {
+                native,
+                display,
+                conversion: UnitConversion::None,
+            },
+            Some(Some(conversion)) => Self {
+                native,
+                display,
+                conversion,
+            },
+            Some(None) => {
+                tracing::error!(
+                    layer = %layer_id,
+                    conversion = %conversion.unwrap_or_default(),
+                    known = ?UnitConversion::KNOWN_NAMES,
+                    "Unknown unit conversion in layer config; values will be reported in native units"
+                );
+                Self {
+                    display: native.clone(),
+                    native,
+                    conversion: UnitConversion::None,
+                }
+            }
+        }
+    }
+
     /// Create a UnitConfig by merging Zarr native units with layer config display preferences.
     ///
     /// This is the preferred way to create UnitConfig when rendering data, as it:
@@ -443,22 +548,15 @@ impl LayerConfigRegistry {
             .layers
             .into_iter()
             .map(|l| LayerConfig {
+                units: l
+                    .units
+                    .map(|u| UnitConfig::from_yaml_fields(&l.id, u.native, u.display, u.conversion))
+                    .unwrap_or_default(),
                 id: l.id,
                 parameter: l.parameter,
                 title: l.title,
                 abstract_text: l.abstract_text,
                 style_file: l.style_file,
-                units: l
-                    .units
-                    .map(|u| UnitConfig {
-                        native: u.native.unwrap_or_default(),
-                        display: u.display.unwrap_or_default(),
-                        conversion: u
-                            .conversion
-                            .map(|c| UnitConversion::from_str(&c))
-                            .unwrap_or(UnitConversion::None),
-                    })
-                    .unwrap_or_default(),
                 levels: l
                     .levels
                     .into_iter()
@@ -670,6 +768,152 @@ impl LayerConfigRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ------------------------------------------------------------------
+    // WX-038 / F-CFG-03: every conversion name used in config is implemented
+    // ------------------------------------------------------------------
+
+    fn config_root() -> std::path::PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config")
+    }
+
+    #[test]
+    fn metre_and_fraction_conversions_convert() {
+        let close = |a: f64, b: f64| (a - b).abs() < 1e-6 * b.abs().max(1.0);
+        // the ticket's examples: a 1500 m ceiling is 4921 ft; 0.05 m of snow is 1.97 in
+        let ft = UnitConversion::try_from_name("m_to_ft").unwrap();
+        assert!(
+            close(ft.apply(1500.0), 4921.259842519685),
+            "{}",
+            ft.apply(1500.0)
+        );
+        let inch = UnitConversion::try_from_name("m_to_in").unwrap();
+        assert!(
+            close(inch.apply(0.05), 1.968503937007874),
+            "{}",
+            inch.apply(0.05)
+        );
+        assert!(close(UnitConversion::MToKft.apply(3048.0), 10.0));
+        assert!(close(
+            UnitConversion::MsToKt.apply(10.0),
+            19.438444924406047
+        ));
+        assert!(close(UnitConversion::FractionToPercent.apply(0.8), 80.0));
+        assert_eq!(
+            UnitConversion::try_from_name("Pa_to_mb"),
+            Some(UnitConversion::PaToHPa)
+        );
+        assert_eq!(UnitConversion::MToFt.display_symbol(), "ft");
+        assert_eq!(UnitConversion::MToIn.display_symbol(), "in");
+        // inferred when the YAML names no conversion
+        assert_eq!(UnitConversion::infer("m", "ft"), UnitConversion::MToFt);
+        assert_eq!(UnitConversion::infer("m", "in"), UnitConversion::MToIn);
+        assert_eq!(UnitConversion::infer("m/s", "kt"), UnitConversion::MsToKt);
+        assert_eq!(
+            UnitConversion::infer("fraction", "%"),
+            UnitConversion::FractionToPercent
+        );
+        // "%" data shown as "%" is not multiplied
+        assert_eq!(UnitConversion::infer("%", "%"), UnitConversion::None);
+    }
+
+    #[test]
+    fn known_names_all_parse_and_unknown_names_do_not() {
+        for name in UnitConversion::KNOWN_NAMES {
+            assert!(UnitConversion::try_from_name(name).is_some(), "{name}");
+        }
+        for name in ["m_to_furlongs", "", "K_TO_C", "m_to_ft "] {
+            assert_eq!(UnitConversion::try_from_name(name), None, "{name:?}");
+        }
+    }
+
+    #[test]
+    fn unknown_conversion_never_keeps_a_display_unit_it_cannot_reach() {
+        let u = UnitConfig::from_yaml_fields(
+            "x_CEIL",
+            Some("m".into()),
+            Some("furlongs".into()),
+            Some("m_to_furlongs".into()),
+        );
+        assert_eq!(u.conversion, UnitConversion::None);
+        assert_eq!(
+            u.effective_display(),
+            "m",
+            "an unconvertible value must be labelled with its native unit"
+        );
+        // a known conversion keeps the configured display unit
+        let u = UnitConfig::from_yaml_fields(
+            "x_CEIL",
+            Some("m".into()),
+            Some("ft".into()),
+            Some("m_to_ft".into()),
+        );
+        assert_eq!(
+            (u.conversion.clone(), u.effective_display()),
+            (UnitConversion::MToFt, "ft")
+        );
+        // end to end with Zarr native units, as GetFeatureInfo builds it
+        let merged = UnitConfig::from_zarr_and_config("m", Some(&u));
+        assert_eq!(merged.conversion, UnitConversion::MToFt);
+        assert_eq!(merged.effective_display(), "ft");
+    }
+
+    /// Every `conversion:` in the shipped layer files is implemented, and the layers
+    /// the ticket names really convert.
+    #[test]
+    fn shipped_layer_files_use_only_implemented_conversions() {
+        let mut seen = 0;
+        for entry in fs::read_dir(config_root().join("layers")).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().and_then(|e| e.to_str()) != Some("yaml") {
+                continue;
+            }
+            for line in fs::read_to_string(&path).unwrap().lines() {
+                let line = line.trim();
+                if let Some(name) = line.strip_prefix("conversion:") {
+                    let name = name.split('#').next().unwrap().trim().trim_matches('"');
+                    seen += 1;
+                    assert!(
+                        UnitConversion::try_from_name(name).is_some(),
+                        "{}: conversion '{}' is not implemented",
+                        path.display(),
+                        name
+                    );
+                }
+            }
+        }
+        assert!(
+            seen > 20,
+            "premise: layer files declare conversions ({seen})"
+        );
+
+        let registry = LayerConfigRegistry::load_from_directory(config_root());
+        for (parameter, want) in [
+            ("CEIL", UnitConversion::MToFt),
+            ("ASNOW06", UnitConversion::MToIn),
+        ] {
+            let layer = registry
+                .get_layer_by_param("nbm-conus", parameter)
+                .unwrap_or_else(|| panic!("nbm-conus {parameter} not configured"));
+            assert_eq!(layer.units.conversion, want, "{parameter}");
+        }
+    }
+
+    /// The config validator must not accept a conversion name the server ignores.
+    #[test]
+    fn validator_conversion_list_is_a_subset_of_the_implemented_names() {
+        let py = fs::read_to_string(config_root().join("models/validate.py")).unwrap();
+        let start = py.find("VALID_CONVERSIONS = {").expect("VALID_CONVERSIONS");
+        let body = &py[start..start + py[start..].find('}').unwrap()];
+        let names: Vec<&str> = body.split('"').skip(1).step_by(2).collect();
+        assert!(names.contains(&"m_to_ft"), "premise: parsed {names:?}");
+        for name in names {
+            assert!(
+                UnitConversion::KNOWN_NAMES.contains(&name),
+                "validate.py accepts conversion '{name}' but wms-api does not implement it"
+            );
+        }
+    }
 
     #[test]
     fn test_unit_conversion() {
