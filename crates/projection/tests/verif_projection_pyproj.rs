@@ -2465,32 +2465,50 @@ fn hrrr_lcc_matches_pyproj_sphere_6371229() {
     check_fwd("hrrr", HRRR_FWD, &|lat, lon| p.geo_to_grid(lat, lon), 1e-6);
 }
 
-/// NBM/NDFD GRIB2 declares a sphere of 6 371 200 m; `LambertConformal::from_grib2` hard-codes
-/// 6 371 229 m. The vectors use the file's radius, so this measures the cost of the mismatch
-/// (F-PROJ-09). It is small, hence the loose tolerance: the test documents, it does not fail.
+/// NBM/NDFD GRIB2 declares a sphere of 6 371 200 m. `LambertConformal::from_grib2` used to
+/// hard-code 6 371 229 m for every grid (F-PROJ-09 / WX-003), which cost up to 0.010 cells
+/// (25 m) forward and 4.1e-4 degrees inverse against these pyproj vectors, so the audit ran
+/// this with a 0.02-cell tolerance. The presets now carry the radius their grid declares
+/// and the tolerances are those of the HRRR test (1e-6 cells = 3 mm; the inverse vectors
+/// are rounded to ~1e-9 degrees).
 #[test]
 fn nbm_conus_and_ndfd_lcc_match_pyproj_sphere_6371200_within_a_fiftieth_of_a_cell() {
     let p = LambertConformal::nbm_conus();
+    assert_eq!(p.earth_radius, 6371200.0);
     check_inv(
         "nbm-conus",
         NBM_CONUS_INV,
         &|i, j| p.grid_to_geo(i, j),
-        5e-4,
+        1e-8,
     );
     check_fwd(
         "nbm-conus",
         NBM_CONUS_FWD,
         &|lat, lon| p.geo_to_grid(lat, lon),
-        0.02,
+        1e-5,
     );
     let p = LambertConformal::ndfd();
-    check_inv("ndfd", NDFD_CONUS_INV, &|i, j| p.grid_to_geo(i, j), 5e-4);
+    assert_eq!(p.earth_radius, 6371200.0);
+    check_inv("ndfd", NDFD_CONUS_INV, &|i, j| p.grid_to_geo(i, j), 1e-8);
     check_fwd(
         "ndfd",
         NDFD_CONUS_FWD,
         &|lat, lon| p.geo_to_grid(lat, lon),
-        0.02,
+        1e-5,
     );
+    // an explicit radius is honoured, and the default is still the NCEP sphere
+    let custom = LambertConformal::from_grib2_with_radius(
+        19.229, -126.2766, -95.0, 25.0, 25.0, 2539.703, 2539.703, 2345, 1597, 6371200.0,
+    );
+    let (ci, cj) = custom.geo_to_grid(45.0, -70.0);
+    let (pi, pj) = LambertConformal::nbm_conus().geo_to_grid(45.0, -70.0);
+    assert!((ci - pi).abs() < 1e-12 && (cj - pj).abs() < 1e-12);
+    let ncep = LambertConformal::from_grib2(
+        19.229, -126.2766, -95.0, 25.0, 25.0, 2539.703, 2539.703, 2345, 1597,
+    );
+    assert_eq!(ncep.earth_radius, 6371229.0);
+    let (ni, _) = ncep.geo_to_grid(45.0, -70.0);
+    assert!((ni - pi).abs() > 1e-3, "the radius matters: {ni} vs {pi}");
 }
 
 #[test]
