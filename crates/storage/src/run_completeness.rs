@@ -17,6 +17,18 @@
 //! A model without a readable `schedule.forecast_hours` (observation models, static data)
 //! has no expectation: every run counts as complete and nothing changes for it.
 //!
+//! ## `schedule.complete_through_hour` (OWNER DECISION 2)
+//!
+//! A model may set `schedule.complete_through_hour: N`. Its run is then complete as soon as
+//! every scheduled forecast hour `<= N` has data; the hours beyond `N` may still be
+//! arriving. Both sides of the comparison are restricted to hours `<= N`: the catalog
+//! counts `COUNT(DISTINCT forecast_hour) FILTER (WHERE forecast_hour <= N)`. Models without
+//! the key keep the strict all-hours rule. Retention uses the same definition.
+//!
+//! Such a run becomes the default while its tail is missing, so a default request for a
+//! valid time the run does not reach yet is answered from the newest older run that does
+//! reach it ([`choose_run_for_valid_time`]), until the new run catches up.
+//!
 //! # Partial runs
 //!
 //! - **Default selection** ([`choose_default_run`]): requests that name no time or run are
@@ -46,6 +58,8 @@ pub struct RunExpectation {
     extended_hours: Option<BTreeSet<u32>>,
     /// `DEV_MAX_FORECAST_HOURS`: the downloader fetches nothing beyond it.
     max_hour: Option<u32>,
+    /// `schedule.complete_through_hour`: hours beyond it are not needed for completeness.
+    complete_through: Option<u32>,
 }
 
 fn hours_of(value: &serde_yaml::Value) -> Option<BTreeSet<u32>> {
@@ -88,6 +102,10 @@ impl RunExpectation {
             extended_cycles,
             extended_hours,
             max_hour: None,
+            complete_through: schedule
+                .get("complete_through_hour")
+                .and_then(|h| h.as_u64())
+                .map(|h| h as u32),
         })
     }
 
@@ -97,19 +115,31 @@ impl RunExpectation {
         self
     }
 
-    /// Number of distinct forecast hours scheduled for the run started at `reference_time`.
+    /// `schedule.complete_through_hour`, when the model sets it. The catalog must count a
+    /// run's available hours only up to this hour before asking [`Self::is_complete`].
+    pub fn complete_through_hour(&self) -> Option<u32> {
+        self.complete_through
+    }
+
+    /// Number of distinct forecast hours the run started at `reference_time` needs to be
+    /// complete: the scheduled hours, up to `complete_through_hour` when set.
     pub fn expected_hours(&self, reference_time: DateTime<Utc>) -> u32 {
         let hours = match &self.extended_hours {
             Some(extended) if self.extended_cycles.contains(&reference_time.hour()) => extended,
             _ => &self.base_hours,
         };
-        match self.max_hour {
+        let limit = match (self.max_hour, self.complete_through) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        match limit {
             Some(cap) => hours.iter().filter(|h| **h <= cap).count() as u32,
             None => hours.len() as u32,
         }
     }
 
-    /// Whether a run with `distinct_forecast_hours` available hours is complete.
+    /// Whether a run with `distinct_forecast_hours` available hours is complete. For a
+    /// model with `complete_through_hour` the count must be of hours up to it only.
     pub fn is_complete(&self, reference_time: DateTime<Utc>, distinct_forecast_hours: i64) -> bool {
         distinct_forecast_hours >= self.expected_hours(reference_time) as i64
     }
@@ -187,6 +217,30 @@ pub fn choose_default_run(
     )
 }
 
+/// The run a default request for the valid time `target` is answered from, for models with
+/// `schedule.complete_through_hour` (their default run may not reach `target` yet).
+///
+/// `runs` = (reference_time, latest available valid time) of the requested parameter, in
+/// any order; `default_run` as returned by [`choose_default_run`] (`None`: no bound). The
+/// answer is the newest run not after `default_run` that reaches `target`; when none
+/// does (a time beyond every run), the newest run not after `default_run`, whose nearest
+/// step is then used as before. The catalog's SQL implements the same rule.
+pub fn choose_run_for_valid_time(
+    runs: &[(DateTime<Utc>, DateTime<Utc>)],
+    default_run: Option<DateTime<Utc>>,
+    target: DateTime<Utc>,
+) -> Option<DateTime<Utc>> {
+    let eligible = || {
+        runs.iter()
+            .filter(|(run, _)| default_run.is_none_or(|d| *run <= d))
+    };
+    eligible()
+        .filter(|(_, last_valid)| *last_valid >= target)
+        .map(|(run, _)| *run)
+        .max()
+        .or_else(|| eligible().map(|(run, _)| *run).max())
+}
+
 /// A run retention must not expire, and why.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProtectedRun {
@@ -262,7 +316,8 @@ mod tests {
         assert_eq!(hrrr.expected_hours(at(26, 13)), 19);
         assert_eq!(hrrr.expected_hours(at(26, 12)), 49);
         // GFS: hourly to 120, 3-hourly to 384
-        assert_eq!(real("gfs").expected_hours(at(26, 0)), 121 + 88);
+        // (GFS sets complete_through_hour: 120, so only the hourly part is required)
+        assert_eq!(real("gfs").expected_hours(at(26, 0)), 121);
         // NBM CONUS: 1..=60, 63..=189 by 3, 192..=264 by 6
         assert_eq!(real("nbm-conus").expected_hours(at(26, 0)), 60 + 43 + 13);
         // the development cap of the downloader is honoured
@@ -296,6 +351,91 @@ mod tests {
             &serde_yaml::from_str("model: {id: x}\nschedule: {type: observation}").unwrap()
         )
         .is_none());
+    }
+
+    #[test]
+    fn complete_through_hour_makes_a_run_complete_before_its_tail_arrives() {
+        // WX-133 OWNER DECISION 2. GFS ships with 120: 121 hourly steps are required, the
+        // 88 three-hourly ones beyond are not.
+        let gfs = real("gfs");
+        assert_eq!(gfs.complete_through_hour(), Some(120));
+        assert_eq!(gfs.expected_hours(at(26, 0)), 121);
+        assert!(gfs.is_complete(at(26, 0), 121));
+        assert!(!gfs.is_complete(at(26, 0), 120));
+        // the development cap still applies when it is lower, and never raises the need
+        assert_eq!(
+            gfs.clone().capped_at(Some(12)).expected_hours(at(26, 0)),
+            13
+        );
+        assert_eq!(gfs.capped_at(Some(200)).expected_hours(at(26, 0)), 121);
+        // every other shipped model stays strict
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/models");
+        for (model, e) in load_run_expectations(&dir) {
+            assert_eq!(
+                e.complete_through_hour().is_some(),
+                model == "gfs",
+                "{model}"
+            );
+        }
+        // the selector: 18Z has f000..f120 (121 hours counted up to 120) -> default
+        let e = real("gfs");
+        let runs = [(at(26, 18), 121), (at(26, 12), 121)];
+        assert_eq!(choose_default_run(&runs, Some(&e)), Some(at(26, 18)));
+        let runs = [(at(26, 18), 120), (at(26, 12), 121)];
+        assert_eq!(choose_default_run(&runs, Some(&e)), Some(at(26, 12)));
+        // retention: the same definition
+        let protected = runs_to_protect(&[(at(26, 18), 121), (at(26, 12), 100)], 1, Some(&e));
+        assert_eq!(protected.len(), 1);
+        assert!(protected[0].is_complete);
+        // a threshold on a model with a short schedule
+        let e = expectation(
+            "schedule: { complete_through_hour: 3, forecast_hours: { start: 0, end: 6, step: 1 } }",
+        );
+        assert_eq!(e.expected_hours(at(26, 0)), 4);
+        // a model without the key: unchanged, all hours
+        assert_eq!(expectation(SIX_HOURS).complete_through_hour(), None);
+        assert_eq!(expectation(SIX_HOURS).expected_hours(at(26, 0)), 7);
+    }
+
+    #[test]
+    fn a_valid_time_beyond_the_new_run_falls_back_to_the_previous_run_that_has_it() {
+        // 18Z is the default (complete through f120) and so far reaches f150; 12Z is whole.
+        let h = chrono::Duration::hours;
+        let runs = [
+            (at(26, 18), at(26, 18) + h(150)),
+            (at(26, 12), at(26, 12) + h(384)),
+            (at(26, 6), at(26, 6) + h(384)),
+        ];
+        let default = Some(at(26, 18));
+        let chosen = |runs: &[(DateTime<Utc>, DateTime<Utc>)], default, t| {
+            choose_run_for_valid_time(runs, default, t)
+        };
+        // inside the new run: the new run
+        assert_eq!(
+            chosen(&runs, default, at(26, 18) + h(100)),
+            Some(at(26, 18))
+        );
+        assert_eq!(
+            chosen(&runs, default, at(26, 18) + h(150)),
+            Some(at(26, 18))
+        );
+        // beyond what it has yet: the previous run that has it
+        let t = at(26, 18) + h(200);
+        assert_eq!(chosen(&runs, default, t), Some(at(26, 12)));
+        // once the new run has caught up it answers again
+        let caught_up = [(at(26, 18), at(26, 18) + h(384)), runs[1], runs[2]];
+        assert_eq!(chosen(&caught_up, default, t), Some(at(26, 18)));
+        // beyond every run: the default run (its nearest step), as before
+        assert_eq!(
+            chosen(&runs, default, at(26, 18) + h(500)),
+            Some(at(26, 18))
+        );
+        // a run newer than the default (still below its threshold) is never used
+        let t = at(26, 18) + h(10);
+        assert_eq!(chosen(&runs, Some(at(26, 12)), t), Some(at(26, 12)));
+        // no bound; no runs
+        assert_eq!(chosen(&runs, None, t), Some(at(26, 18)));
+        assert_eq!(chosen(&[], default, t), None);
     }
 
     const SIX_HOURS: &str = "schedule: { forecast_hours: { start: 0, end: 6, step: 1 } }";

@@ -37,22 +37,26 @@ type DefaultRunCache = Mutex<HashMap<String, (Instant, Option<DateTime<Utc>>)>>;
 const DEFAULT_RUN_TTL: Duration = Duration::from_secs(15);
 
 /// Runs of a model with their dataset and distinct-forecast-hour counts, newest first.
+/// `$2` is the model's `schedule.complete_through_hour` (NULL: count every hour); hours
+/// beyond it are not counted, because completeness is judged up to it only.
 const RUNS_WITH_HOUR_COUNTS_SQL: &str = "SELECT reference_time, COUNT(*) AS datasets, \
-     COUNT(DISTINCT forecast_hour) AS hours \
+     COUNT(DISTINCT forecast_hour) \
+         FILTER (WHERE $2::int IS NULL OR forecast_hour <= $2::int) AS hours \
      FROM datasets \
      WHERE model = $1 AND status = 'available' \
      GROUP BY reference_time \
      ORDER BY reference_time DESC";
 
-/// The same for the `$2` newest runs only (the default-run lookup, which runs often).
+/// The same for the `$3` newest runs only (the default-run lookup, which runs often).
 const NEWEST_RUNS_WITH_HOUR_COUNTS_SQL: &str = "SELECT reference_time, COUNT(*) AS datasets, \
-     COUNT(DISTINCT forecast_hour) AS hours \
+     COUNT(DISTINCT forecast_hour) \
+         FILTER (WHERE $2::int IS NULL OR forecast_hour <= $2::int) AS hours \
      FROM datasets \
      WHERE model = $1 AND status = 'available' \
        AND reference_time IN ( \
            SELECT DISTINCT reference_time FROM datasets \
            WHERE model = $1 AND status = 'available' \
-           ORDER BY reference_time DESC LIMIT $2) \
+           ORDER BY reference_time DESC LIMIT $3) \
      GROUP BY reference_time \
      ORDER BY reference_time DESC";
 
@@ -111,17 +115,42 @@ fn latest_run_earliest_forecast_sql(with_level: bool) -> String {
     )
 }
 
+/// The `latest_run` CTE of the nearest-valid-time queries: the run (`ref_time`) they read.
+/// `$3` is the default run (NULL: no bound), `$4` the wanted valid time, `level` an optional
+/// ` AND level = $n`.
+///
+/// Normally the newest run of the parameter not after `$3`. With `reach_target` (models
+/// with `schedule.complete_through_hour`, whose default run may still lack its tail) the
+/// newest such run that has a step at or after `$4`, and only when no run reaches `$4` the
+/// newest one: `run_completeness::choose_run_for_valid_time` is the same rule in Rust.
+fn latest_run_cte_sql(level: &str, reach_target: bool) -> String {
+    let newest = |extra: &str| {
+        format!(
+            "SELECT MAX(reference_time) FROM datasets \
+             WHERE model = $1 AND parameter = $2 AND status = 'available' \
+               AND ($3::timestamptz IS NULL OR reference_time <= $3){level}{extra}"
+        )
+    };
+    if reach_target {
+        format!(
+            "latest_run AS ( SELECT COALESCE(({}), ({})) AS ref_time )",
+            newest(" AND valid_time >= $4"),
+            newest("")
+        )
+    } else {
+        format!("latest_run AS ( SELECT ({}) AS ref_time )", newest(""))
+    }
+}
+
 /// "Step of the default run whose valid time is nearest `$4`", one row. `$3` as above;
 /// with a level it is `$5`. `valid_time` includes the minute of sub-hourly steps.
-fn forecast_closest_to_time_sql(with_level: bool) -> String {
+/// `reach_target`: see [`latest_run_cte_sql`].
+fn forecast_closest_to_time_sql(with_level: bool, reach_target: bool) -> String {
     let level = if with_level { " AND level = $5" } else { "" };
     let d_level = if with_level { " AND d.level = $5" } else { "" };
+    let latest_run = latest_run_cte_sql(level, reach_target);
     format!(
-        "WITH latest_run AS ( \
-             SELECT MAX(reference_time) AS ref_time FROM datasets \
-             WHERE model = $1 AND parameter = $2 AND status = 'available' \
-               AND ($3::timestamptz IS NULL OR reference_time <= $3){level} \
-         ) \
+        "WITH {latest_run} \
          SELECT {DATASET_COLUMNS_D} \
          FROM datasets d, latest_run lr \
          WHERE d.model = $1 AND d.parameter = $2 AND d.status = 'available' \
@@ -133,13 +162,11 @@ fn forecast_closest_to_time_sql(with_level: bool) -> String {
 }
 
 /// Every level of the step of the default run whose valid time is nearest `$4`.
-fn all_levels_forecast_at_time_sql() -> String {
+/// `reach_target`: see [`latest_run_cte_sql`].
+fn all_levels_forecast_at_time_sql(reach_target: bool) -> String {
+    let latest_run = latest_run_cte_sql("", reach_target);
     format!(
-        "WITH latest_run AS ( \
-             SELECT MAX(reference_time) AS ref_time FROM datasets \
-             WHERE model = $1 AND parameter = $2 AND status = 'available' \
-               AND ($3::timestamptz IS NULL OR reference_time <= $3) \
-         ), \
+        "WITH {latest_run}, \
          best_forecast AS ( \
              SELECT d.forecast_hour, d.forecast_minute \
              FROM datasets d, latest_run lr \
@@ -204,14 +231,24 @@ impl Catalog {
         self.run_expectations.get(model)
     }
 
+    /// `schedule.complete_through_hour` of `model`, when its config sets one.
+    fn complete_through_hour(&self, model: &str) -> Option<i32> {
+        self.run_expectations
+            .get(model)
+            .and_then(|e| e.complete_through_hour())
+            .map(|h| h as i32)
+    }
+
     /// Every run of a model: (reference_time, datasets, distinct forecast hours), newest
-    /// first. The hour count is what run completeness is judged by.
+    /// first. The hour count is what run completeness is judged by: for a model with
+    /// `schedule.complete_through_hour` it counts the hours up to that hour only.
     pub async fn get_model_runs_with_hour_counts(
         &self,
         model: &str,
     ) -> WmsResult<Vec<(DateTime<Utc>, i64, i64)>> {
         sqlx::query_as::<_, (DateTime<Utc>, i64, i64)>(RUNS_WITH_HOUR_COUNTS_SQL)
             .bind(model)
+            .bind(self.complete_through_hour(model))
             .fetch_all(&self.pool)
             .await
             .map_err(|e| WmsError::DatabaseError(format!("Query failed: {}", e)))
@@ -232,6 +269,7 @@ impl Catalog {
         }
         let runs = sqlx::query_as::<_, (DateTime<Utc>, i64, i64)>(NEWEST_RUNS_WITH_HOUR_COUNTS_SQL)
             .bind(model)
+            .bind(self.complete_through_hour(model))
             .bind(crate::run_completeness::DEFAULT_RUN_LOOKBACK as i64)
             .fetch_all(&self.pool)
             .await;
@@ -1317,7 +1355,10 @@ impl Catalog {
         let now = Utc::now();
         let default_run = self.default_run(model).await;
 
-        let sql = forecast_closest_to_time_sql(level.is_some());
+        let sql = forecast_closest_to_time_sql(
+            level.is_some(),
+            self.complete_through_hour(model).is_some(),
+        );
         let mut query = sqlx::query_as::<_, DatasetRow>(&sql)
             .bind(model)
             .bind(parameter)
@@ -1358,7 +1399,8 @@ impl Catalog {
         target: DateTime<Utc>,
     ) -> WmsResult<Vec<CatalogEntry>> {
         let default_run = self.default_run(model).await;
-        let rows = sqlx::query_as::<_, DatasetRow>(&all_levels_forecast_at_time_sql())
+        let sql = all_levels_forecast_at_time_sql(self.complete_through_hour(model).is_some());
+        let rows = sqlx::query_as::<_, DatasetRow>(&sql)
             .bind(model)
             .bind(parameter)
             .bind(default_run)
@@ -3291,8 +3333,12 @@ mod tests {
             assert_eq!(placeholders(&sql), (if with_level { 4 } else { 3 }, true));
             assert_eq!(sql.contains("level = $4"), with_level);
 
-            let sql = forecast_closest_to_time_sql(with_level);
+            let sql = forecast_closest_to_time_sql(with_level, false);
             assert!(sql.contains("($3::timestamptz IS NULL OR reference_time <= $3)"));
+            assert!(
+                !sql.contains("COALESCE") && !sql.contains("valid_time >= $4"),
+                "strict models: one newest-run lookup"
+            );
             // sub-hourly steps: the minute is selected and the distance is to valid_time
             assert!(sql.contains("d.forecast_minute"));
             assert!(sql.contains("ABS(EXTRACT(EPOCH FROM (d.valid_time - $4)))"));
@@ -3303,23 +3349,67 @@ mod tests {
                 if with_level { 2 } else { 0 }
             );
         }
-        let sql = all_levels_forecast_at_time_sql();
+        let sql = all_levels_forecast_at_time_sql(false);
+        assert!(!sql.contains("COALESCE"));
         assert!(sql.contains("($3::timestamptz IS NULL OR reference_time <= $3)"));
         assert!(sql.contains("d.forecast_minute = bf.forecast_minute"));
         assert_eq!(placeholders(&sql), (4, true));
         // balanced parentheses in every builder
         for sql in [
             latest_run_earliest_forecast_sql(true),
-            forecast_closest_to_time_sql(true),
-            all_levels_forecast_at_time_sql(),
+            forecast_closest_to_time_sql(true, false),
+            forecast_closest_to_time_sql(true, true),
+            all_levels_forecast_at_time_sql(false),
+            all_levels_forecast_at_time_sql(true),
             RUNS_WITH_HOUR_COUNTS_SQL.to_string(),
             NEWEST_RUNS_WITH_HOUR_COUNTS_SQL.to_string(),
         ] {
             assert_eq!(sql.matches('(').count(), sql.matches(')').count(), "{sql}");
             assert!(!sql.contains("  ,") && !sql.contains("{"), "{sql}");
         }
-        assert_eq!(placeholders(NEWEST_RUNS_WITH_HOUR_COUNTS_SQL), (2, true));
+        assert_eq!(placeholders(NEWEST_RUNS_WITH_HOUR_COUNTS_SQL), (3, true));
+        assert!(NEWEST_RUNS_WITH_HOUR_COUNTS_SQL.contains("LIMIT $3"));
+        assert_eq!(placeholders(RUNS_WITH_HOUR_COUNTS_SQL), (2, true));
         assert!(RUNS_WITH_HOUR_COUNTS_SQL.contains("COUNT(DISTINCT forecast_hour)"));
+    }
+
+    #[test]
+    fn complete_through_hour_bounds_the_hour_count_and_adds_the_run_fallback() {
+        // WX-133 OWNER DECISION 2. NOT run against Postgres here: SQL shape only.
+        for sql in [RUNS_WITH_HOUR_COUNTS_SQL, NEWEST_RUNS_WITH_HOUR_COUNTS_SQL] {
+            assert!(sql.contains("COUNT(DISTINCT forecast_hour) FILTER (WHERE $2::int IS NULL OR forecast_hour <= $2::int) AS hours"), "{sql}");
+        }
+        for with_level in [false, true] {
+            let sql = forecast_closest_to_time_sql(with_level, true);
+            // newest run that reaches the wanted valid time, else the newest run
+            assert!(
+                sql.starts_with("WITH latest_run AS ( SELECT COALESCE((SELECT MAX("),
+                "{sql}"
+            );
+            assert_eq!(sql.matches("AND valid_time >= $4").count(), 1);
+            assert_eq!(
+                sql.matches("($3::timestamptz IS NULL OR reference_time <= $3)")
+                    .count(),
+                2,
+                "both lookups stay bounded by the default run"
+            );
+            let reaching = sql.find("valid_time >= $4").unwrap();
+            let second = sql.rfind("SELECT MAX(reference_time)").unwrap();
+            assert!(
+                reaching < second,
+                "the run that reaches the time is preferred"
+            );
+            assert_eq!(placeholders(&sql), (if with_level { 5 } else { 4 }, true));
+            // the level restricts both lookups and the final select
+            assert_eq!(
+                sql.matches("level = $5").count(),
+                if with_level { 3 } else { 0 }
+            );
+        }
+        let sql = all_levels_forecast_at_time_sql(true);
+        assert!(sql.starts_with("WITH latest_run AS ( SELECT COALESCE(("));
+        assert!(sql.contains(") AS ref_time ), best_forecast AS ("), "{sql}");
+        assert_eq!(placeholders(&sql), (4, true));
     }
     use chrono::TimeZone;
 
