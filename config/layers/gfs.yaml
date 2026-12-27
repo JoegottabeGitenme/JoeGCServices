@@ -249,8 +249,8 @@ layers:
   
   - id: gfs_APCP
     parameter: APCP
-    title: "Total Precipitation"
-    abstract: "Accumulated precipitation"
+    title: "Precipitation (6-hourly bucket)"
+    abstract: "Precipitation accumulated since the last 6-hourly reset of the run (6 h bucket, window 1-6 h; raw NOAA values, not a per-step amount)"
     style_file: precip_accum.json
     units:
       native: "kg/m^2"

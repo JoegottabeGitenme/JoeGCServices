@@ -134,8 +134,8 @@ layers:
 
   - id: hrrr_APCP
     parameter: APCP
-    title: "Total Precipitation"
-    abstract: "Accumulated precipitation"
+    title: "Precipitation (run total)"
+    abstract: "Precipitation accumulated since the start of the run (run total; raw NOAA values, not a per-step amount)"
     style_file: precip_accum.json
     units:
       native: "kg/m^2"
