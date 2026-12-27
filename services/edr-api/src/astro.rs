@@ -11,8 +11,8 @@ use chrono::{DateTime, Datelike, NaiveDate, Timelike, Utc};
 use std::f64::consts::{PI, TAU};
 use sunrise_sunset_calculator::spa::SpaData;
 use sunrise_sunset_calculator::{
-    SunriseSunsetParameters, SSC_DEFAULT_ATMOSPHERIC_REFRACTION, SSC_DEFAULT_ELEVATION,
-    SSC_DEFAULT_PRESSURE, SSC_DEFAULT_TEMPERATURE,
+    SSC_DEFAULT_ATMOSPHERIC_REFRACTION, SSC_DEFAULT_ELEVATION, SSC_DEFAULT_PRESSURE,
+    SSC_DEFAULT_TEMPERATURE,
 };
 
 /// Solar data for a specific location and time.
@@ -137,73 +137,96 @@ pub fn jd_to_datetime(jd: f64) -> DateTime<Utc> {
     DateTime::from_timestamp(seconds, nanos).unwrap_or(Utc::now())
 }
 
+/// The sun counts as "up" while its apparent elevation is at or above this (degrees): upper limb
+/// on the horizon with standard refraction. Same criterion and SPA atmosphere as the
+/// `sunrise-sunset-calculator` crate, whose rise/set instants agree with PyEphem/USNO to ~11 s.
+const SUN_UP_ELEVATION_DEG: f64 = -0.8333;
+
+/// Half a day in seconds: from a transit back to the previous / on to the next solar midnight.
+const HALF_DAY_S: f64 = 43_200.0;
+
+/// Is the sun up (rise/set criterion, with refraction) at this instant? `None` outside the
+/// SPA's date range.
+fn sun_is_up(lat: f64, lon: f64, unix: f64) -> Option<bool> {
+    spa_at(lat, lon, unix, true).map(|spa| spa.e >= SUN_UP_ELEVATION_DEG)
+}
+
+/// The second at which the sun's visibility changes between `down_at` (sun down) and `up_at`
+/// (sun up), by bisection. The two may be in either order; they are at most half a day apart,
+/// so this is ~16 SPA evaluations whatever the latitude or season.
+fn visibility_change(lat: f64, lon: f64, down_at: f64, up_at: f64) -> Option<i64> {
+    let (mut down, mut up) = (down_at, up_at);
+    while (up - down).abs() > 0.5 {
+        let mid = (down + up) / 2.0;
+        if sun_is_up(lat, lon, mid)? {
+            up = mid;
+        } else {
+            down = mid;
+        }
+    }
+    Some(((down + up) / 2.0).round() as i64)
+}
+
+/// Sunrise and sunset of the solar day whose solar noon (transit) is `solar_noon` (Unix
+/// seconds, e.g. from [`solar_transit_near`]): the sunrise in the half day before that noon and
+/// the sunset in the half day after it.
+///
+/// Returns `None` for an event that does not happen in that solar day:
+/// - polar night (the sun is down even at noon): `(None, None)`;
+/// - midnight sun (the sun is still up at both solar midnights): `(None, None)`;
+/// - the first/last day of a midnight-sun period may have one of the two.
+///
+/// The search never leaves the day (the `sunrise-sunset-calculator` search walks until
+/// visibility changes, i.e. into another month at high latitudes, at ~100x the cost), so a
+/// polar date costs no more than any other.
+pub fn sunrise_sunset_around_noon(
+    lat: f64,
+    lon: f64,
+    solar_noon: f64,
+) -> (Option<i64>, Option<i64>) {
+    if sun_is_up(lat, lon, solar_noon) != Some(true) {
+        return (None, None);
+    }
+    let before = solar_noon - HALF_DAY_S;
+    let after = solar_noon + HALF_DAY_S;
+    let sunrise = match sun_is_up(lat, lon, before) {
+        Some(false) => visibility_change(lat, lon, before, solar_noon),
+        _ => None,
+    };
+    let sunset = match sun_is_up(lat, lon, after) {
+        Some(false) => visibility_change(lat, lon, after, solar_noon),
+        _ => None,
+    };
+    (sunrise, sunset)
+}
+
 /// Compute sunrise and sunset times for a specific date and location.
 ///
 /// Uses the NREL Solar Position Algorithm (SPA) for accurate calculations.
 ///
+/// `date` is the LOCAL calendar date at that longitude (local mean solar time): the result is
+/// the sunrise before and the sunset after the solar noon that falls on that local date. For
+/// Denver on 2026-06-21 that is sunrise 11:32 UTC on the 21st and sunset 02:31 UTC on the 22nd;
+/// for Fiji the sunrise is at 18:20 UTC on the 20th.
+///
 /// # Arguments
 /// * `lat` - Latitude in degrees (-90 to 90, negative = south)
 /// * `lon` - Longitude in degrees (-180 to 180, negative = west)
-/// * `date` - The date to compute sunrise/sunset for
+/// * `date` - The local date to compute sunrise/sunset for
 ///
 /// # Returns
 /// Tuple of (sunrise_timestamp, sunset_timestamp) in Unix seconds.
-/// Returns (None, None) during polar night or midnight sun conditions.
+/// Returns (None, None) during polar night or midnight sun conditions
+/// (see [`sunrise_sunset_around_noon`]).
 pub fn compute_sunrise_sunset(lat: f64, lon: f64, date: NaiveDate) -> (Option<i64>, Option<i64>) {
-    // Query from 3 AM UTC on the target date
-    // This is early enough to be before sunrise in most timezones
-    let query_time = date
-        .and_hms_opt(3, 0, 0)
-        .unwrap()
-        .and_local_timezone(Utc)
-        .unwrap();
-
-    let timestamp = query_time.timestamp();
-
-    let params = SunriseSunsetParameters::new(timestamp, lat, lon);
-
-    match params.calculate() {
-        Ok(result) => {
-            // The library returns NEXT rise/set times from the given timestamp
-            // However, depending on the query time and location, it might return
-            // the previous day's sunset. We need to handle this by ensuring sunrise < sunset.
-            //
-            // If sunset < sunrise, it means we got yesterday's sunset, so we query again
-            // from after sunrise to get today's sunset.
-
-            let sunrise = if result.rise != 0 {
-                Some(result.rise)
-            } else {
-                None
-            };
-            let mut sunset = if result.set != 0 {
-                Some(result.set)
-            } else {
-                None
-            };
-
-            // If we have both and sunset is before sunrise, query again from after sunrise
-            if let (Some(sr), Some(ss)) = (sunrise, sunset) {
-                if ss < sr {
-                    // Query again from 1 hour after sunrise to get today's sunset
-                    let retry_params = SunriseSunsetParameters::new(sr + 3600, lat, lon);
-                    if let Ok(retry_result) = retry_params.calculate() {
-                        sunset = if retry_result.set != 0 {
-                            Some(retry_result.set)
-                        } else {
-                            None
-                        };
-                    }
-                }
-            }
-
-            (sunrise, sunset)
-        }
-        Err(_) => {
-            // Error in calculation (e.g., extreme latitudes during certain times of year)
-            (None, None)
-        }
-    }
+    // 12:00 local mean solar time on that date, in UTC
+    let Some(midday_utc) = date.and_hms_opt(12, 0, 0) else {
+        return (None, None);
+    };
+    let local_mean_noon = midday_utc.and_utc().timestamp() as f64 - lon * 240.0;
+    // the true transit is within the equation of time (~16 min) of it
+    let solar_noon = solar_transit_near(lat, lon, local_mean_noon);
+    sunrise_sunset_around_noon(lat, lon, solar_noon)
 }
 
 /// Unix seconds (fractional) to Julian Day (UT).
@@ -533,16 +556,79 @@ mod tests {
     }
 
     #[test]
-    fn test_polar_night_returns_none() {
-        // Test for location experiencing polar night (e.g., Svalbard in winter)
-        let date = NaiveDate::from_ymd_opt(2026, 1, 15).unwrap();
-        let (sunrise, sunset) = compute_sunrise_sunset(78.22, 15.63, date); // Longyearbyen
+    fn test_polar_night_and_midnight_sun_return_none() {
+        let on = |y, m, d| NaiveDate::from_ymd_opt(y, m, d).unwrap();
+        // Longyearbyen (78.2N): polar night in mid January, midnight sun at the June solstice
+        assert_eq!(
+            compute_sunrise_sunset(78.22, 15.63, on(2026, 1, 15)),
+            (None, None)
+        );
+        assert_eq!(
+            compute_sunrise_sunset(78.22, 15.63, on(2026, 6, 21)),
+            (None, None)
+        );
+        // 70N: still polar night on 15 January (PyEphem: NeverUpError); the old search
+        // returned the sunrise of 17 January
+        assert_eq!(
+            compute_sunrise_sunset(70.0, 20.0, on(2026, 1, 15)),
+            (None, None)
+        );
+        // McMurdo (77.85S): the seasons the other way round
+        assert_eq!(
+            compute_sunrise_sunset(-77.85, 166.67, on(2026, 6, 21)),
+            (None, None)
+        );
+        assert_eq!(
+            compute_sunrise_sunset(-77.85, 166.67, on(2026, 12, 21)),
+            (None, None)
+        );
+        // the poles themselves do not panic
+        assert_eq!(
+            compute_sunrise_sunset(90.0, 0.0, on(2026, 6, 21)),
+            (None, None)
+        );
+        assert_eq!(
+            compute_sunrise_sunset(-90.0, 0.0, on(2026, 6, 21)),
+            (None, None)
+        );
+        // ... and at the equinox the same places have an ordinary day
+        let (rise, set) = compute_sunrise_sunset(78.22, 15.63, on(2026, 3, 20));
+        let (rise, set) = (rise.unwrap(), set.unwrap());
+        assert!(
+            set - rise > 11 * 3600 && set - rise < 14 * 3600,
+            "{}",
+            set - rise
+        );
+    }
 
-        // During polar night, sunrise/sunset may be None
-        // This test just ensures the function handles extreme latitudes gracefully
-        // (we don't assert None because the exact polar night dates vary)
-        if sunrise.is_none() {
-            assert!(sunset.is_none(), "If no sunrise, there should be no sunset");
+    /// An event returned for a date is that date's: within half a day of its solar noon, never
+    /// another month's (F-MET-04), for every place and season.
+    #[test]
+    fn test_sunrise_and_sunset_stay_within_their_own_solar_day() {
+        for lat in [
+            -89.0, -78.0, -66.6, -45.0, 0.0, 45.0, 65.7, 66.6, 70.0, 80.0, 89.0,
+        ] {
+            for lon in [-179.9, -105.0, 0.0, 139.7, 179.9] {
+                for day in (0..365).step_by(9) {
+                    let date =
+                        NaiveDate::from_ymd_opt(2026, 1, 1).unwrap() + chrono::Duration::days(day);
+                    let noon = date.and_hms_opt(12, 0, 0).unwrap().and_utc().timestamp()
+                        - (lon * 240.0) as i64;
+                    let (rise, set) = compute_sunrise_sunset(lat, lon, date);
+                    if let Some(rise) = rise {
+                        assert!(
+                            rise < noon + 1200 && rise > noon - 44_400,
+                            "{lat},{lon} {date}: sunrise {rise} vs local noon {noon}"
+                        );
+                    }
+                    if let Some(set) = set {
+                        assert!(
+                            set > noon - 1200 && set < noon + 44_400,
+                            "{lat},{lon} {date}: sunset {set} vs local noon {noon}"
+                        );
+                    }
+                }
+            }
         }
     }
 
