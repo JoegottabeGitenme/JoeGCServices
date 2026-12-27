@@ -356,7 +356,7 @@ fn build_coverage_json(
                     coverage,
                     "solar_noon",
                     "Solar Noon",
-                    "Time when sun reaches highest point (Unix timestamp in seconds).",
+                    "Local solar noon: the sun's transit nearest to the requested instant (Unix timestamp in seconds).",
                     solar_data.iter().map(|s| Some(s.solar_noon)).collect(),
                 );
             }

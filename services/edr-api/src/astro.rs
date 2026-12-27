@@ -21,7 +21,8 @@ pub struct SolarData {
     pub sunrise: Option<i64>,
     /// Sunset time (Unix timestamp), None if no sunset (midnight sun)
     pub sunset: Option<i64>,
-    /// Solar noon time (Unix timestamp) - when sun is highest
+    /// Solar noon (Unix timestamp): the sun's transit nearest to the requested instant, i.e.
+    /// the noon of the local solar day containing it (depends on longitude)
     pub solar_noon: i64,
     /// Sun altitude/elevation angle in degrees (-90 to 90, negative = below horizon).
     /// Geometric (no refraction); NaN when the date is outside the solar algorithm's range.
@@ -248,6 +249,32 @@ pub fn sun_position(lat: f64, lon: f64, datetime: &DateTime<Utc>) -> Option<(f64
     Some((spa.e0, azimuth))
 }
 
+/// The sun's upper transit (local apparent solar noon) nearest to `unix`, in Unix seconds.
+///
+/// "Nearest" means within half a solar day either side, so the result is the noon of the local
+/// solar day that contains the instant: it depends on longitude (4 minutes per degree) and on
+/// the equation of time. Found by driving the SPA hour angle to zero; agrees with PyEphem's
+/// `next_transit` to within a few seconds.
+///
+/// Outside the SPA's date range the mean solar noon (longitude only) is returned.
+pub fn solar_transit_near(lat: f64, lon: f64, unix: f64) -> f64 {
+    let mut t = unix;
+    for _ in 0..4 {
+        let Some(spa) = spa_at(lat, lon, t, false) else {
+            // Mean solar time: local mean noon is when (UT + lon/15 h) = 12 h.
+            let offset = (unix + lon * 240.0).rem_euclid(86_400.0) - 43_200.0;
+            return unix - offset;
+        };
+        // Hour angle in (-180, 180]: positive after the transit.
+        let h = (spa.h + 180.0).rem_euclid(360.0) - 180.0;
+        t -= h * 240.0;
+        if h.abs() < 1e-4 {
+            break;
+        }
+    }
+    t
+}
+
 /// Compute solar data for a specific location and time.
 ///
 /// # Arguments
@@ -260,11 +287,8 @@ pub fn sun_position(lat: f64, lon: f64, datetime: &DateTime<Utc>) -> Option<(f64
 pub fn compute_solar(lat: f64, lon: f64, datetime: &DateTime<Utc>) -> SolarData {
     let (altitude, azimuth) = sun_position(lat, lon, datetime).unwrap_or((f64::NAN, f64::NAN));
 
-    // Use noon of current day as solar noon estimate
-    let solar_noon_dt = Utc
-        .with_ymd_and_hms(datetime.year(), datetime.month(), datetime.day(), 12, 0, 0)
-        .unwrap();
-    let solar_noon = solar_noon_dt.timestamp();
+    let unix = datetime.timestamp() as f64 + datetime.timestamp_subsec_nanos() as f64 / 1e9;
+    let solar_noon = solar_transit_near(lat, lon, unix).round() as i64;
 
     // Compute sunrise and sunset for the date (not time-dependent - same for whole day)
     let date = NaiveDate::from_ymd_opt(datetime.year(), datetime.month(), datetime.day()).unwrap();
@@ -385,9 +409,28 @@ mod tests {
             assert!(sunrise < sunset, "Sunrise should occur before sunset");
         }
 
-        // Solar noon should be around midday
-        let noon_dt = Utc.with_ymd_and_hms(2026, 1, 15, 12, 0, 0).unwrap();
-        assert!((solar.solar_noon - noon_dt.timestamp()).abs() < 86400);
+        // Solar noon is the local transit: San Francisco (122.42W) ~20:19 UTC in mid January
+        let noon_dt = Utc.with_ymd_and_hms(2026, 1, 15, 20, 19, 0).unwrap();
+        assert!(
+            (solar.solar_noon - noon_dt.timestamp()).abs() < 120,
+            "solar noon {}",
+            solar.solar_noon
+        );
+        // ... and 12 hours of longitude away it is 12 hours earlier/later, not 12:00 UTC
+        let fiji = compute_solar(
+            -17.7,
+            178.0,
+            &Utc.with_ymd_and_hms(2026, 9, 23, 0, 0, 0).unwrap(),
+        );
+        let fiji_noon = Utc
+            .with_ymd_and_hms(2026, 9, 23, 0, 0, 30)
+            .unwrap()
+            .timestamp();
+        assert!(
+            (fiji.solar_noon - fiji_noon).abs() < 120,
+            "fiji solar noon {}",
+            fiji.solar_noon
+        );
 
         // Azimuth should be valid (0-360)
         assert!(solar.azimuth >= 0.0 && solar.azimuth < 360.0);
