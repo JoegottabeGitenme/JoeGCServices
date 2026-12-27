@@ -58,16 +58,20 @@ impl GridSpec {
     }
 
     /// Convert a grid index to coordinates.
+    ///
+    /// Index `(0, 0)` is the first grid point `(first_x, first_y)`; `dx` / `dy` are
+    /// signed and already carry the scan direction (GFS: `first_y = 90`,
+    /// `dy = -0.25`). This is the exact inverse of [`GridSpec::coord_to_index`]. It
+    /// used to flip the indices by the scan mode ON TOP of the signed steps, which
+    /// put `gfs_0p25().index_to_coord(0, 0)` at the South Pole.
     pub fn index_to_coord(&self, i: usize, j: usize) -> Option<GridPoint> {
         if i >= self.nx || j >= self.ny {
             return None;
         }
 
-        let (i_eff, j_eff) = self.scan_mode.adjust_indices(i, j, self.nx, self.ny);
-
         Some(GridPoint {
-            x: self.first_x + i_eff as f64 * self.dx,
-            y: self.first_y + j_eff as f64 * self.dy,
+            x: self.first_x + i as f64 * self.dx,
+            y: self.first_y + j as f64 * self.dy,
             i,
             j,
         })
@@ -197,9 +201,9 @@ pub mod grids {
             1799,
             1059,
             3000.0,
-            3000.0, // 3km in meters
-            -2697568.0,
-            -1587306.0, // SW corner in projection coords
+            3000.0,      // 3km in meters
+            -2697520.14, // x of the first grid point (21.138123N, 122.719528W) on the
+            -1587306.0,  // HRRR Lambert sphere (pyproj); it was 48 m off at -2697568.0
             ScanMode {
                 i_negative: false,
                 j_positive: true, // HRRR goes south to north
@@ -243,17 +247,33 @@ mod tests {
     fn test_index_to_coord() {
         let grid = grids::gfs_0p25();
 
-        // GFS 0.25° grid: first_y=90, dy=-0.25, scan_mode.j_positive=false
-        // With j_positive=false, j-index is flipped: j_adj = ny - 1 - j
-        // So index (0,0) maps to j_adj=720, giving y = 90 + 720*(-0.25) = -90
+        // GFS 0.25° grid: first_y = 90, dy = -0.25: index (0, 0) is the first grid
+        // point, the North Pole at 0°E, and rows go south.
         let point = grid.index_to_coord(0, 0).unwrap();
         assert!((point.x - 0.0).abs() < 0.001);
-        assert!((point.y - (-90.0)).abs() < 0.001); // South pole
+        assert!((point.y - 90.0).abs() < 0.001); // North pole
 
-        // Test top-left corner (last row in j index)
         let point = grid.index_to_coord(0, 720).unwrap();
         assert!((point.x - 0.0).abs() < 0.001);
-        assert!((point.y - 90.0).abs() < 0.001); // North pole
+        assert!((point.y - (-90.0)).abs() < 0.001); // South pole
+    }
+
+    /// WX-004: index_to_coord and coord_to_index are inverses on every preset.
+    #[test]
+    fn test_index_coord_round_trip() {
+        for grid in [
+            grids::gfs_0p25(),
+            grids::gfs_0p50(),
+            grids::hrrr_conus(),
+            grids::nam_conus_12km(),
+        ] {
+            for (i, j) in [(0, 0), (1, 0), (0, 1), (grid.nx - 1, grid.ny - 1), (7, 11)] {
+                let p = grid.index_to_coord(i, j).unwrap();
+                assert_eq!(grid.coord_to_index(p.x, p.y), Some((i, j)));
+            }
+            let first = grid.index_to_coord(0, 0).unwrap();
+            assert_eq!((first.x, first.y), (grid.first_x, grid.first_y));
+        }
     }
 
     #[test]

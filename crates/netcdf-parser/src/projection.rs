@@ -41,7 +41,7 @@ impl Default for GoesProjection {
             perspective_point_height: 35786023.0,
             semi_major_axis: 6378137.0,
             semi_minor_axis: 6356752.31414,
-            longitude_origin: -75.2, // GOES-19/East
+            longitude_origin: -75.0, // GOES-19/East
             latitude_origin: 0.0,
             sweep_angle_axis: "x".to_string(),
         }
@@ -49,18 +49,18 @@ impl Default for GoesProjection {
 }
 
 impl GoesProjection {
-    /// Create projection for GOES-19 (GOES-East at 75.2°W).
+    /// Create projection for GOES-19 (GOES-East at 75.0°W).
     pub fn goes19() -> Self {
         Self {
-            longitude_origin: -75.2,
+            longitude_origin: -75.0,
             ..Default::default()
         }
     }
 
-    /// Create projection for GOES-18 (GOES-West at 137.2°W).
+    /// Create projection for GOES-18 (GOES-West at 137.0°W).
     pub fn goes18() -> Self {
         Self {
-            longitude_origin: -137.2,
+            longitude_origin: -137.0,
             ..Default::default()
         }
     }
@@ -234,11 +234,11 @@ mod tests {
         let goes18 = GoesProjection::goes18();
 
         assert!(
-            (goes19.longitude_origin - (-75.2)).abs() < 0.1,
+            (goes19.longitude_origin - (-75.0)).abs() < 0.1,
             "GOES-19 should be at ~-75°W"
         );
         assert!(
-            (goes18.longitude_origin - (-137.2)).abs() < 0.1,
+            (goes18.longitude_origin - (-137.0)).abs() < 0.1,
             "GOES-18 should be at ~-137°W"
         );
     }
@@ -247,7 +247,7 @@ mod tests {
     fn test_default_projection() {
         let proj = GoesProjection::default();
         // Default is GOES-19 (GOES-East)
-        assert!((proj.longitude_origin - (-75.2)).abs() < 0.1);
+        assert!((proj.longitude_origin - (-75.0)).abs() < 0.1);
         assert!((proj.latitude_origin - 0.0).abs() < 0.001);
         assert_eq!(proj.sweep_angle_axis, "x");
     }
@@ -269,7 +269,7 @@ mod tests {
         let proj = GoesProjection::goes19();
 
         // Nadir point (directly below satellite)
-        let (lon, lat) = (-75.2, 0.0); // Satellite longitude, equator
+        let (lon, lat) = (-75.0, 0.0); // Satellite longitude, equator
 
         if let Some((x, y)) = proj.from_geographic(lon, lat) {
             // At nadir, scan angles should be close to zero

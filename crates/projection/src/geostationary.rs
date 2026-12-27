@@ -82,7 +82,13 @@ impl Geostationary {
         }
     }
 
-    /// Create projection for GOES-19 (GOES-East at 75.2°W) CONUS sector.
+    /// Create projection for GOES-19 (GOES-East, fixed grid at 75.0°W) CONUS sector.
+    ///
+    /// The projection origin is the longitude of the ABI FIXED GRID
+    /// (`goes_imager_projection:longitude_of_projection_origin` = -75.0; -137.0 for
+    /// GOES-West), not the satellite's station longitude (-75.2 / -137.2): the
+    /// imagery is resampled to the fixed grid, and using the station longitude
+    /// shifts everything by 0.2 degrees (about 20 km at nadir).
     ///
     /// Uses actual CONUS parameters from AWS GOES-19 data:
     /// - X: from -0.10136 to 0.03864 radians (west to east)
@@ -94,24 +100,24 @@ impl Geostationary {
             35786023.0,    // perspective_point_height
             6378137.0,     // semi_major_axis (GRS80)
             6356752.31414, // semi_minor_axis
-            -75.2,         // longitude_origin (GOES-19 position)
-            -0.101360,     // x_origin (west edge, radians) - x[0] value
-            0.128226,      // y_origin (north edge, radians) - y[0] value
-            0.000028,      // dx (radians per pixel)
-            -0.000028,     // dy (radians per pixel, negative = south)
-            5000,          // nx
-            3000,          // ny
+            -75.0, // longitude_origin (GOES-East fixed grid: longitude_of_projection_origin)
+            -0.101346, // x_origin: x[0], the CENTRE of the first pixel (west edge -0.101360 + dx/2)
+            0.128226, // y_origin: y[0], the centre of the first pixel (north edge 0.128240 - dx/2)
+            0.000028, // dx (radians per pixel)
+            -0.000028, // dy (radians per pixel, negative = south)
+            5000,  // nx
+            3000,  // ny
         )
     }
 
-    /// Create projection for GOES-18 (GOES-West at 137.2°W) CONUS sector.
+    /// Create projection for GOES-18 (GOES-West at 137.0°W) CONUS sector.
     pub fn goes18_conus() -> Self {
         Self::from_goes(
             35786023.0,
             6378137.0,
             6356752.31414,
-            -137.2, // GOES-18 position
-            -0.101360,
+            -137.0,    // GOES-West fixed grid: longitude_of_projection_origin
+            -0.101346, // x[0]: centre of the first pixel
             0.128226,
             0.000028,
             -0.000028,
@@ -120,7 +126,7 @@ impl Geostationary {
         )
     }
 
-    /// Create projection for GOES-19 (GOES-East at 75.2°W) Full Disk sector.
+    /// Create projection for GOES-19 (GOES-East at 75.0°W) Full Disk sector.
     ///
     /// Full disk parameters from AWS GOES-19 ABI-L2-CMIPF data:
     /// - X: from -0.151844 to 0.151844 radians (full hemisphere)
@@ -132,17 +138,17 @@ impl Geostationary {
             35786023.0,    // perspective_point_height
             6378137.0,     // semi_major_axis (GRS80)
             6356752.31414, // semi_minor_axis
-            -75.2,         // longitude_origin (GOES-19 position)
-            -0.151844,     // x_origin (west edge, radians)
-            0.151844,      // y_origin (north edge, radians)
-            0.000056,      // dx (radians per pixel)
-            -0.000056,     // dy (radians per pixel, negative = south)
-            5424,          // nx
-            5424,          // ny
+            -75.0, // longitude_origin (GOES-East fixed grid: longitude_of_projection_origin)
+            -0.151844, // x_origin (west edge, radians)
+            0.151844, // y_origin (north edge, radians)
+            0.000056, // dx (radians per pixel)
+            -0.000056, // dy (radians per pixel, negative = south)
+            5424,  // nx
+            5424,  // ny
         )
     }
 
-    /// Create projection for GOES-18 (GOES-West at 137.2°W) Full Disk sector.
+    /// Create projection for GOES-18 (GOES-West at 137.0°W) Full Disk sector.
     ///
     /// Full disk parameters from AWS GOES-18 ABI-L2-CMIPF data:
     /// - X: from -0.151844 to 0.151844 radians (full hemisphere)
@@ -154,13 +160,13 @@ impl Geostationary {
             35786023.0,    // perspective_point_height
             6378137.0,     // semi_major_axis (GRS80)
             6356752.31414, // semi_minor_axis
-            -137.2,        // longitude_origin (GOES-18 position)
-            -0.151844,     // x_origin (west edge, radians)
-            0.151844,      // y_origin (north edge, radians)
-            0.000056,      // dx (radians per pixel)
-            -0.000056,     // dy (radians per pixel, negative = south)
-            5424,          // nx
-            5424,          // ny
+            -137.0, // longitude_origin (GOES-West fixed grid: longitude_of_projection_origin)
+            -0.151844, // x_origin (west edge, radians)
+            0.151844, // y_origin (north edge, radians)
+            0.000056, // dx (radians per pixel)
+            -0.000056, // dy (radians per pixel, negative = south)
+            5424,   // nx
+            5424,   // ny
         )
     }
 
@@ -551,8 +557,8 @@ mod tests {
             // At nadir, should be satellite longitude and equator
             println!("Nadir point: lon={}, lat={}", lon, lat);
             assert!(
-                (lon - (-75.2)).abs() < 0.1,
-                "Nadir longitude should be ~-75.2, got {}",
+                (lon - (-75.0)).abs() < 0.1,
+                "Nadir longitude should be ~-75.0, got {}",
                 lon
             );
             assert!(lat.abs() < 0.1, "Nadir latitude should be ~0, got {}", lat);
@@ -607,7 +613,7 @@ mod tests {
         let proj = Geostationary::goes19_conus();
 
         // A point far from satellite should not be visible (>81 degrees from nadir)
-        // For GOES-19 at -75.2°, a point at +180° longitude is on the opposite side
+        // For GOES-19 at -75.0°, a point at +180° longitude is on the opposite side
         let result = proj.geo_to_scan(180.0, 0.0); // Point on opposite side of Earth
         assert!(
             result.is_none(),
@@ -630,7 +636,7 @@ mod tests {
         );
 
         // Full disk should cover a large portion of the Earth visible from the satellite
-        // GOES-19 at -75.2°W should see roughly -156°W to +6°E longitude
+        // GOES-19 at -75.0°W should see roughly -156°W to +6°E longitude
         assert!(
             min_lon < -130.0,
             "Full disk min_lon should be < -130, got {}",
@@ -666,7 +672,7 @@ mod tests {
             min_lon, max_lon, min_lat, max_lat
         );
 
-        // GOES-18 at -137.2°W should see roughly Pacific region
+        // GOES-18 at -137.0°W should see roughly Pacific region
         assert!(
             min_lon < -180.0 || min_lon > 90.0,
             "GOES-18 should see across dateline"
@@ -715,8 +721,8 @@ mod tests {
             );
             // Center should be near satellite sub-point
             assert!(
-                (lon - (-75.2)).abs() < 1.0,
-                "Center lon should be near -75.2, got {}",
+                (lon - (-75.0)).abs() < 1.0,
+                "Center lon should be near -75.0, got {}",
                 lon
             );
             assert!(
@@ -759,18 +765,18 @@ mod tests {
         let proj = Geostationary::goes19_conus();
 
         // A point at the satellite longitude should be visible
-        let visible = proj.geo_to_scan(-75.2, 0.0);
+        let visible = proj.geo_to_scan(-75.0, 0.0);
         assert!(
             visible.is_some(),
             "Point at satellite sub-point should be visible"
         );
 
         // A point 80° away should be near the horizon but possibly still visible
-        let at_horizon = proj.geo_to_scan(-75.2 + 80.0, 0.0);
+        let at_horizon = proj.geo_to_scan(-75.0 + 80.0, 0.0);
         println!("Point 80° away: {:?}", at_horizon);
 
         // A point 90° away should definitely not be visible
-        let beyond_horizon = proj.geo_to_scan(-75.2 + 90.0, 0.0);
+        let beyond_horizon = proj.geo_to_scan(-75.0 + 90.0, 0.0);
         assert!(
             beyond_horizon.is_none(),
             "Point 90° from satellite should not be visible"
