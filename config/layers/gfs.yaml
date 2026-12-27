@@ -78,7 +78,7 @@ layers:
     parameter: UGRD
     title: "U-Component of Wind"
     abstract: "Eastward wind component"
-    style_file: wind.json
+    style_file: wind_component.json
     units:
       native: m/s
       display: m/s
@@ -105,7 +105,7 @@ layers:
     parameter: VGRD
     title: "V-Component of Wind"
     abstract: "Northward wind component"
-    style_file: wind.json
+    style_file: wind_component.json
     units:
       native: m/s
       display: m/s
@@ -235,7 +235,7 @@ layers:
     parameter: PWAT
     title: "Precipitable Water"
     abstract: "Total column precipitable water"
-    style_file: humidity.json
+    style_file: precipitable_water.json
     units:
       native: "kg/m^2"
       display: mm
@@ -251,7 +251,7 @@ layers:
     parameter: APCP
     title: "Total Precipitation"
     abstract: "Accumulated precipitation"
-    style_file: precipitation.json
+    style_file: precip_accum.json
     units:
       native: "kg/m^2"
       display: mm
@@ -414,7 +414,7 @@ layers:
     parameter: ICETMP
     title: "Sea Ice Temperature"
     abstract: "Temperature at the surface of sea ice"
-    style_file: sst.json
+    style_file: temperature.json
     units:
       native: K
       display: "°C"

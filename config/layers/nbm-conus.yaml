@@ -129,7 +129,7 @@ layers:
     parameter: APCP01
     title: "1-Hour Precipitation"
     abstract: "Total precipitation over 1-hour period"
-    style_file: precipitation.json
+    style_file: precip_accum.json
     units:
       native: "kg/m^2"
       display: mm
@@ -142,7 +142,7 @@ layers:
     parameter: APCP06
     title: "6-Hour Precipitation"
     abstract: "Total precipitation over 6-hour period"
-    style_file: precipitation.json
+    style_file: precip_accum.json
     units:
       native: "kg/m^2"
       display: mm

@@ -20,7 +20,7 @@ layers:
     parameter: QPE_01H
     title: "1-Hour QPE"
     abstract: "1-hour quantitative precipitation estimate"
-    style_file: precipitation.json
+    style_file: precip_accum.json
     units:
       native: mm
       display: mm
@@ -33,7 +33,7 @@ layers:
     parameter: QPE_24H
     title: "24-Hour QPE"
     abstract: "24-hour quantitative precipitation estimate"
-    style_file: precipitation.json
+    style_file: precip_accum.json
     units:
       native: mm
       display: mm

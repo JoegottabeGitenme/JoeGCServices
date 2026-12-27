@@ -51,7 +51,7 @@ layers:
     parameter: UGRD
     title: "U-Component of Wind"
     abstract: "Eastward wind component at 10m above ground"
-    style_file: wind.json
+    style_file: wind_component.json
     units:
       native: m/s
       display: m/s
@@ -63,7 +63,7 @@ layers:
     parameter: VGRD
     title: "V-Component of Wind"
     abstract: "Northward wind component at 10m above ground"
-    style_file: wind.json
+    style_file: wind_component.json
     units:
       native: m/s
       display: m/s
@@ -136,7 +136,7 @@ layers:
     parameter: APCP
     title: "Total Precipitation"
     abstract: "Accumulated precipitation"
-    style_file: precipitation.json
+    style_file: precip_accum.json
     units:
       native: "kg/m^2"
       display: mm

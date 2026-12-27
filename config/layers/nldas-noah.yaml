@@ -194,7 +194,7 @@ layers:
     parameter: SnowFrac
     title: "Snow Cover Fraction"
     abstract: "Fraction of grid cell covered by snow"
-    style_file: humidity.json
+    style_file: fraction.json
     units:
       native: fraction
       display: "%"
@@ -355,7 +355,7 @@ layers:
     parameter: Evap
     title: "Total Evapotranspiration"
     abstract: "Total evapotranspiration (water mass flux)"
-    style_file: precipitation.json
+    style_file: precip_accum.json
     units:
       native: "kg m-2"
       display: "kg/m²"
@@ -367,7 +367,7 @@ layers:
     parameter: Qs
     title: "Surface Runoff"
     abstract: "Surface runoff (non-infiltrating water)"
-    style_file: precipitation.json
+    style_file: precip_accum.json
     units:
       native: "kg m-2"
       display: "kg/m²"
@@ -379,7 +379,7 @@ layers:
     parameter: Qsb
     title: "Subsurface Runoff"
     abstract: "Subsurface runoff (baseflow / groundwater drainage)"
-    style_file: precipitation.json
+    style_file: precip_accum.json
     units:
       native: "kg m-2"
       display: "kg/m²"
@@ -391,7 +391,7 @@ layers:
     parameter: Qsm
     title: "Snowmelt"
     abstract: "Water from snowmelt"
-    style_file: precipitation.json
+    style_file: precip_accum.json
     units:
       native: "kg m-2"
       display: "kg/m²"
@@ -403,7 +403,7 @@ layers:
     parameter: Snowf
     title: "Snowfall"
     abstract: "Frozen precipitation (snowfall rate)"
-    style_file: precipitation.json
+    style_file: precip_accum.json
     units:
       native: "kg m-2"
       display: "kg/m²"
@@ -415,7 +415,7 @@ layers:
     parameter: Rainf
     title: "Rainfall"
     abstract: "Liquid precipitation (rainfall rate)"
-    style_file: precipitation.json
+    style_file: precip_accum.json
     units:
       native: "kg m-2"
       display: "kg/m²"
@@ -507,7 +507,7 @@ layers:
     parameter: GVEG
     title: "Green Vegetation Fraction"
     abstract: "Fraction of ground covered by green vegetation"
-    style_file: vegetation.json
+    style_file: vegetation_fraction.json
     units:
       native: fraction
       display: fraction

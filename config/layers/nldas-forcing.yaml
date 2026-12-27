@@ -45,7 +45,7 @@ layers:
     parameter: Rainf_f_tavg
     title: "Precipitation Rate"
     abstract: "Time-averaged precipitation rate from NLDAS-2 forcing"
-    style_file: precipitation.json
+    style_file: precip_rate_si.json
     units:
       native: "kg/m^2/s"
       display: "kg/m²/s"
@@ -61,7 +61,7 @@ layers:
     parameter: Qair_f_inst
     title: "2-m Specific Humidity"
     abstract: "Instantaneous 2-meter specific humidity from NLDAS-2 forcing"
-    style_file: humidity.json
+    style_file: specific_humidity.json
     units:
       native: "kg/kg"
       display: "kg/kg"
@@ -77,7 +77,7 @@ layers:
     parameter: Psurf_f_inst
     title: "Surface Pressure"
     abstract: "Instantaneous surface pressure from NLDAS-2 forcing"
-    style_file: atmospheric.json
+    style_file: surface_pressure.json
     units:
       native: Pa
       display: hPa
