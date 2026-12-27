@@ -25,6 +25,15 @@ What they establish (checked against `wgrib2` in
 - NBM lists the probability of precipitation (`APCP`, template 4.9, percent) before the
   precipitation amount (`APCP`, template 4.8, kg/m^2), and follows `TMP` and `TCDC` with an
   ensemble standard deviation (template 4.2) of the same code and level.
+- `nbm_co_20261226_00z_f006_more.grib2` (messages 41, 66, 181 of the same NBM file): flat ice
+  accumulation `FICEAC` (0/1/228), `WIND` over the layer "surface - 610 m above ground" (a
+  second fixed surface) and the snow level `SNOWLVL` (NCEP local 0/19/236) at "0 m above mean
+  sea level".
+
+One thing the cut does NOT preserve: `-ijsmall_grib` writes its output south to north
+(scanning mode 0x40). The HRRR and NBM originals are that already; real GFS messages are
+0x00 (north to south, "input WE:NS" in wgrib2), so the GFS fixtures must not be used as
+evidence of GFS's row order.
 
 The `.idx` lines of the same messages are quoted in the unit tests of
 `services/downloader/src/grib_index.rs`.
