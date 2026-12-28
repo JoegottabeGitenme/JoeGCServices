@@ -15,14 +15,83 @@ pub struct PrecomputedPalette {
     /// Index 0 is always transparent (0, 0, 0, 0) for NaN/missing values.
     pub colors: Vec<(u8, u8, u8, u8)>,
 
-    /// Lookup table: maps quantized value (0-4095) to palette index.
-    /// Using 4096 entries (12 bits) for good precision while staying small.
-    /// Value outside range maps to index 0 (transparent) or clamped color.
+    /// Coarse lookup table: palette index of 4096 values evenly spaced over the
+    /// range (entry `i` is the index for `min + i/4095 * (max - min)`).
+    ///
+    /// Kept for compatibility. It cannot resolve stops that are closer together
+    /// than `range/4095`; rendering uses [`PrecomputedPalette::index_for_value`],
+    /// which is exact at every stop.
     pub value_to_index: Vec<u8>,
 
     /// The value range this palette covers
     pub min_value: f32,
     pub max_value: f32,
+
+    /// Strictly increasing break values: `min_value`, every stop strictly inside
+    /// the range, `max_value`.
+    breaks: Vec<f32>,
+    /// Palette index of each break. The entries between `break_index[k]` and
+    /// `break_index[k + 1]` subdivide segment `k` evenly.
+    break_index: Vec<u8>,
+    /// For 4096 evenly spaced values: the segment containing that value.
+    segment_lut: Vec<u8>,
+    /// Discrete colour bands (`filled_contour`): every value of a segment takes the
+    /// colour of the segment's lower break, nothing is blended.
+    discrete: bool,
+}
+
+impl PrecomputedPalette {
+    /// Palette index for a value in display units (after the style transform).
+    ///
+    /// NaN maps to index 0 (transparent); values outside the range take the
+    /// colour of the nearer range end. A value exactly on a stop gets exactly
+    /// that stop's colour.
+    #[inline]
+    pub fn index_for_value(&self, value: f32) -> u8 {
+        if value.is_nan() {
+            return 0;
+        }
+        let n_seg = self.breaks.len() - 1;
+        if value <= self.min_value {
+            return self.break_index[0];
+        }
+        if value >= self.max_value {
+            return self.break_index[n_seg];
+        }
+
+        let t = (value - self.min_value) / (self.max_value - self.min_value);
+        let lut_idx = ((t * (PALETTE_LUT_SIZE - 1) as f32) as usize).min(PALETTE_LUT_SIZE - 1);
+        let mut k = (self.segment_lut[lut_idx] as usize).min(n_seg - 1);
+        while k + 1 < n_seg && value >= self.breaks[k + 1] {
+            k += 1;
+        }
+        while k > 0 && value < self.breaks[k] {
+            k -= 1;
+        }
+
+        if self.discrete {
+            return self.break_index[k];
+        }
+
+        let base = self.break_index[k] as u32;
+        let steps = self.break_index[k + 1] as u32 - base;
+        let (lo, hi) = (self.breaks[k], self.breaks[k + 1]);
+        let f = (value - lo) / (hi - lo);
+        let j = ((f * steps as f32 + 0.5) as u32).min(steps);
+        (base + j) as u8
+    }
+}
+
+/// Largest number of opaque/semi-transparent palette entries (index 0 is reserved).
+const MAX_PALETTE_COLORS: usize = 255;
+
+/// Largest per-channel difference between two colours.
+fn color_distance(a: (u8, u8, u8, u8), b: (u8, u8, u8, u8)) -> usize {
+    let d = |x: u8, y: u8| (x as i32 - y as i32).unsigned_abs() as usize;
+    d(a.0, b.0)
+        .max(d(a.1, b.1))
+        .max(d(a.2, b.2))
+        .max(d(a.3, b.3))
 }
 
 /// Style configuration loaded from JSON
@@ -59,7 +128,31 @@ pub struct StyleDefinition {
     pub legend: Option<Legend>,
     /// Wind barb rendering configuration (for type: "wind_barbs")
     pub wind: Option<WindBarbStyle>,
+    /// Colour wind barbs by speed instead of with `wind.color` (type: "wind_barbs")
+    #[serde(default)]
+    pub color_by_speed: Option<ColorBySpeed>,
 }
+
+/// Speed-dependent barb colour: stops in display units (knots), interpolated
+/// linearly and clamped at both ends.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct ColorBySpeed {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub stops: Vec<ColorStop>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// `out_of_range` values the renderer implements. "extend" (extend the end colours
+/// beyond the range) is the same thing as "clamp".
+const OUT_OF_RANGE_MODES: &[&str] = &["clamp", "extend", "transparent", "wrap"];
+/// `interpolation` values the renderer implements.
+const LINEAR_INTERPOLATIONS: &[&str] = &["linear"];
+const STEP_INTERPOLATIONS: &[&str] = &["step", "discrete", "nearest", "none"];
 
 /// Color transformation
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -101,16 +194,18 @@ pub struct WindBarbStyle {
     /// Size of the barb icon in pixels (default: 25)
     #[serde(default = "default_wind_size")]
     pub size: f32,
-    /// Line width for barb strokes (default: 1.5)
+    /// Line width for barb strokes. NOT USED: the barbs are pre-drawn glyphs whose
+    /// stroke weight scales with `size`. Kept so that existing style files load.
     #[serde(default = "default_wind_line_width")]
     pub line_width: f32,
     /// Color of the barb (hex format, e.g., "#000000")
     #[serde(default = "default_wind_color")]
     pub color: String,
-    /// If true, direction indicates where wind comes FROM (meteorological convention)
+    /// Direction indicates where wind comes FROM (meteorological convention). Only
+    /// `true` is supported; a style that says `false` is rejected at load time.
     #[serde(default = "default_direction_from")]
     pub direction_from: bool,
-    /// Wind speed below which to show calm indicator (in display units, typically knots)
+    /// Wind speed below which to show calm indicator (in display units, knots)
     #[serde(default = "default_calm_threshold")]
     pub calm_threshold: f32,
 }
@@ -159,14 +254,68 @@ impl WindBarbStyle {
             size: self.size as u32,
             spacing: self.spacing,
             color: self.color.clone(),
+            speed_colors: Vec::new(),
+            // `calm_threshold` is in display units, which are knots for every
+            // wind_barbs style (`units: "kt"`).
+            calm_threshold_kt: self.calm_threshold as f64,
         }
     }
 }
 
 impl StyleConfig {
     /// Load style configuration from JSON string
+    ///
+    /// Keys whose value the renderer cannot honour are rejected here instead of
+    /// being silently ignored: an unknown `interpolation` or `out_of_range`, and
+    /// `wind.direction_from: false`.
     pub fn from_json(json_str: &str) -> Result<Self, serde_json::Error> {
-        serde_json::from_str(json_str)
+        let config: Self = serde_json::from_str(json_str)?;
+        config.validate().map_err(serde::de::Error::custom)?;
+        Ok(config)
+    }
+
+    /// Check every style for option values that are not implemented.
+    pub fn validate(&self) -> Result<(), String> {
+        let mut names: Vec<&String> = self.styles.keys().collect();
+        names.sort();
+        for name in names {
+            let style = &self.styles[name];
+            if let Some(mode) = style.out_of_range.as_deref() {
+                if !OUT_OF_RANGE_MODES.contains(&mode) {
+                    return Err(format!(
+                        "style '{}': out_of_range '{}' is not supported (expected one of {:?})",
+                        name, mode, OUT_OF_RANGE_MODES
+                    ));
+                }
+            }
+            if let Some(interp) = style.interpolation.as_deref() {
+                if !LINEAR_INTERPOLATIONS.contains(&interp)
+                    && !STEP_INTERPOLATIONS.contains(&interp)
+                {
+                    return Err(format!(
+                        "style '{}': interpolation '{}' is not supported (expected 'linear' or 'step')",
+                        name, interp
+                    ));
+                }
+            }
+            if let Some(wind) = &style.wind {
+                if !wind.direction_from {
+                    return Err(format!(
+                        "style '{}': wind.direction_from = false is not supported",
+                        name
+                    ));
+                }
+            }
+            if let Some(cbs) = &style.color_by_speed {
+                if let Some(bad) = cbs.stops.iter().find(|s| hex_to_rgba(&s.color).is_none()) {
+                    return Err(format!(
+                        "style '{}': color_by_speed colour '{}' is not a hex colour",
+                        name, bad.color
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Load style configuration from file
@@ -206,6 +355,24 @@ impl StyleConfig {
 const PALETTE_LUT_SIZE: usize = 4096;
 
 impl StyleDefinition {
+    /// True when the style draws discrete colour bands instead of a blended ramp:
+    /// `type: "filled_contour"` (config/styles/README.md: "Discrete color bands
+    /// between threshold values"), or any type with `interpolation: "step"`.
+    /// A value takes the colour of the highest stop that is not above it.
+    pub fn is_discrete(&self) -> bool {
+        self.style_type == "filled_contour"
+            || self
+                .interpolation
+                .as_deref()
+                .is_some_and(|i| STEP_INTERPOLATIONS.contains(&i))
+    }
+
+    /// True for `out_of_range: "wrap"`: values are taken modulo the range (cyclic
+    /// quantities such as a direction in degrees).
+    pub fn wraps_out_of_range(&self) -> bool {
+        self.out_of_range.as_deref() == Some("wrap")
+    }
+
     /// Pre-compute the palette from style color stops.
     ///
     /// This pre-interpolates all colors at load time so rendering can
@@ -248,51 +415,138 @@ impl StyleDefinition {
             .unwrap_or(parsed_colors[parsed_colors.len() - 1].0);
         let range = max_value - min_value;
 
-        if range <= 0.0 {
+        if !range.is_finite() || range <= 0.0 {
             return None;
         }
 
-        // Build palette with exactly 255 colors (index 0 reserved for transparent)
-        // This ensures we have even coverage of the entire color range
-        let mut colors: Vec<(u8, u8, u8, u8)> = Vec::with_capacity(256);
+        // The palette is laid out along the colour ramp, not along the value axis.
+        //
+        // Break values: range.min, every stop strictly inside the range, range.max.
+        // Each break gets its own palette entry, so a value sitting exactly on a
+        // stop is served with exactly the stop's colour however close the stops
+        // are to each other (precipitation: 0 / 0.1 / 0.5 mm/h on a 0..100 ramp).
+        // The remaining entries are handed to the segments between breaks in
+        // proportion to how much the colour changes across them.
+        let mut breaks: Vec<f32> = Vec::with_capacity(parsed_colors.len() + 2);
+        breaks.push(min_value);
+        for &(v, _) in &parsed_colors {
+            if v > min_value && v < max_value && v > breaks[breaks.len() - 1] {
+                breaks.push(v);
+            }
+        }
+        breaks.push(max_value);
+
+        if breaks.len() > MAX_PALETTE_COLORS {
+            // More stops than palette entries: fall back to an even subdivision.
+            breaks = (0..MAX_PALETTE_COLORS)
+                .map(|i| min_value + range * i as f32 / (MAX_PALETTE_COLORS - 1) as f32)
+                .collect();
+            breaks[MAX_PALETTE_COLORS - 1] = max_value;
+        }
+
+        let discrete = self.is_discrete();
+        let n_seg = breaks.len() - 1;
+        let break_colors: Vec<(u8, u8, u8, u8)> = breaks
+            .iter()
+            .map(|&b| {
+                if discrete {
+                    band_color_at_value(b, &parsed_colors)
+                } else {
+                    interpolate_color_at_value(b, &parsed_colors)
+                }
+            })
+            .collect();
+
+        // Number of in-between entries each segment would like: one per colour level
+        // (none for discrete bands: a band is a single colour).
+        let wanted: Vec<usize> = (0..n_seg)
+            .map(|k| {
+                if discrete {
+                    0
+                } else {
+                    color_distance(break_colors[k], break_colors[k + 1]).saturating_sub(1)
+                }
+            })
+            .collect();
+        let total_wanted: usize = wanted.iter().sum();
+        let budget = MAX_PALETTE_COLORS - breaks.len();
 
         // Index 0 is always transparent (for NaN/missing)
+        let mut colors: Vec<(u8, u8, u8, u8)> = Vec::with_capacity(256);
         colors.push((0, 0, 0, 0));
+        let mut break_index: Vec<u8> = Vec::with_capacity(breaks.len());
 
-        // Generate 255 evenly-spaced colors across the value range
-        for i in 0..255 {
-            let t = i as f32 / 254.0; // 0.0 to 1.0
-            let value = min_value + t * range;
-            let color = interpolate_color_at_value(value, &parsed_colors);
-            colors.push(color);
+        for k in 0..n_seg {
+            break_index.push(colors.len() as u8);
+            colors.push(break_colors[k]);
+            let inner = if total_wanted <= budget {
+                wanted[k]
+            } else {
+                wanted[k] * budget / total_wanted
+            };
+            let (lo, hi) = (breaks[k], breaks[k + 1]);
+            for j in 1..=inner {
+                let value = lo + (hi - lo) * (j as f32 / (inner + 1) as f32);
+                colors.push(interpolate_color_at_value(value, &parsed_colors));
+            }
         }
+        break_index.push(colors.len() as u8);
+        colors.push(break_colors[n_seg]);
+        debug_assert!(colors.len() <= 256);
 
-        // Build LUT: map each of 4096 entries to the nearest palette index
-        let mut value_to_index = vec![0u8; PALETTE_LUT_SIZE];
-        for i in 0..PALETTE_LUT_SIZE {
-            // Map LUT index to palette index (1-255, skipping 0 which is transparent)
-            // LUT 0 -> palette 1, LUT 4095 -> palette 255
-            let palette_idx = 1 + (i * 254 / (PALETTE_LUT_SIZE - 1));
-            value_to_index[i] = palette_idx as u8;
-        }
+        // LUT bin -> segment that contains the bin's lower edge (a starting point
+        // for the per-pixel segment search).
+        let lut_max = (PALETTE_LUT_SIZE - 1) as f32;
+        let segment_lut: Vec<u8> = (0..PALETTE_LUT_SIZE)
+            .map(|i| {
+                let value = min_value + range * (i as f32 / lut_max);
+                let k = breaks[1..n_seg].partition_point(|&b| b <= value);
+                k as u8
+            })
+            .collect();
 
-        Some(PrecomputedPalette {
+        let mut palette = PrecomputedPalette {
             colors,
-            value_to_index,
+            value_to_index: Vec::new(),
             min_value,
             max_value,
-        })
+            breaks,
+            break_index,
+            segment_lut,
+            discrete,
+        };
+
+        // Coarse uniform LUT (kept for API compatibility; `index_for_value` is exact).
+        palette.value_to_index = (0..PALETTE_LUT_SIZE)
+            .map(|i| palette.index_for_value(min_value + range * (i as f32 / lut_max)))
+            .collect();
+
+        Some(palette)
     }
 
     /// Get wind barb configuration from this style.
     ///
     /// Returns the configured wind barb settings, or defaults if not specified.
     /// This is only meaningful for styles with `type: "wind_barbs"`.
+    ///
+    /// With `color_by_speed` (enabled, at least one stop) the barbs are coloured by
+    /// speed; otherwise every barb has `wind.color`.
     pub fn get_barb_config(&self) -> crate::barbs::BarbConfig {
-        self.wind
+        let mut config = self
+            .wind
             .as_ref()
             .map(|w| w.to_barb_config())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        if let Some(cbs) = self.color_by_speed.as_ref().filter(|c| c.enabled) {
+            let mut stops: Vec<(f32, [u8; 4])> = cbs
+                .stops
+                .iter()
+                .filter_map(|s| hex_to_rgba(&s.color).map(|(r, g, b, a)| (s.value, [r, g, b, a])))
+                .collect();
+            stops.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+            config.speed_colors = stops;
+        }
+        config
     }
 
     /// Get the full wind barb style configuration.
@@ -308,6 +562,23 @@ impl StyleDefinition {
 #[allow(dead_code)]
 fn pack_color_u32(r: u8, g: u8, b: u8, a: u8) -> u32 {
     (r as u32) | ((g as u32) << 8) | ((b as u32) << 16) | ((a as u32) << 24)
+}
+
+/// Colour of the band containing `value`: the highest stop that is not above the
+/// value (the first stop for anything below it). `stops` are sorted by value.
+fn band_color_at_value(value: f32, stops: &[(f32, (u8, u8, u8, u8))]) -> (u8, u8, u8, u8) {
+    let mut color = match stops.first() {
+        Some(s) => s.1,
+        None => return (0, 0, 0, 0),
+    };
+    for &(stop_value, stop_color) in stops {
+        if stop_value <= value {
+            color = stop_color;
+        } else {
+            break;
+        }
+    }
+    color
 }
 
 /// Interpolate color at a specific value given sorted color stops
@@ -698,27 +969,11 @@ impl ContourStyle {
             let max = self.contour.max_value.unwrap_or(data_max);
             let base = self.contour.base.unwrap_or(0.0);
 
-            // Generate levels in display units (e.g., Celsius) starting from base
-            // This ensures levels align with nice values like 0°C
-            let mut levels = Vec::new();
-
-            // Start from the base and go down to min
-            let mut level = base;
-            while level >= min {
-                if level >= min && level <= max {
-                    levels.push(level);
-                }
-                level -= interval;
-            }
-
-            // Go up from base to max
-            level = base + interval;
-            while level <= max {
-                if level >= min && level <= max {
-                    levels.push(level);
-                }
-                level += interval;
-            }
+            // Generate levels in display units (e.g., Celsius) on the lattice
+            // base + k * interval, so that levels align with nice values like 0°C.
+            // Bounded and index-based: see `contour::levels_on_lattice` (a huge or
+            // non-finite data range, or interval <= 0, used to loop forever here).
+            let mut levels = crate::contour::levels_on_lattice(min, max, base, interval);
 
             // Add special levels that aren't already in the list
             // (e.g., 32°F freezing level when using 10°F intervals)
@@ -855,8 +1110,11 @@ fn apply_style_gradient_into(
         .map(|r| r.max)
         .unwrap_or(stop_values[stop_values.len() - 1]);
 
-    // Get out_of_range behavior: "clamp" (default), "transparent", or "extend"
+    // out_of_range: "clamp" (default; "extend" is the same), "transparent" or "wrap"
     let out_of_range_transparent = style.out_of_range.as_deref() == Some("transparent");
+    let wrap = style.wraps_out_of_range() && max_range > min_range;
+    // filled_contour / step interpolation: discrete bands, no blending
+    let discrete = style.is_discrete();
 
     let row_bytes = width * 4;
 
@@ -887,37 +1145,28 @@ fn apply_style_gradient_into(
                 }
 
                 // Apply transform to convert to display units
-                let value = apply_transform(raw_value, transform.as_ref());
+                let mut value = apply_transform(raw_value, transform.as_ref());
 
-                // Handle out-of-range values
-                if value < min_range {
-                    if out_of_range_transparent {
-                        row[pixel_idx] = 0;
-                        row[pixel_idx + 1] = 0;
-                        row[pixel_idx + 2] = 0;
-                        row[pixel_idx + 3] = 0;
-                    } else if let Some((r, g, b, a)) = colors[0] {
-                        row[pixel_idx] = r;
-                        row[pixel_idx + 1] = g;
-                        row[pixel_idx + 2] = b;
-                        row[pixel_idx + 3] = a;
-                    }
-                    continue;
+                // Cyclic quantity: fold the value into the range
+                if wrap && value.is_finite() && (value < min_range || value > max_range) {
+                    value = min_range + (value - min_range).rem_euclid(max_range - min_range);
                 }
 
-                if value > max_range {
+                // Handle out-of-range values: transparent, or the colour of the
+                // nearer range end (the same rule as the indexed path).
+                if value < min_range || value > max_range {
                     if out_of_range_transparent {
                         row[pixel_idx] = 0;
                         row[pixel_idx + 1] = 0;
                         row[pixel_idx + 2] = 0;
                         row[pixel_idx + 3] = 0;
-                    } else if let Some((r, g, b, a)) = colors[colors.len() - 1] {
-                        row[pixel_idx] = r;
-                        row[pixel_idx + 1] = g;
-                        row[pixel_idx + 2] = b;
-                        row[pixel_idx + 3] = a;
+                        continue;
                     }
-                    continue;
+                    value = if value < min_range {
+                        min_range
+                    } else {
+                        max_range
+                    };
                 }
 
                 // Find the two surrounding color stops
@@ -934,8 +1183,9 @@ fn apply_style_gradient_into(
                     }
                 }
 
-                // Interpolate color between two stops
-                let (r, g, b, a) = if low_idx == high_idx {
+                // Discrete band: the colour of the highest stop not above the
+                // value. Otherwise interpolate between the two surrounding stops.
+                let (r, g, b, a) = if low_idx == high_idx || discrete {
                     match colors[low_idx] {
                         Some((r, g, b, a)) => (r, g, b, a),
                         None => (200, 200, 200, 255),
@@ -1025,23 +1275,22 @@ fn apply_style_gradient_indexed_into(
     let transform = style.transform.as_ref();
     let min_value = palette.min_value;
     let max_value = palette.max_value;
-    let range = max_value - min_value;
-    let lut_max = (PALETTE_LUT_SIZE - 1) as f32;
 
     // Get out_of_range behavior
     let out_of_range_transparent = style.out_of_range.as_deref() == Some("transparent");
+    let wrap = style.wraps_out_of_range() && max_value > min_value;
 
-    // Index for below-range values (first color after transparent, or 0 if transparent)
+    // Index for below-range values (colour of the range minimum, or 0 if transparent)
     let below_range_idx = if out_of_range_transparent {
         0
     } else {
-        palette.value_to_index[0]
+        palette.index_for_value(min_value)
     };
-    // Index for above-range values (last color, or 0 if transparent)
+    // Index for above-range values (colour of the range maximum, or 0 if transparent)
     let above_range_idx = if out_of_range_transparent {
         0
     } else {
-        palette.value_to_index[PALETTE_LUT_SIZE - 1]
+        palette.index_for_value(max_value)
     };
 
     // Process rows in parallel
@@ -1068,7 +1317,12 @@ fn apply_style_gradient_indexed_into(
                 }
 
                 // Apply transform
-                let value = apply_transform(raw_value, transform);
+                let mut value = apply_transform(raw_value, transform);
+
+                // Cyclic quantity: fold the value into the range
+                if wrap && value.is_finite() && (value < min_value || value > max_value) {
+                    value = min_value + (value - min_value).rem_euclid(max_value - min_value);
+                }
 
                 // Handle out-of-range
                 if value < min_value {
@@ -1081,10 +1335,8 @@ fn apply_style_gradient_indexed_into(
                     continue;
                 }
 
-                // Normalize to LUT index and lookup
-                let t = (value - min_value) / range;
-                let lut_idx = (t * lut_max) as usize;
-                row[x] = palette.value_to_index[lut_idx.min(PALETTE_LUT_SIZE - 1)];
+                // Exact piecewise lookup (see `PrecomputedPalette::index_for_value`)
+                row[x] = palette.index_for_value(value);
             }
         });
 }

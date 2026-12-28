@@ -8,6 +8,12 @@
 //!
 //! - **Thread-local storage**: Each thread has its own buffer cache, avoiding
 //!   contention in async/multi-threaded environments.
+//! - **Re-entrant**: a buffer is moved out of its thread-local cell while the
+//!   caller's closure runs (no `RefCell` borrow is held), so closures may run rayon
+//!   loops and renders may be nested on one thread.
+//! - **`with_*` reuse, `take_*` allocate**: only the `with_*` functions reuse a
+//!   buffer; the `take_*` functions return an owned `Vec` and therefore allocate
+//!   exactly once per call.
 //! - **Tiered sizing**: Buffers are sized for common tile dimensions (256, 512, 1024)
 //!   to minimize resizing.
 //! - **Automatic clearing**: Buffers are cleared before reuse to ensure transparency.
@@ -71,6 +77,41 @@ thread_local! {
     static SCANLINE_BUFFER: RefCell<Vec<u8>> = RefCell::new(Vec::with_capacity(TILE_256 + 256)); // +filter bytes
 }
 
+/// Run `f` on this thread's pooled buffer.
+///
+/// The buffer is MOVED OUT of the thread-local cell while `f` runs and put back
+/// afterwards, so no `RefCell` borrow is held across `f`. That matters because the
+/// fill closures are rayon parallel loops: a rayon worker that waits inside `f` can
+/// steal another render, re-enter the pool on the same thread and would hit
+/// "already borrowed" if the cell were still borrowed. A re-entrant call simply
+/// finds an empty buffer and allocates its own; the larger of the two is kept.
+#[inline]
+fn with_pooled<T, R>(
+    cell: &'static std::thread::LocalKey<RefCell<Vec<T>>>,
+    f: impl FnOnce(&mut Vec<T>) -> R,
+) -> R {
+    let mut buf = cell.with(|c| std::mem::take(&mut *c.borrow_mut()));
+    let result = f(&mut buf);
+    cell.with(|c| {
+        let mut slot = c.borrow_mut();
+        if slot.capacity() < buf.capacity() {
+            *slot = buf;
+        }
+    });
+    result
+}
+
+/// Clear `buf` and make it exactly `size` zeroed elements (one fill, reusing the
+/// allocation when it is large enough).
+#[inline]
+fn reset_zeroed<T: Clone + Default>(buf: &mut Vec<T>, size: usize) {
+    buf.clear();
+    if buf.capacity() < size {
+        buf.reserve(optimal_capacity(size));
+    }
+    buf.resize(size, T::default());
+}
+
 /// Get a reusable RGBA pixel buffer.
 ///
 /// The buffer is resized to `width * height * 4` and filled with zeros (transparent).
@@ -88,27 +129,20 @@ pub fn with_pixel_buffer<F, R>(width: usize, height: usize, f: F) -> R
 where
     F: FnOnce(&mut [u8]) -> R,
 {
-    PIXEL_BUFFER.with(|buf| {
-        let mut buf = buf.borrow_mut();
-        let size = width * height * 4;
-
-        // Resize if needed (Vec::resize is efficient for growing)
-        if buf.len() < size {
-            buf.resize(size, 0);
-        }
-
-        // Clear to transparent (zero) - required for proper alpha handling
-        // Only clear the portion we'll use
-        buf[..size].fill(0);
-
-        f(&mut buf[..size])
+    with_pooled(&PIXEL_BUFFER, |buf| {
+        // Cleared to transparent (zero) - required for proper alpha handling
+        reset_zeroed(buf, width * height * 4);
+        f(buf)
     })
 }
 
-/// Get a reusable RGBA pixel buffer, returning owned Vec.
+/// Fill a new zeroed RGBA pixel buffer and return it.
 ///
-/// This variant returns an owned Vec for APIs that require ownership.
-/// The buffer contents are moved out and replaced with a new allocation.
+/// The result is handed to the caller, so there is nothing to pool: this is one
+/// zero-initialised allocation of exactly `width * height * 4` bytes. (It used to
+/// fill the thread-local buffer, give it away and allocate a replacement - the
+/// same one allocation per call, plus a second zero-fill and a `RefCell` borrow
+/// held across `f`.)
 ///
 /// # Arguments
 /// * `width` - Image width in pixels
@@ -122,26 +156,9 @@ pub fn take_pixel_buffer<F>(width: usize, height: usize, f: F) -> Vec<u8>
 where
     F: FnOnce(&mut [u8]),
 {
-    PIXEL_BUFFER.with(|buf| {
-        let mut buf = buf.borrow_mut();
-        let size = width * height * 4;
-
-        // Ensure capacity - compute len before mutable borrow
-        let current_len = buf.len();
-        let current_cap = buf.capacity();
-        if current_cap < size {
-            buf.reserve(size - current_len);
-        }
-        buf.resize(size, 0);
-        buf[..size].fill(0);
-
-        // Fill the buffer
-        f(&mut buf[..size]);
-
-        // Take the buffer and replace with a new one
-        // The old buffer becomes the return value
-        std::mem::replace(&mut *buf, Vec::with_capacity(optimal_capacity(size)))
-    })
+    let mut buf = vec![0u8; width * height * 4];
+    f(&mut buf);
+    buf
 }
 
 /// Get a reusable index buffer for indexed PNG rendering.
@@ -160,41 +177,21 @@ pub fn with_index_buffer<F, R>(width: usize, height: usize, f: F) -> R
 where
     F: FnOnce(&mut [u8]) -> R,
 {
-    INDEX_BUFFER.with(|buf| {
-        let mut buf = buf.borrow_mut();
-        let size = width * height;
-
-        if buf.len() < size {
-            buf.resize(size, 0);
-        }
-        buf[..size].fill(0);
-
-        f(&mut buf[..size])
+    with_pooled(&INDEX_BUFFER, |buf| {
+        reset_zeroed(buf, width * height);
+        f(buf)
     })
 }
 
-/// Get a reusable index buffer, returning owned Vec.
+/// Fill a new zeroed index buffer and return it (see [`take_pixel_buffer`]).
 #[inline]
 pub fn take_index_buffer<F>(width: usize, height: usize, f: F) -> Vec<u8>
 where
     F: FnOnce(&mut [u8]),
 {
-    INDEX_BUFFER.with(|buf| {
-        let mut buf = buf.borrow_mut();
-        let size = width * height;
-
-        let current_len = buf.len();
-        let current_cap = buf.capacity();
-        if current_cap < size {
-            buf.reserve(size - current_len);
-        }
-        buf.resize(size, 0);
-        buf[..size].fill(0);
-
-        f(&mut buf[..size]);
-
-        std::mem::replace(&mut *buf, Vec::with_capacity(optimal_capacity(size)))
-    })
+    let mut buf = vec![0u8; width * height];
+    f(&mut buf);
+    buf
 }
 
 /// Get a reusable f32 buffer for resampling operations.
@@ -213,41 +210,21 @@ pub fn with_resample_buffer<F, R>(width: usize, height: usize, f: F) -> R
 where
     F: FnOnce(&mut [f32]) -> R,
 {
-    RESAMPLE_BUFFER.with(|buf| {
-        let mut buf = buf.borrow_mut();
-        let size = width * height;
-
-        if buf.len() < size {
-            buf.resize(size, 0.0);
-        }
-        buf[..size].fill(0.0);
-
-        f(&mut buf[..size])
+    with_pooled(&RESAMPLE_BUFFER, |buf| {
+        reset_zeroed(buf, width * height);
+        f(buf)
     })
 }
 
-/// Get a reusable f32 buffer, returning owned Vec.
+/// Fill a new zeroed f32 buffer and return it (see [`take_pixel_buffer`]).
 #[inline]
 pub fn take_resample_buffer<F>(width: usize, height: usize, f: F) -> Vec<f32>
 where
     F: FnOnce(&mut [f32]),
 {
-    RESAMPLE_BUFFER.with(|buf| {
-        let mut buf = buf.borrow_mut();
-        let size = width * height;
-
-        let current_len = buf.len();
-        let current_cap = buf.capacity();
-        if current_cap < size {
-            buf.reserve(size - current_len);
-        }
-        buf.resize(size, 0.0);
-        buf[..size].fill(0.0);
-
-        f(&mut buf[..size]);
-
-        std::mem::replace(&mut *buf, Vec::with_capacity(optimal_capacity(size)))
-    })
+    let mut buf = vec![0.0f32; width * height];
+    f(&mut buf);
+    buf
 }
 
 /// Get a reusable PNG output buffer.
@@ -258,16 +235,10 @@ pub fn with_png_buffer<F, R>(estimated_size: usize, f: F) -> R
 where
     F: FnOnce(&mut Vec<u8>) -> R,
 {
-    PNG_BUFFER.with(|buf| {
-        let mut buf = buf.borrow_mut();
+    with_pooled(&PNG_BUFFER, |buf| {
         buf.clear();
-
-        let current_cap = buf.capacity();
-        if current_cap < estimated_size {
-            buf.reserve(estimated_size - current_cap);
-        }
-
-        f(&mut buf)
+        buf.reserve(estimated_size);
+        f(buf)
     })
 }
 
@@ -279,18 +250,11 @@ pub fn with_scanline_buffer<F, R>(width: usize, height: usize, bytes_per_pixel: 
 where
     F: FnOnce(&mut Vec<u8>) -> R,
 {
-    SCANLINE_BUFFER.with(|buf| {
-        let mut buf = buf.borrow_mut();
+    with_pooled(&SCANLINE_BUFFER, |buf| {
         buf.clear();
-
         // Each scanline: 1 filter byte + width * bytes_per_pixel
-        let size = height * (1 + width * bytes_per_pixel);
-        let current_cap = buf.capacity();
-        if current_cap < size {
-            buf.reserve(size - current_cap);
-        }
-
-        f(&mut buf)
+        buf.reserve(height * (1 + width * bytes_per_pixel));
+        f(buf)
     })
 }
 
@@ -450,10 +414,10 @@ mod tests {
     fn test_resample_buffer() {
         let result = with_resample_buffer(256, 256, |buf| {
             assert_eq!(buf.len(), 256 * 256);
-            buf[0] = 3.14;
+            buf[0] = 2.5;
             buf[0]
         });
-        assert!((result - 3.14).abs() < 0.001);
+        assert!((result - 2.5).abs() < 0.001);
     }
 
     #[test]

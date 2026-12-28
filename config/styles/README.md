@@ -291,3 +291,25 @@ The style is automatically loaded from the appropriate JSON file based on the pa
 - [schema.example.json](./schema.example.json) - Complete schema reference with all options
 - [Style Configuration Docs](https://your-docs-url/configuration/styles.html) - Full documentation
 - [Renderer Crate](https://your-docs-url/crates/renderer.html) - Implementation details
+
+## Options the renderer honours (and the ones it does not)
+
+- `type: "filled_contour"` draws **discrete bands**: a value takes the colour of the
+  highest stop that is not above it (nothing is blended). `type: "gradient"` blends
+  linearly between stops; `"interpolation": "step"` makes any style discrete.
+- `interpolation`: `"linear"` (default) or `"step"` (aliases `discrete`, `nearest`,
+  `none`). Anything else is rejected when the style file is loaded.
+- `out_of_range`: `"clamp"` (default) and `"extend"` are the same thing - values
+  beyond the range take the colour of the nearer range end; `"transparent"` hides
+  them; `"wrap"` folds the value into the range (cyclic quantities such as a
+  direction in degrees). Anything else is rejected at load time.
+- `range` must cover every stop: a stop outside the range can never be drawn
+  (`validate_styles.py` reports it).
+- Wind barbs (`type: "wind_barbs"`): `wind.size`, `wind.spacing`, `wind.color` and
+  `wind.calm_threshold` (knots; below it the calm circle is drawn) are honoured, and
+  `color_by_speed` (stops in knots) colours each barb by its speed. Barbs show the
+  speed rounded to the nearest 5 kt and are mirrored south of the equator.
+  `wind.line_width` is **not used** (the glyph weight scales with `size`) and
+  `wind.direction_from: false` is rejected at load time.
+- Contours: `major_interval` / `major_line_width` are parsed but **not drawn yet**
+  (the isoline renderer in wms-api does not pass them on).

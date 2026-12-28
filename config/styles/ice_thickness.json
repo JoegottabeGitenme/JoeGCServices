@@ -1,0 +1,80 @@
+{
+  "version": "1.0",
+  "metadata": {
+    "name": "Sea Ice Thickness Styles",
+    "description": "Sea ice thickness in metres (0-5 m). Own file so that thickness layers (gfs_ICETK) get this ramp by default instead of the 0-1 concentration ramp of sea_ice.json."
+  },
+  "styles": {
+    "thickness": {
+      "default": true,
+      "name": "Ice Thickness",
+      "description": "Sea ice thickness in meters",
+      "type": "gradient",
+      "units": "m",
+      "range": {
+        "min": 0,
+        "max": 5
+      },
+      "stops": [
+        {
+          "value": 0,
+          "color": "#FFFFFF00",
+          "label": "0 m"
+        },
+        {
+          "value": 0.1,
+          "color": "#E0F0FF",
+          "label": "0.1 m"
+        },
+        {
+          "value": 0.3,
+          "color": "#80C8FF",
+          "label": "0.3 m"
+        },
+        {
+          "value": 0.5,
+          "color": "#30A0F0",
+          "label": "0.5 m"
+        },
+        {
+          "value": 1.0,
+          "color": "#2070C0",
+          "label": "1 m"
+        },
+        {
+          "value": 1.5,
+          "color": "#1050A0",
+          "label": "1.5 m"
+        },
+        {
+          "value": 2.0,
+          "color": "#003880",
+          "label": "2 m"
+        },
+        {
+          "value": 3.0,
+          "color": "#002060",
+          "label": "3 m"
+        },
+        {
+          "value": 5.0,
+          "color": "#001040",
+          "label": "5+ m"
+        }
+      ],
+      "interpolation": "linear",
+      "out_of_range": "clamp",
+      "legend": {
+        "title": "Ice Thickness (m)",
+        "labels": [
+          "0",
+          "0.5",
+          "1",
+          "2",
+          "3",
+          "5"
+        ]
+      }
+    }
+  }
+}

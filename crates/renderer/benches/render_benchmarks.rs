@@ -96,6 +96,7 @@ fn create_temperature_style() -> style::StyleDefinition {
         out_of_range: Some("clamp".to_string()),
         legend: None,
         wind: None,
+        color_by_speed: None,
     }
 }
 
@@ -143,6 +144,7 @@ fn create_wind_speed_style() -> style::StyleDefinition {
         out_of_range: Some("clamp".to_string()),
         legend: None,
         wind: None,
+        color_by_speed: None,
     }
 }
 
@@ -190,6 +192,7 @@ fn create_pressure_style() -> style::StyleDefinition {
         out_of_range: Some("clamp".to_string()),
         legend: None,
         wind: None,
+        color_by_speed: None,
     }
 }
 

@@ -1,0 +1,94 @@
+{
+  "version": "1.0",
+  "metadata": {
+    "name": "Specific Humidity Styles",
+    "description": "Specific humidity. Native data is kg/kg; a linear transform (scale 1000) converts to g/kg before colour mapping."
+  },
+  "styles": {
+    "gradient": {
+      "default": true,
+      "name": "Specific Humidity",
+      "description": "Specific humidity in g/kg for data stored in kg/kg (0-30 g/kg)",
+      "type": "gradient",
+      "units": "g/kg",
+      "range": {
+        "min": 0.0,
+        "max": 30.0
+      },
+      "stops": [
+        {
+          "value": 0.0,
+          "color": "#8B4513",
+          "label": "0 g/kg"
+        },
+        {
+          "value": 3.0,
+          "color": "#A0522D",
+          "label": "3 g/kg"
+        },
+        {
+          "value": 6.0,
+          "color": "#CD853F",
+          "label": "6 g/kg"
+        },
+        {
+          "value": 9.0,
+          "color": "#DEB887",
+          "label": "9 g/kg"
+        },
+        {
+          "value": 12.0,
+          "color": "#F5DEB3",
+          "label": "12 g/kg"
+        },
+        {
+          "value": 15.0,
+          "color": "#FFFFF0",
+          "label": "15 g/kg"
+        },
+        {
+          "value": 18.0,
+          "color": "#E0FFFF",
+          "label": "18 g/kg"
+        },
+        {
+          "value": 21.0,
+          "color": "#B0E0E6",
+          "label": "21 g/kg"
+        },
+        {
+          "value": 24.0,
+          "color": "#87CEEB",
+          "label": "24 g/kg"
+        },
+        {
+          "value": 27.0,
+          "color": "#4682B4",
+          "label": "27 g/kg"
+        },
+        {
+          "value": 30.0,
+          "color": "#0000CD",
+          "label": "30 g/kg"
+        }
+      ],
+      "interpolation": "linear",
+      "out_of_range": "clamp",
+      "legend": {
+        "title": "Specific Humidity (g/kg)",
+        "labels": [
+          "0%",
+          "25%",
+          "50%",
+          "75%",
+          "100%"
+        ]
+      },
+      "transform": {
+        "type": "linear",
+        "scale": 1000.0,
+        "offset": 0.0
+      }
+    }
+  }
+}

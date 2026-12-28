@@ -56,6 +56,7 @@ fn main() {
         size: 40,
         spacing: 100,
         color: "#000000".to_string(),
+        ..Default::default()
     };
 
     println!("\nRendering...");

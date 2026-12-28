@@ -21,6 +21,7 @@ fn main() {
         size: 40,
         spacing: 80,
         color: "#000000".to_string(),
+        ..Default::default()
     };
 
     println!("Rendering wind barbs...");

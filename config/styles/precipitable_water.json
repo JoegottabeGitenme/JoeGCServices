@@ -1,0 +1,90 @@
+{
+  "version": "1.0",
+  "metadata": {
+    "name": "Precipitable Water Styles",
+    "description": "Total column precipitable water in mm (kg/m^2). Default for *_PWAT layers (they used the relative-humidity ramp in % before)."
+  },
+  "styles": {
+    "precipitable_water": {
+      "name": "Precipitable Water",
+      "description": "Total column precipitable water (mm)",
+      "type": "gradient",
+      "units": "mm",
+      "range": {
+        "min": 0,
+        "max": 75
+      },
+      "stops": [
+        {
+          "value": 0,
+          "color": "#FFFFFF00",
+          "label": "0"
+        },
+        {
+          "value": 5,
+          "color": "#FFFFF0",
+          "label": "5"
+        },
+        {
+          "value": 10,
+          "color": "#E0FFFF",
+          "label": "10"
+        },
+        {
+          "value": 15,
+          "color": "#B0E0E6",
+          "label": "15"
+        },
+        {
+          "value": 20,
+          "color": "#87CEEB",
+          "label": "20"
+        },
+        {
+          "value": 25,
+          "color": "#6495ED",
+          "label": "25"
+        },
+        {
+          "value": 30,
+          "color": "#4682B4",
+          "label": "30"
+        },
+        {
+          "value": 40,
+          "color": "#0000CD",
+          "label": "40"
+        },
+        {
+          "value": 50,
+          "color": "#00008B",
+          "label": "50"
+        },
+        {
+          "value": 60,
+          "color": "#000066",
+          "label": "60"
+        },
+        {
+          "value": 75,
+          "color": "#4B0082",
+          "label": "75+"
+        }
+      ],
+      "interpolation": "linear",
+      "out_of_range": "clamp",
+      "legend": {
+        "title": "Precipitable Water (mm)",
+        "labels": [
+          "0",
+          "15",
+          "30",
+          "45",
+          "60",
+          "75+"
+        ]
+      },
+      "default": true
+    }
+  }
+}

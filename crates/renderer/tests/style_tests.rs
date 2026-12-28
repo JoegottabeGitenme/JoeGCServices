@@ -2,7 +2,10 @@
 //!
 //! Tests the style definition parsing, palette computation, and gradient rendering.
 
-use renderer::style::{apply_style_gradient, apply_transform, StyleConfig};
+use renderer::style::{
+    apply_style_gradient, apply_style_gradient_indexed, apply_transform, StyleConfig,
+    StyleDefinition,
+};
 
 // ============================================================================
 // Color parsing tests
@@ -1165,4 +1168,109 @@ fn test_transform_linear_offset_only() {
     // Default scale is 1.0, so: 50 * 1 + 10 = 60
     let result = apply_transform(50.0, style.transform.as_ref());
     assert!((result - 60.0).abs() < 0.01, "50 + 10 = 60, got {}", result);
+}
+
+// ============================================================================
+// Indexed path vs RGBA reference path (WX-008)
+// ============================================================================
+
+fn shipped_gradient_styles() -> Vec<(String, StyleDefinition)> {
+    let dir = format!("{}/../../config/styles", env!("CARGO_MANIFEST_DIR"));
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        let file = path.file_name().unwrap().to_str().unwrap().to_string();
+        if !file.ends_with(".json") || file.starts_with("schema") {
+            continue;
+        }
+        let Ok(cfg) = StyleConfig::from_file(path.to_str().unwrap()) else {
+            continue;
+        };
+        for (name, st) in cfg.styles {
+            if !st.stops.is_empty() && st.transform.is_none() && st.style_type == "gradient" {
+                out.push((format!("{file}:{name}"), st));
+            }
+        }
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+fn max_channel_diff(a: &[u8], b: (u8, u8, u8, u8)) -> i32 {
+    let b = [b.0, b.1, b.2, b.3];
+    (0..4)
+        .map(|i| (a[i] as i32 - b[i] as i32).abs())
+        .max()
+        .unwrap()
+}
+
+/// The served (indexed) path must colour every value like the RGBA reference
+/// path, for every shipped gradient style: exactly on the stops, and within the
+/// palette's quantisation step everywhere else. In particular light
+/// precipitation (0.1-0.4 mm/h) must not be transparent.
+#[test]
+fn test_indexed_path_matches_rgba_path_for_all_shipped_styles() {
+    let styles = shipped_gradient_styles();
+    assert!(styles.len() > 20, "found only {} styles", styles.len());
+    let mut worst = (0, String::new());
+    for (id, st) in &styles {
+        let palette = st.compute_palette().expect("palette");
+        assert!(palette.colors.len() <= 256, "{id}: palette too large");
+        assert_eq!(palette.colors[0], (0, 0, 0, 0), "{id}: index 0 transparent");
+
+        let (lo, hi) = (palette.min_value, palette.max_value);
+        let mut values: Vec<f32> = (0..=4000)
+            .map(|i| lo + (hi - lo) * i as f32 / 4000.0)
+            .collect();
+        for s in &st.stops {
+            let eps = (hi - lo) * 1e-5;
+            values.extend([s.value, s.value - eps, s.value + eps]);
+        }
+        values.extend([lo - 1.0, hi + 1.0]);
+
+        let rgba = apply_style_gradient(&values, values.len(), 1, st);
+        let idx = apply_style_gradient_indexed(&values, values.len(), 1, &palette, st);
+        for (i, &v) in values.iter().enumerate() {
+            let d = max_channel_diff(&rgba[i * 4..i * 4 + 4], palette.colors[idx[i] as usize]);
+            if d > worst.0 {
+                worst = (d, format!("{id} at {v}"));
+            }
+        }
+        // exact on the stops
+        for s in &st.stops {
+            if s.value < lo || s.value > hi {
+                continue;
+            }
+            let r = apply_style_gradient(&[s.value], 1, 1, st);
+            let i = apply_style_gradient_indexed(&[s.value], 1, 1, &palette, st);
+            assert_eq!(
+                max_channel_diff(&r, palette.colors[i[0] as usize]),
+                0,
+                "{id}: stop {} is not reproduced exactly",
+                s.value
+            );
+        }
+    }
+    assert!(
+        worst.0 <= 16,
+        "indexed path differs from the RGBA path by {} levels: {}",
+        worst.0,
+        worst.1
+    );
+}
+
+#[test]
+fn test_indexed_path_light_precipitation_is_visible() {
+    let dir = format!("{}/../../config/styles", env!("CARGO_MANIFEST_DIR"));
+    let cfg = StyleConfig::from_file(&format!("{dir}/precip_rate.json")).unwrap();
+    let st = cfg.get_style("gradient").unwrap();
+    let palette = st.compute_palette().unwrap();
+    for v in [0.1f32, 0.15, 0.2, 0.3, 0.39, 0.5] {
+        let idx = apply_style_gradient_indexed(&[v], 1, 1, &palette, st);
+        let c = palette.colors[idx[0] as usize];
+        assert_eq!(c.3, 255, "{v} mm/h must be opaque, got {c:?}");
+    }
+    // and no rain stays transparent
+    let idx = apply_style_gradient_indexed(&[0.0], 1, 1, &palette, st);
+    assert_eq!(palette.colors[idx[0] as usize].3, 0);
 }

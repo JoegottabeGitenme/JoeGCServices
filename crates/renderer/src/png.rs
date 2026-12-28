@@ -199,6 +199,20 @@ pub fn create_png_indexed(
     palette: &[(u8, u8, u8, u8)],
     indices: &[u8],
 ) -> Result<Vec<u8>, String> {
+    // The scanline loop slices `indices`; a short buffer must be an error, not a panic.
+    let expected = width
+        .checked_mul(height)
+        .ok_or_else(|| format!("image size {}x{} overflows", width, height))?;
+    if indices.len() < expected {
+        return Err(format!(
+            "index buffer too short: {} bytes for a {}x{} image ({} needed)",
+            indices.len(),
+            width,
+            height,
+            expected
+        ));
+    }
+
     let mut png = Vec::new();
 
     // PNG signature
@@ -277,6 +291,21 @@ fn deflate_idat_indexed(
 /// - `width`: Image width in pixels
 /// - `height`: Image height in pixels
 pub fn create_png(pixels: &[u8], width: usize, height: usize) -> Result<Vec<u8>, String> {
+    // The scanline loop slices `pixels`; a short buffer must be an error, not a panic.
+    let expected = width
+        .checked_mul(height)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| format!("image size {}x{} overflows", width, height))?;
+    if pixels.len() < expected {
+        return Err(format!(
+            "pixel buffer too short: {} bytes for a {}x{} RGBA image ({} needed)",
+            pixels.len(),
+            width,
+            height,
+            expected
+        ));
+    }
+
     let mut png = Vec::new();
 
     // PNG signature

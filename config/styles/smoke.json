@@ -18,7 +18,7 @@
       },
       "range": {
         "min": 0,
-        "max": 250
+        "max": 500
       },
       "stops": [
         { "value": 0, "color": "#00000000", "label": "0" },

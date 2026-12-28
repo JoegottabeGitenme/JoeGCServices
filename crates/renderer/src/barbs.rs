@@ -49,50 +49,11 @@ const WIND_BARB_SVGS: &[(&str, &str)] = &[
     ("190", include_str!("../assets/wind-barbs/190.svg")),
 ];
 
-/// Speed ranges in m/s for selecting the appropriate wind barb SVG (in knots)
-/// Based on the table from svg-wind-barbs README
-const SPEED_RANGES_MS: &[(f64, f64, &str)] = &[
-    (0.0, 1.0, "0"),
-    (1.0, 2.5, "2"),
-    (2.5, 5.0, "5"),
-    (5.0, 7.5, "10"),
-    (7.5, 10.0, "15"),
-    (10.0, 12.5, "20"),
-    (12.5, 15.0, "25"),
-    (15.0, 17.5, "30"),
-    (17.5, 20.0, "35"),
-    (20.0, 22.5, "40"),
-    (22.5, 25.0, "45"),
-    (25.0, 27.5, "50"),
-    (27.5, 30.0, "55"),
-    (30.0, 32.5, "60"),
-    (32.5, 35.0, "65"),
-    (35.0, 37.5, "70"),
-    (37.5, 40.0, "75"),
-    (40.0, 42.5, "80"),
-    (42.5, 45.0, "85"),
-    (45.0, 47.5, "90"),
-    (47.5, 50.0, "95"),
-    (50.0, 52.5, "100"),
-    (52.5, 55.0, "105"),
-    (55.0, 57.5, "110"),
-    (57.5, 60.0, "115"),
-    (60.0, 62.5, "120"),
-    (62.5, 65.0, "125"),
-    (65.0, 67.5, "130"),
-    (67.5, 70.0, "135"),
-    (70.0, 72.5, "140"),
-    (72.5, 75.0, "145"),
-    (75.0, 77.5, "150"),
-    (77.5, 80.0, "155"),
-    (80.0, 82.5, "160"),
-    (82.5, 85.0, "165"),
-    (85.0, 87.5, "170"),
-    (87.5, 90.0, "175"),
-    (90.0, 92.5, "180"),
-    (92.5, 95.0, "185"),
-    (95.0, 1000.0, "190"), // >= 95.0 m/s
-];
+/// Knots per metre per second (1 kt = 1852 m / 3600 s).
+const KNOTS_PER_MS: f64 = 3600.0 / 1852.0;
+
+/// Fastest glyph in the asset set (knots).
+const MAX_BARB_KNOTS: f64 = 190.0;
 
 /// Configuration for wind barb rendering
 #[derive(Debug, Clone)]
@@ -103,6 +64,12 @@ pub struct BarbConfig {
     pub spacing: u32,
     /// Color of the barb (hex format, e.g., "#000000")
     pub color: String,
+    /// Colour by speed: `(knots, RGBA)` stops sorted by speed, interpolated linearly
+    /// and clamped at both ends. Empty (the default) = every barb has `color`.
+    pub speed_colors: Vec<(f32, [u8; 4])>,
+    /// Speed in knots below which the calm symbol (circle) is drawn instead of a
+    /// barb. The conventional value is 2.5 kt: everything that rounds to 0 kt.
+    pub calm_threshold_kt: f64,
 }
 
 impl Default for BarbConfig {
@@ -111,7 +78,41 @@ impl Default for BarbConfig {
             size: 108,
             spacing: 30,
             color: "#000000".to_string(),
+            speed_colors: Vec::new(),
+            calm_threshold_kt: 2.5,
         }
+    }
+}
+
+impl BarbConfig {
+    /// RGBA the barb of a wind of `speed_ms` is drawn with: the speed-dependent
+    /// colour if `speed_colors` is set, else `color` (black if that is not a valid
+    /// hex colour).
+    pub fn color_for_speed(&self, speed_ms: f64) -> [u8; 4] {
+        let stops = &self.speed_colors;
+        if stops.is_empty() {
+            return crate::style::hex_to_rgba(&self.color)
+                .map(|(r, g, b, a)| [r, g, b, a])
+                .unwrap_or([0, 0, 0, 255]);
+        }
+        let kt = (speed_ms * KNOTS_PER_MS) as f32;
+        if kt.is_nan() || kt <= stops[0].0 {
+            return stops[0].1;
+        }
+        for pair in stops.windows(2) {
+            let ((v0, c0), (v1, c1)) = (pair[0], pair[1]);
+            if kt <= v1 {
+                let t = if v1 > v0 { (kt - v0) / (v1 - v0) } else { 1.0 };
+                let mix = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * t).round() as u8;
+                return [
+                    mix(c0[0], c1[0]),
+                    mix(c0[1], c1[1]),
+                    mix(c0[2], c1[2]),
+                    mix(c0[3], c1[3]),
+                ];
+            }
+        }
+        stops[stops.len() - 1].1
     }
 }
 
@@ -119,7 +120,15 @@ impl Default for BarbConfig {
 ///
 /// Returns (speed_ms, direction_rad) where:
 /// - speed_ms: Wind speed in meters per second
-/// - direction_rad: Direction FROM which wind blows in radians (0 = North, π/2 = East)
+/// - direction_rad: the direction the wind blows FROM, as a **math angle**
+///   (0 = east, π/2 = north, π = west, 3π/2 = south; counter-clockwise), in `[0, 2π)`.
+///   The meteorological FROM bearing is `90° - direction_rad` (0° = N, 90° = E, clockwise).
+///
+/// `u` is the eastward and `v` the northward component (GRIB UGRD/VGRD), so a
+/// westerly (wind FROM the west) has `u > 0, v = 0` and returns `π`.
+///
+/// This is the same convention [`met_degrees_to_radians`] returns and the one the
+/// barb rasteriser consumes.
 pub fn uv_to_speed_direction(u: f32, v: f32) -> (f64, f64) {
     let u = u as f64;
     let v = v as f64;
@@ -187,20 +196,31 @@ pub fn met_degrees_to_radians(degrees: f32) -> f64 {
     rad
 }
 
-/// Select appropriate wind barb SVG based on wind speed in m/s
-fn select_barb_svg(speed_ms: f64) -> &'static str {
-    for (min, max, knots) in SPEED_RANGES_MS {
-        if speed_ms >= *min && speed_ms < *max {
-            return knots;
-        }
+/// Select the wind barb glyph (its name is its speed in knots) for a speed in m/s.
+///
+/// WMO / NWS convention: the barb shows the speed rounded to the NEAREST 5 kt
+/// (half barb 5, full barb 10, pennant 50), with 1 kt = 1852 m / 3600 s.
+/// Speeds below `calm_threshold_kt` draw the calm circle; a speed at or above the
+/// calm threshold that still rounds to 0 kt draws the bare staff ("2" glyph), which
+/// only happens when a style lowers the threshold below 2.5 kt.
+fn select_barb_svg(speed_ms: f64, calm_threshold_kt: f64) -> &'static str {
+    let kt = speed_ms * KNOTS_PER_MS;
+    // NaN goes to the calm symbol as well.
+    if kt.is_nan() || kt < calm_threshold_kt || kt <= 0.0 {
+        return "0";
     }
-    // Fallback to highest speed if beyond range
-    "190"
+    let rounded = ((kt / 5.0).round() * 5.0).min(MAX_BARB_KNOTS);
+    if rounded < 5.0 {
+        return "2";
+    }
+    // WIND_BARB_SVGS is ["0", "2", "5", "10", ...]: 5 kt is entry 2.
+    let idx = (rounded / 5.0) as usize + 1;
+    WIND_BARB_SVGS[idx.min(WIND_BARB_SVGS.len() - 1)].0
 }
 
 /// Get SVG content for a specific wind barb
-fn get_barb_svg_content(speed_ms: f64) -> Option<&'static str> {
-    let knots = select_barb_svg(speed_ms);
+fn get_barb_svg_content(speed_ms: f64, config: &BarbConfig) -> Option<&'static str> {
+    let knots = select_barb_svg(speed_ms, config.calm_threshold_kt);
     WIND_BARB_SVGS
         .iter()
         .find(|(k, _)| *k == knots)
@@ -246,6 +266,20 @@ pub fn calculate_barb_positions_geographic(
     bbox: [f32; 4],
     spacing_degrees: f32,
 ) -> Vec<(usize, usize)> {
+    barb_stations_geographic(width, height, bbox, spacing_degrees)
+        .into_iter()
+        .map(|(x, y, _lat)| (x, y))
+        .collect()
+}
+
+/// [`calculate_barb_positions_geographic`] with the latitude of each station
+/// (needed for the hemisphere rule: feathers flip south of the equator).
+fn barb_stations_geographic(
+    width: usize,
+    height: usize,
+    bbox: [f32; 4],
+    spacing_degrees: f32,
+) -> Vec<(usize, usize, f32)> {
     let mut positions = Vec::new();
 
     let [min_lon, min_lat, max_lon, max_lat] = bbox;
@@ -257,23 +291,25 @@ pub fn calculate_barb_positions_geographic(
     let first_lon = (min_lon / spacing_degrees).floor() * spacing_degrees;
     let first_lat = (min_lat / spacing_degrees).floor() * spacing_degrees;
 
-    // Iterate through global grid positions that fall within this tile
-    // Use inclusive min bounds and exclusive max bounds to prevent
-    // duplicate barbs at tile boundaries (each barb belongs to one tile only)
+    // Iterate through global grid positions that fall within this tile.
+    // Each station belongs to exactly one tile (half-open box, see below).
     let mut lat = first_lat;
     while lat < max_lat + spacing_degrees {
         let mut lon = first_lon;
         while lon < max_lon + spacing_degrees {
-            // Check if this position is within the tile bbox
-            // Inclusive on min side, exclusive on max side to avoid duplicates
-            if lon >= min_lon && lon < max_lon && lat >= min_lat && lat < max_lat {
+            // West edge inclusive, east edge exclusive; NORTH edge inclusive, south
+            // edge exclusive. Pixel rows grow southwards, so the latitude rule has to
+            // be the mirror image of the longitude rule: a station exactly on the
+            // north edge is row 0 of this box, while one exactly on the south edge
+            // would be row `height` (outside) and belongs to the box below.
+            if lon >= min_lon && lon < max_lon && lat > min_lat && lat <= max_lat {
                 // Convert geographic position to pixel position
                 let x = ((lon - min_lon) / lon_range * width as f32) as usize;
                 let y = ((max_lat - lat) / lat_range * height as f32) as usize; // Y is inverted
 
                 // Ensure within bounds
                 if x < width && y < height {
-                    positions.push((x, y));
+                    positions.push((x, y, lat));
                 }
             }
             lon += spacing_degrees;
@@ -301,6 +337,20 @@ pub fn calculate_barb_positions_mercator(
     bbox: [f32; 4],
     spacing_degrees: f32,
 ) -> Vec<(usize, usize)> {
+    barb_stations_mercator(width, height, bbox, spacing_degrees)
+        .into_iter()
+        .map(|(x, y, _lat)| (x, y))
+        .collect()
+}
+
+/// [`calculate_barb_positions_mercator`] with the latitude of each station
+/// (needed for the hemisphere rule: feathers flip south of the equator).
+fn barb_stations_mercator(
+    width: usize,
+    height: usize,
+    bbox: [f32; 4],
+    spacing_degrees: f32,
+) -> Vec<(usize, usize, f32)> {
     let mut positions = Vec::new();
 
     let [min_lon, min_lat, max_lon, max_lat] = bbox;
@@ -321,8 +371,9 @@ pub fn calculate_barb_positions_mercator(
     while lat < max_lat + spacing_degrees {
         let mut lon = first_lon;
         while lon < max_lon + spacing_degrees {
-            // Check if this position is within the tile bbox
-            if lon >= min_lon && lon < max_lon && lat >= min_lat && lat < max_lat {
+            // Same half-open box as the geographic lattice: west and north edges
+            // inclusive, east and south edges exclusive.
+            if lon >= min_lon && lon < max_lon && lat > min_lat && lat <= max_lat {
                 // Convert longitude to pixel X (linear)
                 let x = ((lon - min_lon) / lon_range * width as f32) as usize;
 
@@ -334,7 +385,7 @@ pub fn calculate_barb_positions_mercator(
 
                 // Ensure within bounds
                 if x < width && y < height {
-                    positions.push((x, y));
+                    positions.push((x, y, lat));
                 }
             }
             lon += spacing_degrees;
@@ -395,7 +446,7 @@ pub fn render_wind_barbs(
         let (speed_ms, direction_rad) = uv_to_speed_direction(u, v);
 
         // Get appropriate SVG for this wind speed
-        if let Some(svg_content) = get_barb_svg_content(speed_ms) {
+        if let Some(svg_content) = get_barb_svg_content(speed_ms, config) {
             // Render the SVG barb at this position with rotation
             render_barb_at_position(
                 &mut canvas,
@@ -406,6 +457,8 @@ pub fn render_wind_barbs(
                 svg_content,
                 direction_rad,
                 config,
+                config.color_for_speed(speed_ms),
+                false, // no geography on this path: Northern-Hemisphere glyph
             );
         }
     }
@@ -447,10 +500,10 @@ pub fn render_wind_barbs_aligned(
     let spacing_degrees = degrees_per_pixel * config.spacing as f32;
 
     // Calculate barb positions using global geographic grid
-    let positions = calculate_barb_positions_geographic(width, height, bbox, spacing_degrees);
+    let positions = barb_stations_geographic(width, height, bbox, spacing_degrees);
 
     // Render barb at each position
-    for (x, y) in positions {
+    for (x, y, lat) in positions {
         // Get index in the data grid
         let idx = y * width + x;
         if idx >= u_data.len() || idx >= v_data.len() {
@@ -469,7 +522,7 @@ pub fn render_wind_barbs_aligned(
         let (speed_ms, direction_rad) = uv_to_speed_direction(u, v);
 
         // Get appropriate SVG for this wind speed
-        if let Some(svg_content) = get_barb_svg_content(speed_ms) {
+        if let Some(svg_content) = get_barb_svg_content(speed_ms, config) {
             // Render the SVG barb at this position with rotation
             render_barb_at_position(
                 &mut canvas,
@@ -480,6 +533,9 @@ pub fn render_wind_barbs_aligned(
                 svg_content,
                 direction_rad,
                 config,
+                config.color_for_speed(speed_ms),
+                // WMO: feathers on the low-pressure side, i.e. mirrored south of the equator
+                lat < 0.0,
             );
         }
     }
@@ -534,7 +590,7 @@ pub fn render_wind_barbs_from_speed_direction(
         let direction_rad = met_degrees_to_radians(direction_deg);
 
         // Get appropriate SVG for this wind speed
-        if let Some(svg_content) = get_barb_svg_content(speed_ms) {
+        if let Some(svg_content) = get_barb_svg_content(speed_ms, config) {
             // Render the SVG barb at this position with rotation
             render_barb_at_position(
                 &mut canvas,
@@ -545,6 +601,8 @@ pub fn render_wind_barbs_from_speed_direction(
                 svg_content,
                 direction_rad,
                 config,
+                config.color_for_speed(speed_ms),
+                false, // no geography on this path: Northern-Hemisphere glyph
             );
         }
     }
@@ -581,10 +639,10 @@ pub fn render_wind_barbs_from_speed_direction_aligned(
     let spacing_degrees = degrees_per_pixel * config.spacing as f32;
 
     // Calculate barb positions using global geographic grid
-    let positions = calculate_barb_positions_geographic(width, height, bbox, spacing_degrees);
+    let positions = barb_stations_geographic(width, height, bbox, spacing_degrees);
 
     // Render barb at each position
-    for (x, y) in positions {
+    for (x, y, lat) in positions {
         // Get index in the data grid
         let idx = y * width + x;
         if idx >= speed_data.len() || idx >= direction_data.len() {
@@ -606,7 +664,7 @@ pub fn render_wind_barbs_from_speed_direction_aligned(
         let direction_rad = met_degrees_to_radians(direction_deg);
 
         // Get appropriate SVG for this wind speed
-        if let Some(svg_content) = get_barb_svg_content(speed_ms) {
+        if let Some(svg_content) = get_barb_svg_content(speed_ms, config) {
             // Render the SVG barb at this position with rotation
             render_barb_at_position(
                 &mut canvas,
@@ -617,6 +675,9 @@ pub fn render_wind_barbs_from_speed_direction_aligned(
                 svg_content,
                 direction_rad,
                 config,
+                config.color_for_speed(speed_ms),
+                // WMO: feathers on the low-pressure side, i.e. mirrored south of the equator
+                lat < 0.0,
             );
         }
     }
@@ -656,10 +717,10 @@ pub fn render_wind_barbs_from_speed_direction_mercator(
     let spacing_degrees = degrees_per_pixel * config.spacing as f32;
 
     // Calculate barb positions using Mercator-aware positioning
-    let positions = calculate_barb_positions_mercator(width, height, bbox, spacing_degrees);
+    let positions = barb_stations_mercator(width, height, bbox, spacing_degrees);
 
     // Render barb at each position
-    for (x, y) in positions {
+    for (x, y, lat) in positions {
         // Get index in the data grid
         let idx = y * width + x;
         if idx >= speed_data.len() || idx >= direction_data.len() {
@@ -681,7 +742,7 @@ pub fn render_wind_barbs_from_speed_direction_mercator(
         let direction_rad = met_degrees_to_radians(direction_deg);
 
         // Get appropriate SVG for this wind speed
-        if let Some(svg_content) = get_barb_svg_content(speed_ms) {
+        if let Some(svg_content) = get_barb_svg_content(speed_ms, config) {
             // Render the SVG barb at this position with rotation
             render_barb_at_position(
                 &mut canvas,
@@ -692,6 +753,9 @@ pub fn render_wind_barbs_from_speed_direction_mercator(
                 svg_content,
                 direction_rad,
                 config,
+                config.color_for_speed(speed_ms),
+                // WMO: feathers on the low-pressure side, i.e. mirrored south of the equator
+                lat < 0.0,
             );
         }
     }
@@ -699,7 +763,12 @@ pub fn render_wind_barbs_from_speed_direction_mercator(
     canvas
 }
 
-/// Render a single wind barb SVG at a specific position with rotation
+/// Render a single wind barb SVG at a specific position with rotation.
+///
+/// `mirror` flips the glyph about its staff before rotating it: the asset has the
+/// feathers on the Northern-Hemisphere side (left of the staff looking downwind);
+/// Southern-Hemisphere stations use the mirror image.
+#[allow(clippy::too_many_arguments)]
 fn render_barb_at_position(
     canvas: &mut [u8],
     canvas_width: usize,
@@ -709,6 +778,8 @@ fn render_barb_at_position(
     svg_content: &str,
     direction_rad: f64,
     config: &BarbConfig,
+    color: [u8; 4],
+    mirror: bool,
 ) {
     // Parse and render the SVG
     let opt = usvg::Options::default();
@@ -739,11 +810,24 @@ fn render_barb_at_position(
     // Center of SVG (in SVG coordinates)
     let svg_center = svg_width / 2.0;
 
-    // Convert direction from radians to degrees
-    // SVG barbs point upward (North) by default
-    // direction_rad is in math convention (0=East, π/2=North, π=West, 3π/2=South)
-    // Adjust by -90 degrees since SVG points up but our 0 is East
-    let angle_deg = ((direction_rad - PI / 2.0) * 180.0 / PI) as f32;
+    // Rotation of the glyph (convention verified end to end for WX-007):
+    //
+    // * The SVG glyph has the station at its centre and the staff going UP
+    //   (north), with the feathers at the far (upper) end on the right-hand side.
+    // * `direction_rad` is the math angle (0 = east, counter-clockwise) of the
+    //   direction the wind comes FROM - what both `uv_to_speed_direction` and
+    //   `met_degrees_to_radians` return. The callers in
+    //   `services/wms-api/src/rendering/wind.rs` pass raw u/v (m/s, u eastward,
+    //   v northward) or speed + meteorological degrees to the `render_wind_barbs*`
+    //   functions, which do that conversion themselves.
+    // * The staff must point INTO the wind, i.e. towards the meteorological FROM
+    //   bearing `90° - direction` (0 = N, clockwise).
+    // * tiny-skia's `post_rotate(+a)` turns CLOCKWISE on screen (y axis down).
+    //
+    // So the up-pointing glyph is turned clockwise by the meteorological FROM
+    // bearing: a westerly (u > 0, v = 0; direction = π) is rotated by 270°, its
+    // staff points west and the feathers sit at the western (upwind) end.
+    let angle_deg = (90.0 - direction_rad.to_degrees()).rem_euclid(360.0) as f32;
 
     // Build transform to:
     // 1. Move SVG center to origin
@@ -759,6 +843,7 @@ fn render_barb_at_position(
 
     let transform = tiny_skia::Transform::identity()
         .post_translate(-svg_center, -svg_center) // Move SVG center to origin
+        .post_scale(if mirror { -1.0 } else { 1.0 }, 1.0) // SH: feathers on the other side
         .post_rotate(angle_deg) // Rotate around origin
         .post_translate(svg_center, svg_center) // Move back
         .post_scale(scale, scale) // Scale down
@@ -776,10 +861,17 @@ fn render_barb_at_position(
         x,
         y,
         size as usize,
+        color,
     );
 }
 
-/// Composite a rendered barb pixmap onto the main canvas
+/// Composite a rendered barb glyph onto the main canvas in `color`.
+///
+/// The glyph pixmap is used as a COVERAGE MASK (its alpha channel): the assets are
+/// single-colour drawings, and tiny-skia's colour channels are premultiplied, so
+/// reading them as straight colour (as this function used to) darkened every
+/// anti-aliased edge. The canvas is straight (non-premultiplied) RGBA.
+#[allow(clippy::too_many_arguments)]
 fn composite_barb_onto_canvas(
     canvas: &mut [u8],
     canvas_width: usize,
@@ -788,74 +880,64 @@ fn composite_barb_onto_canvas(
     center_x: usize,
     center_y: usize,
     size: usize,
+    color: [u8; 4],
 ) {
-    let half_size = size / 2;
+    let half_size = (size / 2) as isize;
 
-    // Calculate bounds
-    let start_x = center_x.saturating_sub(half_size);
-    let start_y = center_y.saturating_sub(half_size);
+    // Top-left corner of the icon on the canvas. It is NEGATIVE when the station is
+    // closer to the left/top edge than half the icon: the icon is then clipped, not
+    // moved (a saturating subtraction here used to pile such barbs up at x/y = 0).
+    let start_x = center_x as isize - half_size;
+    let start_y = center_y as isize - half_size;
 
     // Use actual pixmap dimensions for correct indexing
     let pixmap_width = pixmap.width() as usize;
     let pixmap_height = pixmap.height() as usize;
+    let src_data = pixmap.data();
 
     // Composite each pixel
     for py in 0..pixmap_height.min(size) {
         for px in 0..pixmap_width.min(size) {
-            let canvas_x = start_x + px;
-            let canvas_y = start_y + py;
+            let canvas_x = start_x + px as isize;
+            let canvas_y = start_y + py as isize;
 
-            // Check bounds
-            if canvas_x >= canvas_width || canvas_y >= canvas_height {
+            // Clip against all four canvas edges
+            if canvas_x < 0
+                || canvas_y < 0
+                || canvas_x >= canvas_width as isize
+                || canvas_y >= canvas_height as isize
+            {
                 continue;
             }
+            let (canvas_x, canvas_y) = (canvas_x as usize, canvas_y as usize);
 
-            // Get pixel from source pixmap (RGBA premultiplied)
-            // Use pixmap_width for correct row stride
+            // Coverage of this pixel by the glyph
             let src_idx = (py * pixmap_width + px) * 4;
-            let src_data = pixmap.data();
             if src_idx + 3 >= src_data.len() {
                 continue;
             }
-
-            let src_r = src_data[src_idx];
-            let src_g = src_data[src_idx + 1];
-            let src_b = src_data[src_idx + 2];
-            let src_a = src_data[src_idx + 3];
-
-            // Skip fully transparent pixels
-            if src_a == 0 {
+            let coverage = src_data[src_idx + 3];
+            if coverage == 0 {
                 continue;
             }
 
-            // Get destination pixel
-            let dst_idx = (canvas_y * canvas_width + canvas_x) * 4;
-
-            // Alpha blending (source-over compositing)
-            let dst_r = canvas[dst_idx];
-            let dst_g = canvas[dst_idx + 1];
-            let dst_b = canvas[dst_idx + 2];
-            let dst_a = canvas[dst_idx + 3];
-
-            let src_a_f = src_a as f32 / 255.0;
-            let dst_a_f = dst_a as f32 / 255.0;
-
-            // Premultiply alpha for proper blending
-            let out_a = src_a_f + dst_a_f * (1.0 - src_a_f);
-
-            if out_a > 0.0 {
-                let out_r = ((src_r as f32 * src_a_f + dst_r as f32 * dst_a_f * (1.0 - src_a_f))
-                    / out_a) as u8;
-                let out_g = ((src_g as f32 * src_a_f + dst_g as f32 * dst_a_f * (1.0 - src_a_f))
-                    / out_a) as u8;
-                let out_b = ((src_b as f32 * src_a_f + dst_b as f32 * dst_a_f * (1.0 - src_a_f))
-                    / out_a) as u8;
-
-                canvas[dst_idx] = out_r;
-                canvas[dst_idx + 1] = out_g;
-                canvas[dst_idx + 2] = out_b;
-                canvas[dst_idx + 3] = (out_a * 255.0) as u8;
+            // Straight-alpha source: the barb colour at (coverage x colour alpha)
+            let src_a = (coverage as f32 / 255.0) * (color[3] as f32 / 255.0);
+            if src_a <= 0.0 {
+                continue;
             }
+
+            // Source-over onto the straight-alpha canvas
+            let dst_idx = (canvas_y * canvas_width + canvas_x) * 4;
+            let dst_a = canvas[dst_idx + 3] as f32 / 255.0;
+            let out_a = src_a + dst_a * (1.0 - src_a);
+            for c in 0..3 {
+                let blended = (color[c] as f32 * src_a
+                    + canvas[dst_idx + c] as f32 * dst_a * (1.0 - src_a))
+                    / out_a;
+                canvas[dst_idx + c] = blended.round().clamp(0.0, 255.0) as u8;
+            }
+            canvas[dst_idx + 3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
         }
     }
 }
@@ -890,12 +972,26 @@ mod tests {
 
     #[test]
     fn test_select_barb_svg() {
-        assert_eq!(select_barb_svg(0.0), "0");
-        assert_eq!(select_barb_svg(1.5), "2");
-        assert_eq!(select_barb_svg(3.0), "5");
-        assert_eq!(select_barb_svg(6.0), "10");
-        assert_eq!(select_barb_svg(26.0), "50");
-        assert_eq!(select_barb_svg(100.0), "190");
+        // nearest 5 kt, 1 kt = 0.514444 m/s
+        let sel = |kt: f64| select_barb_svg(kt / KNOTS_PER_MS, 2.5);
+        assert_eq!(sel(0.0), "0");
+        assert_eq!(sel(2.4), "0");
+        assert_eq!(sel(2.6), "5");
+        assert_eq!(sel(4.0), "5");
+        assert_eq!(sel(7.4), "5");
+        assert_eq!(sel(7.6), "10");
+        assert_eq!(sel(14.5), "15");
+        assert_eq!(sel(33.0), "35");
+        assert_eq!(sel(34.0), "35");
+        assert_eq!(sel(48.0), "50");
+        assert_eq!(sel(63.0), "65");
+        assert_eq!(sel(117.0), "115");
+        assert_eq!(sel(188.0), "190");
+        assert_eq!(sel(400.0), "190");
+        assert_eq!(select_barb_svg(f64::NAN, 2.5), "0");
+        // 10 m/s is 19.4 kt -> 20 kt barb, 26 m/s = 50.5 kt -> 50 kt
+        assert_eq!(select_barb_svg(10.0, 2.5), "20");
+        assert_eq!(select_barb_svg(26.0, 2.5), "50");
     }
 
     #[test]
@@ -1214,16 +1310,15 @@ mod tests {
     }
 
     #[test]
-    fn test_select_barb_svg_boundary_conditions() {
-        // Test at exact boundaries based on SPEED_RANGES_MS
-        // Boundaries: 0-1, 1-2.5, 2.5-5, 5-7.5, etc.
-        assert_eq!(select_barb_svg(0.0), "0");
-        assert_eq!(select_barb_svg(0.99), "0");
-        assert_eq!(select_barb_svg(1.0), "2"); // >= 1.0 is "2"
-        assert_eq!(select_barb_svg(2.49), "2");
-        assert_eq!(select_barb_svg(2.5), "5"); // >= 2.5 is "5"
-        assert_eq!(select_barb_svg(4.99), "5");
-        assert_eq!(select_barb_svg(5.0), "10"); // >= 5.0 is "10"
+    fn test_select_barb_svg_calm_threshold() {
+        // The style's calm threshold (knots) decides between circle and staff.
+        let sel = |kt: f64, calm: f64| select_barb_svg(kt / KNOTS_PER_MS, calm);
+        assert_eq!(sel(0.5, 1.0), "0");
+        assert_eq!(sel(1.5, 1.0), "2"); // bare staff: not calm, rounds to 0 kt
+        assert_eq!(sel(1.5, 2.5), "0");
+        assert_eq!(sel(2.6, 2.5), "5");
+        assert_eq!(sel(4.0, 5.0), "0"); // a wider calm band wins over rounding
+        assert_eq!(sel(0.0, 0.0), "0");
     }
 
     #[test]
@@ -1258,8 +1353,9 @@ mod tests {
     #[test]
     fn test_get_barb_svg_content_returns_some() {
         // Valid speeds should return Some SVG content
-        assert!(get_barb_svg_content(0.0).is_some());
-        assert!(get_barb_svg_content(10.0).is_some());
-        assert!(get_barb_svg_content(50.0).is_some());
+        let config = BarbConfig::default();
+        assert!(get_barb_svg_content(0.0, &config).is_some());
+        assert!(get_barb_svg_content(10.0, &config).is_some());
+        assert!(get_barb_svg_content(50.0, &config).is_some());
     }
 }

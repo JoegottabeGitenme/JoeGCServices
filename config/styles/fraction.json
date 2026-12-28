@@ -1,0 +1,94 @@
+{
+  "version": "1.0",
+  "metadata": {
+    "name": "Fraction Styles",
+    "description": "Fields stored as a 0-1 fraction (snow cover fraction). A linear transform (scale 100) converts to percent before colour mapping."
+  },
+  "styles": {
+    "gradient": {
+      "default": true,
+      "name": "Fraction (percent)",
+      "description": "A 0-1 fraction drawn as 0-100 %",
+      "type": "gradient",
+      "units": "%",
+      "range": {
+        "min": 0,
+        "max": 100
+      },
+      "stops": [
+        {
+          "value": 0,
+          "color": "#8B4513",
+          "label": "0%"
+        },
+        {
+          "value": 10,
+          "color": "#A0522D",
+          "label": "10%"
+        },
+        {
+          "value": 20,
+          "color": "#CD853F",
+          "label": "20%"
+        },
+        {
+          "value": 30,
+          "color": "#DEB887",
+          "label": "30%"
+        },
+        {
+          "value": 40,
+          "color": "#F5DEB3",
+          "label": "40%"
+        },
+        {
+          "value": 50,
+          "color": "#FFFFF0",
+          "label": "50%"
+        },
+        {
+          "value": 60,
+          "color": "#E0FFFF",
+          "label": "60%"
+        },
+        {
+          "value": 70,
+          "color": "#B0E0E6",
+          "label": "70%"
+        },
+        {
+          "value": 80,
+          "color": "#87CEEB",
+          "label": "80%"
+        },
+        {
+          "value": 90,
+          "color": "#4682B4",
+          "label": "90%"
+        },
+        {
+          "value": 100,
+          "color": "#0000CD",
+          "label": "100%"
+        }
+      ],
+      "interpolation": "linear",
+      "out_of_range": "clamp",
+      "legend": {
+        "title": "Fraction (%)",
+        "labels": [
+          "0%",
+          "25%",
+          "50%",
+          "75%",
+          "100%"
+        ]
+      },
+      "transform": {
+        "type": "linear",
+        "scale": 100.0,
+        "offset": 0.0
+      }
+    }
+  }
+}
