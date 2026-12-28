@@ -7,6 +7,7 @@
 //! For projected grids, we use the proper projection math (geo_to_grid) to
 //! correctly transform coordinates, matching the approach used in WMS rendering.
 
+use crate::temporal_interpolation::{circular_mean_deg, interpolation_class, InterpolationClass};
 use grid_processor::{level_index, BoundingBox, GridRegion, ProjectionType};
 use projection::{LambertConformal, Mercator, PolarStereographic};
 
@@ -32,10 +33,53 @@ fn pyramid_scale(data_size: usize, native_size: usize) -> f64 {
 ///
 /// # Returns
 /// A new GridRegion with data properly reprojected to WGS84
+///
+/// Values between cells are blended bilinearly, which is only right for scalar quantities. Use
+/// [`resample_to_geographic_for_parameter`] whenever the parameter name is known, so that
+/// directions and category codes are not averaged.
 pub fn resample_to_geographic(
     region: &GridRegion,
     projection: ProjectionType,
     model: &str,
+    output_resolution: Option<(f64, f64)>,
+) -> GridRegion {
+    resample_with_class(
+        region,
+        projection,
+        model,
+        InterpolationClass::Linear,
+        output_resolution,
+    )
+}
+
+/// [`resample_to_geographic`] with the interpolation between cells chosen by what the parameter
+/// is ([`interpolation_class`]):
+///
+/// - directions in degrees (`WDIR`, `WVDIR`, `DIRPW`, ...) are interpolated as unit vectors, so a
+///   point between a 350-degree cell and a 010-degree cell reads ~000, not 180;
+/// - category codes and flags (`PRECIP_FLAG`, `CRAIN`, ...) take the nearest cell;
+/// - everything else is bilinear.
+pub fn resample_to_geographic_for_parameter(
+    region: &GridRegion,
+    projection: ProjectionType,
+    model: &str,
+    parameter: &str,
+    output_resolution: Option<(f64, f64)>,
+) -> GridRegion {
+    resample_with_class(
+        region,
+        projection,
+        model,
+        interpolation_class(parameter),
+        output_resolution,
+    )
+}
+
+fn resample_with_class(
+    region: &GridRegion,
+    projection: ProjectionType,
+    model: &str,
+    class: InterpolationClass,
     output_resolution: Option<(f64, f64)>,
 ) -> GridRegion {
     // If geographic projection, no reprojection needed
@@ -67,6 +111,7 @@ pub fn resample_to_geographic(
             output_height,
             &region.bbox,
             model,
+            class,
         ),
         ProjectionType::PolarStereographic => resample_polar_stereo_to_geographic(
             &region.data,
@@ -76,6 +121,7 @@ pub fn resample_to_geographic(
             output_height,
             &region.bbox,
             model,
+            class,
         ),
         ProjectionType::Mercator => resample_mercator_to_geographic(
             &region.data,
@@ -85,6 +131,7 @@ pub fn resample_to_geographic(
             output_height,
             &region.bbox,
             model,
+            class,
         ),
         // Geographic and Geostationary don't need reprojection here
         // (GOES data is pre-projected to geographic in our Zarr storage)
@@ -100,6 +147,7 @@ pub fn resample_to_geographic(
 ///
 /// Lambert grids (HRRR, NDFD, NBM-CONUS) use RowOrigin::South, meaning
 /// row 0 is at the southern edge of the grid.
+#[allow(clippy::too_many_arguments)]
 fn resample_lambert_to_geographic(
     data: &[f32],
     data_width: usize,
@@ -108,6 +156,7 @@ fn resample_lambert_to_geographic(
     output_height: usize,
     bbox: &BoundingBox,
     model: &str,
+    class: InterpolationClass,
 ) -> GridRegion {
     let mut output = vec![f32::NAN; output_width * output_height];
 
@@ -151,7 +200,7 @@ fn resample_lambert_to_geographic(
             }
 
             // Bilinear interpolation
-            let value = bilinear_interpolate(data, data_width, data_height, grid_i, grid_j);
+            let value = interpolate_cell(data, data_width, data_height, grid_i, grid_j, class);
             output[out_y * output_width + out_x] = value;
         }
     }
@@ -171,6 +220,7 @@ fn resample_lambert_to_geographic(
 /// geographic coordinates to Polar Stereographic grid indices.
 ///
 /// Polar Stereographic grids (NBM-Alaska) use RowOrigin::South.
+#[allow(clippy::too_many_arguments)]
 fn resample_polar_stereo_to_geographic(
     data: &[f32],
     data_width: usize,
@@ -179,6 +229,7 @@ fn resample_polar_stereo_to_geographic(
     output_height: usize,
     bbox: &BoundingBox,
     model: &str,
+    class: InterpolationClass,
 ) -> GridRegion {
     let mut output = vec![f32::NAN; output_width * output_height];
 
@@ -215,7 +266,7 @@ fn resample_polar_stereo_to_geographic(
                 continue;
             }
 
-            let value = bilinear_interpolate(data, data_width, data_height, grid_i, grid_j);
+            let value = interpolate_cell(data, data_width, data_height, grid_i, grid_j, class);
             output[out_y * output_width + out_x] = value;
         }
     }
@@ -235,6 +286,7 @@ fn resample_polar_stereo_to_geographic(
 /// geographic coordinates to Mercator grid indices.
 ///
 /// Mercator grids (NBM-Hawaii, NBM-PuertoRico, NBM-Guam) use RowOrigin::South.
+#[allow(clippy::too_many_arguments)]
 fn resample_mercator_to_geographic(
     data: &[f32],
     data_width: usize,
@@ -243,6 +295,7 @@ fn resample_mercator_to_geographic(
     output_height: usize,
     bbox: &BoundingBox,
     model: &str,
+    class: InterpolationClass,
 ) -> GridRegion {
     let mut output = vec![f32::NAN; output_width * output_height];
 
@@ -281,7 +334,7 @@ fn resample_mercator_to_geographic(
                 continue;
             }
 
-            let value = bilinear_interpolate(data, data_width, data_height, grid_i, grid_j);
+            let value = interpolate_cell(data, data_width, data_height, grid_i, grid_j, class);
             output[out_y * output_width + out_x] = value;
         }
     }
@@ -479,6 +532,59 @@ pub fn extract_dateline_region(region: &GridRegion, request_bbox: &BoundingBox) 
     )
 }
 
+/// Value at continuous grid coordinates, combined from the four surrounding cells the way the
+/// parameter's class allows.
+fn interpolate_cell(
+    data: &[f32],
+    width: usize,
+    height: usize,
+    grid_x: f64,
+    grid_y: f64,
+    class: InterpolationClass,
+) -> f32 {
+    match class {
+        // A period quantity (accumulation, period max) is an ordinary field in space.
+        InterpolationClass::Linear | InterpolationClass::Period => {
+            bilinear_interpolate(data, width, height, grid_x, grid_y)
+        }
+        InterpolationClass::Categorical => nearest_cell(data, width, height, grid_x, grid_y),
+        InterpolationClass::Circular => {
+            let i1 = grid_x.floor() as usize;
+            let j1 = grid_y.floor() as usize;
+            let i2 = (i1 + 1).min(width - 1);
+            let j2 = (j1 + 1).min(height - 1);
+            let di = grid_x - i1 as f64;
+            let dj = grid_y - j1 as f64;
+            let at = |i: usize, j: usize| data.get(j * width + i).copied().unwrap_or(f32::NAN);
+            // Same weights as the bilinear blend, applied to unit vectors. Any NaN corner gives
+            // NaN, as in `bilinear_interpolate`.
+            let corners = [
+                (at(i1, j1), (1.0 - di) * (1.0 - dj)),
+                (at(i2, j1), di * (1.0 - dj)),
+                (at(i1, j2), (1.0 - di) * dj),
+                (at(i2, j2), di * dj),
+            ];
+            if corners.iter().any(|(v, _)| v.is_nan()) {
+                return f32::NAN;
+            }
+            let mean = circular_mean_deg(&corners);
+            if mean.is_nan() {
+                // the vectors cancel (opposite directions): no mean exists, take a real cell
+                nearest_cell(data, width, height, grid_x, grid_y)
+            } else {
+                mean
+            }
+        }
+    }
+}
+
+/// The value of the cell whose centre is nearest to the continuous grid coordinates.
+fn nearest_cell(data: &[f32], width: usize, height: usize, grid_x: f64, grid_y: f64) -> f32 {
+    let i = (grid_x.round().max(0.0) as usize).min(width.saturating_sub(1));
+    let j = (grid_y.round().max(0.0) as usize).min(height.saturating_sub(1));
+    data.get(j * width + i).copied().unwrap_or(f32::NAN)
+}
+
 /// Bilinear interpolation at continuous grid coordinates.
 fn bilinear_interpolate(
     data: &[f32],
@@ -631,6 +737,89 @@ mod tests {
         assert_eq!(pyramid_scale(529, 1059), 2.0);
         assert_eq!(pyramid_scale(264, 1059), 4.0);
         assert_eq!(level_index(1234.567, pyramid_scale(1799, 1799)), 1234.567);
+    }
+
+    /// WX-092: a direction is interpolated as a vector. Between a 350-degree cell and a
+    /// 010-degree cell the wind is northerly; the bilinear blend of the numbers says 180.
+    #[test]
+    fn direction_between_350_and_010_cells_is_north_not_south() {
+        use InterpolationClass::*;
+        // columns alternate 350 and 10 degrees
+        let data = vec![350.0, 10.0, 350.0, 10.0];
+        assert_eq!(interpolate_cell(&data, 2, 2, 0.5, 0.5, Linear), 180.0);
+        let v = interpolate_cell(&data, 2, 2, 0.5, 0.5, Circular);
+        assert!((0.0..360.0).contains(&v) && v.min(360.0 - v) < 0.01, "{v}");
+        // a quarter of the way from 350 towards 010 is ~355
+        let v = interpolate_cell(&data, 2, 2, 0.25, 0.0, Circular);
+        assert!((v - 355.0).abs() < 0.2, "{v}");
+        // at a cell centre the cell's own value
+        let v = interpolate_cell(&data, 2, 2, 0.0, 0.0, Circular);
+        assert!((v - 350.0).abs() < 0.01, "{v}");
+        // away from north it agrees with the plain blend
+        let data = vec![90.0, 110.0, 100.0, 120.0];
+        let v = interpolate_cell(&data, 2, 2, 0.5, 0.5, Circular);
+        assert!((v - 105.0).abs() < 0.1, "{v}");
+        // NaN corner -> NaN, like the bilinear path; opposite directions -> a real cell's value
+        assert!(
+            interpolate_cell(&[350.0, f32::NAN, 350.0, 10.0], 2, 2, 0.5, 0.5, Circular).is_nan()
+        );
+        let v = interpolate_cell(&[90.0, 270.0, 90.0, 270.0], 2, 2, 0.5, 0.5, Circular);
+        assert!(v == 90.0 || v == 270.0, "{v}");
+    }
+
+    /// Category codes take the nearest cell; a period quantity is an ordinary field in space.
+    #[test]
+    fn category_codes_take_the_nearest_cell_in_space() {
+        use InterpolationClass::*;
+        let data = vec![1.0, 7.0, 1.0, 7.0];
+        assert_eq!(interpolate_cell(&data, 2, 2, 0.2, 0.5, Categorical), 1.0);
+        assert_eq!(interpolate_cell(&data, 2, 2, 0.8, 0.5, Categorical), 7.0);
+        assert_eq!(interpolate_cell(&data, 2, 2, 0.5, 0.5, Period), 4.0);
+    }
+
+    /// The same through the public entry point: an HRRR-shaped Lambert grid of WDIR whose columns
+    /// alternate 350 and 010 degrees. Every reprojected pixel must be within 10 degrees of north
+    /// with the parameter-aware call; the nameless bilinear call produces southerlies.
+    #[test]
+    fn reprojected_wind_direction_never_points_south_between_northerly_cells() {
+        let (nx, ny) = (1799usize, 1059usize);
+        let bbox = BoundingBox::new(-134.09548, 21.138123, -60.917193, 47.842195);
+        let data: Vec<f32> = (0..ny)
+            .flat_map(|_| (0..nx).map(|col| if col % 2 == 0 { 350.0 } else { 10.0 }))
+            .collect();
+        let region = GridRegion::new(
+            data,
+            nx,
+            ny,
+            bbox,
+            (bbox.width() / nx as f64, bbox.height() / ny as f64),
+        );
+        let off_north = |v: f32| v.min(360.0 - v);
+
+        let aware = resample_to_geographic_for_parameter(
+            &region,
+            ProjectionType::LambertConformal,
+            "hrrr",
+            "WDIR",
+            None,
+        );
+        let valid: Vec<f32> = aware.data.iter().copied().filter(|v| !v.is_nan()).collect();
+        assert!(valid.len() * 2 > aware.data.len());
+        let worst = valid.iter().copied().map(off_north).fold(0.0f32, f32::max);
+        assert!(worst <= 10.01, "worst direction is {worst} deg off north");
+
+        let blind = resample_to_geographic(&region, ProjectionType::LambertConformal, "hrrr", None);
+        let worst_blind = blind
+            .data
+            .iter()
+            .copied()
+            .filter(|v| !v.is_nan())
+            .map(off_north)
+            .fold(0.0f32, f32::max);
+        assert!(
+            worst_blind > 90.0,
+            "the scalar blend is expected to be wrong here"
+        );
     }
 
     #[test]

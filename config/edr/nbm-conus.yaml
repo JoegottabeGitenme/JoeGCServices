@@ -54,11 +54,18 @@ collections:
         valid_range: { min: 0, max: 2 }  # meters
       - name: FZRA06
         levels: [surface]
-        valid_range: { min: 0, max: 0.5 }  # meters
-      - name: PSNOW06
+        valid_range: { min: 0, max: 200 }  # kg/m^2 (mm of flat ice, FICEAC)
+      # Probability of precipitation type at the valid time (instantaneous), percent
+      - name: PTYPE_SNOW
         levels: [surface]
         valid_range: { min: 0, max: 100 }  # percent
-      - name: PFZRA06
+      - name: PTYPE_FZRA
+        levels: [surface]
+        valid_range: { min: 0, max: 100 }  # percent
+      - name: PTYPE_RAIN
+        levels: [surface]
+        valid_range: { min: 0, max: 100 }  # percent
+      - name: PTYPE_ICEP
         levels: [surface]
         valid_range: { min: 0, max: 100 }  # percent
       - name: SNOLEV
@@ -156,21 +163,21 @@ collections:
     title: "NBM CONUS - Cloud"
     description: "Cloud parameters including ceiling, cloud base height, and total cloud cover"
     level_filter:
-      # Mixed levels - ceiling is cloud base, TCDC is entire atmosphere
+      # Mixed levels - CEIL is at "cloud ceiling", HCB at "cloud base", TCDC at "surface"
       level_type: mixed
     parameters:
       - name: CEIL
-        levels: [cloud_base]
+        levels: ["cloud ceiling"]  # GRIB2 level type 215; "cloud base" is HCB
         valid_range: { min: 0, max: 20000 }  # meters
       - name: HCB
         levels: [cloud_base]
         valid_range: { min: 0, max: 20000 }  # meters
       - name: TCDC
-        levels: [entire_atmosphere]
+        levels: [surface]  # NBM publishes total cloud cover at the surface level
         valid_range: { min: 0, max: 100 }  # percent
       - name: LLWS
-        levels: [0-2000_ft]
-        valid_range: { min: 0, max: 50 }  # knots
+        levels: ["surface - 610 m above ground"]  # the stored level name (a layer)
+        valid_range: { min: 0, max: 100 }  # m/s
     run_mode: instances
 
 settings:

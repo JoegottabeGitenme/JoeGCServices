@@ -10,6 +10,7 @@ use axum::{routing::get, Extension, Router};
 use clap::Parser;
 use metrics_exporter_prometheus::PrometheusBuilder;
 use tower_http::{
+    catch_panic::CatchPanicLayer,
     compression::CompressionLayer,
     cors::{Any, CorsLayer},
     trace::TraceLayer,
@@ -314,6 +315,13 @@ async fn run_server(args: Args) {
             "/edr/catalog-check",
             get(handlers::catalog_check::catalog_check_handler),
         )
+        // Every error is a JSON exception with `code` and `description`: extractor rejections
+        // (text/plain), unknown routes and wrong methods (empty) included (WX-081) ...
+        .layer(axum::middleware::map_response(
+            edr_api::error_json::json_errors,
+        ))
+        // ... and a handler that panics is a JSON 500, not a dropped connection (WX-082).
+        .layer(CatchPanicLayer::custom(edr_api::error_json::panic_response))
         // Middleware
         .layer(Extension(state))
         .layer(Extension(prometheus_handle))
@@ -324,27 +332,12 @@ async fn run_server(args: Args) {
                 .allow_origin(Any)
                 .allow_methods(Any)
                 .allow_headers(Any)
-                .expose_headers([
-                    // Standard headers
-                    HeaderName::from_static("cache-control"),
-                    HeaderName::from_static("content-type"),
-                    HeaderName::from_static("etag"),
-                    HeaderName::from_static("x-cache"),
-                    // The seconds a CDN has held the answer. (Not the time it sat in the
-                    // browser's own cache, so clients age data from the body's timestamps.)
-                    HeaderName::from_static("age"),
-                    // Custom EDR PNG headers for frontend consumption
-                    HeaderName::from_static("x-edr-parameter"),
-                    HeaderName::from_static("x-edr-units"),
-                    HeaderName::from_static("x-edr-min"),
-                    HeaderName::from_static("x-edr-max"),
-                    HeaderName::from_static("x-edr-encoding"),
-                    HeaderName::from_static("x-edr-bbox"),
-                    HeaderName::from_static("x-edr-width"),
-                    HeaderName::from_static("x-edr-height"),
-                    HeaderName::from_static("x-edr-valid-time"),
-                    HeaderName::from_static("x-edr-reference-time"),
-                ]),
+                .expose_headers(
+                    handlers::CORS_EXPOSED_HEADERS
+                        .iter()
+                        .map(|name| HeaderName::from_static(name))
+                        .collect::<Vec<_>>(),
+                ),
         );
 
     // Parse listen address

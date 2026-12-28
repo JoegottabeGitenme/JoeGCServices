@@ -136,6 +136,36 @@ paths:
       description: |
         Sample data at a single point location.
 
+        **Which model run answers (forecast collections).**
+        - A run named by the request is the only run read: the `/instances/{run}/` path or the
+          `run` parameter (the same thing). `run` with `forecast-hour` returns exactly those
+          hours of the run, as a time series when there are several (`datetime` is ignored);
+          `run` alone returns every hour the run holds; `run` with `datetime` selects among the
+          run's own times.
+        - A time series (`datetime` interval or list) that names no run is STITCHED by default:
+          each valid time is read from the newest run that holds it. The series so reaches back
+          over hours older than the newest run and forward beyond the short cycles; where it
+          passes from one run to another there is a seam (for run-total accumulations, a jump).
+        - `single-run=true` asks for the series from ONE run instead: the newest run that
+          covers the request, i.e. the newest run whose last valid
+          time reaches the end of the request (the end clipped to the latest time the
+          collection holds) and which has a time inside it. If none reaches the end, the run
+          reaching furthest. A run holds nothing before its own reference time: instants of an
+          interval outside the chosen run are absent (null when `step` generates them), those
+          of a list are null.
+        - A single instant with no run named is read from the newest run holding it.
+
+        **The response always says which run(s) answered** (forecast collections): the
+        `X-EDR-Reference-Time` response header is the run's reference time, or the word
+        `stitched` for a stitched series; the body (CoverageJSON and GeoJSON) has the same
+        value as a top-level `referenceTime` member, and `referenceTimes` lists every run the
+        answer draws on, oldest first (one entry for a single run).
+        (`stitch-runs`, which used to select stitching, is no longer a parameter: stitching is
+        the default and `stitch-runs=true` is ignored.)
+        On the single-instant queries (`/area`, `/cube`, `/radius`, `/trajectory`, `/corridor`,
+        `/locations/{id}`) `run` names the run like the instance path and a single
+        `forecast-hour` is the instant `run + hour`; several forecast hours are a 400 there.
+
         **`nws-alerts`**: the NWS alerts in force at the point, worst first (CAP severity, then
         warning / watch / advisory / statement, then urgency, certainty and the newest
         `effective`), as a compact
@@ -182,6 +212,9 @@ paths:
         `severity` or `event`, and a `datetime` interval that ends before it starts are all 400
         (as is an alert id that is not UTF-8 once unescaped, on `/items/{featureId}`).
       parameters:
+        - $ref: '#/components/parameters/run'
+        - $ref: '#/components/parameters/forecast-hour'
+        - $ref: '#/components/parameters/single-run'
         - $ref: '#/components/parameters/collectionId'
         - $ref: '#/components/parameters/coords'
         - $ref: '#/components/parameters/z'
@@ -442,10 +475,27 @@ paths:
     get:
       operationId: getCorridor
       summary: Corridor query
-      description: Sample data within a buffered path
+      description: |
+        Sample data along a path and along the two edges of a corridor of `corridor-width`
+        around it: the response is a CoverageCollection of three trajectories (left edge,
+        centre line, right edge).
+
+        **The corridor is not sampled vertically.** `corridor-height` (any non-negative
+        number) and `height-units` are accepted and do not change the answer: every value is
+        read at ONE level per waypoint: the waypoint's own Z for a LINESTRINGZ / ZM, otherwise
+        the `z` parameter, otherwise the level the collection holds the parameter at. The
+        response names the level(s) it holds: the `X-EDR-Corridor-Level` header (the distinct
+        level names, comma separated) and a top-level `corridorVertical` member of the body:
+        `{"sampled": false, "requestedHeight": 500, "heightUnits": "m",
+        "levels": {"TMP": ["850 mb"]}, "note": "..."}` (`levels`: per parameter, the distinct
+        levels in waypoint order; `default` when the request named none). The collection
+        metadata says the same: `data_queries.corridor.link.variables.vertical_sampling` is
+        `false`.
       parameters:
         - $ref: '#/components/parameters/collectionId'
         - $ref: '#/components/parameters/coords'
+        - $ref: '#/components/parameters/corridor-height'
+        - $ref: '#/components/parameters/height-units'
         - name: corridor-width
           in: query
           required: true
@@ -821,6 +871,379 @@ paths:
         '404':
           description: Instance not found
 
+  /collections/{collectionId}/instances/{instanceId}/position:
+    get:
+      operationId: getInstancePosition
+      summary: Position query on one instance
+      description: |
+        The `position` query of the collection, answered from the single instance (model run)
+        `instanceId` instead of the newest data: same parameters and response as
+        `/collections/{collectionId}/position`. A `datetime` the instance does not hold is not
+        answered from another run.
+      parameters:
+        - $ref: '#/components/parameters/collectionId'
+        - $ref: '#/components/parameters/instanceId'
+        - $ref: '#/components/parameters/coords'
+        - $ref: '#/components/parameters/z'
+        - $ref: '#/components/parameters/datetime'
+        - $ref: '#/components/parameters/parameter-name'
+        - $ref: '#/components/parameters/crs'
+        - $ref: '#/components/parameters/f'
+      responses:
+        '200':
+          description: Data at the specified position
+          content:
+            application/prs.coverage+json:
+              schema:
+                $ref: '#/components/schemas/CoverageJSON'
+            application/geo+json:
+              schema:
+                $ref: '#/components/schemas/GeoJSON'
+        '400':
+          description: Invalid request parameters
+        '404':
+          description: Collection not found
+        '406':
+          description: |
+            `nws-alerts`: no `f` was given and the `Accept` header excludes both
+            `application/geo+json` and `application/json`. JSON exception body.
+        '503':
+          description: |
+            `nws-alerts` only: the query did not finish within the server's time limit
+            (`NWS_ALERTS_QUERY_TIMEOUT_MS`, default 10 s, time spent waiting for a lock included)
+            and was cancelled. JSON exception body (`status: 503`) and `Retry-After: 5`. The
+            database may only have been busy: try again shortly; a large area that keeps failing
+            needs to be smaller or simpler.
+
+  /collections/{collectionId}/instances/{instanceId}/area:
+    get:
+      operationId: getInstanceArea
+      summary: Area query on one instance
+      description: |
+        The `area` query of the collection, answered from the single instance (model run)
+        `instanceId` instead of the newest data: same parameters and response as
+        `/collections/{collectionId}/area`. A `datetime` the instance does not hold is not
+        answered from another run.
+      parameters:
+        - $ref: '#/components/parameters/collectionId'
+        - $ref: '#/components/parameters/instanceId'
+        - $ref: '#/components/parameters/coords'
+        - $ref: '#/components/parameters/z'
+        - $ref: '#/components/parameters/datetime'
+        - $ref: '#/components/parameters/parameter-name'
+        - $ref: '#/components/parameters/crs'
+        - name: limit
+          in: query
+          required: false
+          description: |
+            Feature collections only (`trails`, storm events) and point-observation collections:
+            maximum features returned (trails: clamped to 1-5000, default 1000). Ignored by
+            gridded collections. Detect truncation with `numberReturned == limit`.
+            `nws-alerts`: default 500, at most 2000 (more is cut to it, `truncated: true` says
+            when the list was cut, by this limit or by the 50 MB the geometry of an answer may
+            come to), 0 or less is a 400.
+          schema:
+            type: integer
+            minimum: 1
+        - name: class
+          in: query
+          required: false
+          description: Trails only. Filter by `feature_class`.
+          schema:
+            type: string
+            enum: [mtb_trail, hiking_trail, track, bridleway]
+        - $ref: '#/components/parameters/lightningWindow'
+        - $ref: '#/components/parameters/lightningAfter'
+        - $ref: '#/components/parameters/lightningSatellite'
+        - $ref: '#/components/parameters/trailConditions'
+        - $ref: '#/components/parameters/f'
+        - $ref: '#/components/parameters/width'
+        - $ref: '#/components/parameters/height'
+        - $ref: '#/components/parameters/depth'
+        - $ref: '#/components/parameters/crop'
+      responses:
+        '200':
+          description: Data within the specified area
+          content:
+            application/prs.coverage+json:
+              schema:
+                $ref: '#/components/schemas/CoverageJSON'
+            application/geo+json:
+              schema:
+                $ref: '#/components/schemas/GeoJSON'
+            image/png:
+              schema:
+                type: string
+                format: binary
+                description: |
+                  PNG-encoded data for GPU shader consumption.
+                  Use depth=8 for 8-bit grayscale+alpha (smaller) or depth=16 (default) for 16-bit precision.
+                  Response headers include:
+                  - X-EDR-Parameter: Parameter name
+                  - X-EDR-Units: Unit symbol
+                  - X-EDR-Min: Minimum value for decoding
+                  - X-EDR-Max: Maximum value for decoding
+                  - X-EDR-Encoding: Encoding type (uint8 or uint16)
+                  - X-EDR-BBox: Bounding box (west,south,east,north) of the image, the outer pixel
+                    edges. For a projected grid (HRRR) without `crop=true` this is the whole
+                    model domain, whatever the polygon; with `crop=true` it is the polygon's
+                    bounding box.
+                  - X-EDR-Width: Image width in pixels
+                  - X-EDR-Height: Image height in pixels
+        '400':
+          description: Invalid request parameters
+        '404':
+          description: Collection not found, or (instance path) a run or time the instance does not hold
+        '406':
+          description: |
+            `nws-alerts`: no `f` was given and the `Accept` header excludes both
+            `application/geo+json` and `application/json`. JSON exception body.
+        '503':
+          description: |
+            `nws-alerts` only: the query did not finish within the server's time limit
+            (`NWS_ALERTS_QUERY_TIMEOUT_MS`, default 10 s, time spent waiting for a lock included)
+            and was cancelled. JSON exception body (`status: 503`) and `Retry-After: 5`. The
+            database may only have been busy: try again shortly; a large area that keeps failing
+            needs to be smaller or simpler.
+
+  /collections/{collectionId}/instances/{instanceId}/radius:
+    get:
+      operationId: getInstanceRadius
+      summary: Radius query on one instance
+      description: |
+        The `radius` query of the collection, answered from the single instance (model run)
+        `instanceId` instead of the newest data: same parameters and response as
+        `/collections/{collectionId}/radius`. A `datetime` the instance does not hold is not
+        answered from another run.
+      parameters:
+        - $ref: '#/components/parameters/collectionId'
+        - $ref: '#/components/parameters/instanceId'
+        - $ref: '#/components/parameters/coords'
+        - name: within
+          in: query
+          required: true
+          style: form
+          explode: false
+          description: Radius distance
+          schema:
+            type: number
+        - name: within-units
+          in: query
+          required: false
+          style: form
+          explode: false
+          description: Units for radius (m, km, mi)
+          schema:
+            type: string
+            default: m
+        - $ref: '#/components/parameters/z'
+        - $ref: '#/components/parameters/datetime'
+        - $ref: '#/components/parameters/parameter-name'
+        - $ref: '#/components/parameters/crs'
+        - name: limit
+          in: query
+          required: false
+          description: |
+            Feature collections only (`trails`, storm events) and point-observation collections:
+            maximum features returned (trails: clamped to 1-5000, default 1000). Ignored by
+            gridded collections. Detect truncation with `numberReturned == limit`.
+            `nws-alerts`: default 500, at most 2000 (more is cut to it, `truncated: true` says
+            when the list was cut, by this limit or by the 50 MB the geometry of an answer may
+            come to), 0 or less is a 400.
+          schema:
+            type: integer
+            minimum: 1
+        - name: class
+          in: query
+          required: false
+          description: Trails only. Filter by `feature_class`.
+          schema:
+            type: string
+            enum: [mtb_trail, hiking_trail, track, bridleway]
+        - $ref: '#/components/parameters/lightningWindow'
+        - $ref: '#/components/parameters/lightningAfter'
+        - $ref: '#/components/parameters/lightningSatellite'
+        - $ref: '#/components/parameters/trailConditions'
+        - $ref: '#/components/parameters/f'
+      responses:
+        '200':
+          description: Data within the specified radius
+          content:
+            application/prs.coverage+json:
+              schema:
+                $ref: '#/components/schemas/CoverageJSON'
+            application/geo+json:
+              schema:
+                $ref: '#/components/schemas/GeoJSON'
+        '400':
+          description: Invalid request parameters
+        '404':
+          description: Collection not found
+        '406':
+          description: |
+            `nws-alerts`: no `f` was given and the `Accept` header excludes both
+            `application/geo+json` and `application/json`. JSON exception body.
+        '503':
+          description: |
+            `nws-alerts` only: the query did not finish within the server's time limit
+            (`NWS_ALERTS_QUERY_TIMEOUT_MS`, default 10 s, time spent waiting for a lock included)
+            and was cancelled. JSON exception body (`status: 503`) and `Retry-After: 5`. The
+            database may only have been busy: try again shortly; a large area that keeps failing
+            needs to be smaller or simpler.
+
+  /collections/{collectionId}/instances/{instanceId}/cube:
+    get:
+      operationId: getInstanceCube
+      summary: Cube query on one instance
+      description: |
+        The `cube` query of the collection, answered from the single instance (model run)
+        `instanceId` instead of the newest data: same parameters and response as
+        `/collections/{collectionId}/cube`. A `datetime` the instance does not hold is not
+        answered from another run.
+      parameters:
+        - $ref: '#/components/parameters/collectionId'
+        - $ref: '#/components/parameters/instanceId'
+        - name: bbox
+          in: query
+          required: true
+          style: form
+          explode: false
+          description: Bounding box (minx,miny,maxx,maxy)
+          schema:
+            type: array
+            minItems: 4
+            maxItems: 6
+            items:
+              type: number
+        - $ref: '#/components/parameters/z'
+        - $ref: '#/components/parameters/datetime'
+        - $ref: '#/components/parameters/parameter-name'
+        - $ref: '#/components/parameters/crs'
+        - $ref: '#/components/parameters/f'
+      responses:
+        '200':
+          description: Data within the cube
+          content:
+            application/prs.coverage+json:
+              schema:
+                $ref: '#/components/schemas/CoverageJSON'
+            application/geo+json:
+              schema:
+                $ref: '#/components/schemas/GeoJSON'
+        '400':
+          description: Invalid request parameters
+        '404':
+          description: Collection not found
+
+  /collections/{collectionId}/instances/{instanceId}/trajectory:
+    get:
+      operationId: getInstanceTrajectory
+      summary: Trajectory query on one instance
+      description: |
+        The `trajectory` query of the collection, answered from the single instance (model run)
+        `instanceId` instead of the newest data: same parameters and response as
+        `/collections/{collectionId}/trajectory`. A `datetime` the instance does not hold is not
+        answered from another run.
+      parameters:
+        - $ref: '#/components/parameters/collectionId'
+        - $ref: '#/components/parameters/instanceId'
+        - $ref: '#/components/parameters/coords'
+        - $ref: '#/components/parameters/z'
+        - $ref: '#/components/parameters/datetime'
+        - $ref: '#/components/parameters/parameter-name'
+        - $ref: '#/components/parameters/crs'
+        - $ref: '#/components/parameters/f'
+      responses:
+        '200':
+          description: Data along the trajectory
+          content:
+            application/prs.coverage+json:
+              schema:
+                $ref: '#/components/schemas/CoverageJSON'
+            application/geo+json:
+              schema:
+                $ref: '#/components/schemas/GeoJSON'
+        '400':
+          description: Invalid request parameters
+        '404':
+          description: Collection not found
+
+  /collections/{collectionId}/instances/{instanceId}/corridor:
+    get:
+      operationId: getInstanceCorridor
+      summary: Corridor query on one instance
+      description: |
+        The `corridor` query of the collection, answered from the single instance (model run)
+        `instanceId` instead of the newest data: same parameters and response as
+        `/collections/{collectionId}/corridor` (including that the corridor is not sampled
+        vertically and the `X-EDR-Corridor-Level` header / `corridorVertical` member that name
+        the level returned). A `datetime` the instance does not hold is not
+        answered from another run.
+      parameters:
+        - $ref: '#/components/parameters/collectionId'
+        - $ref: '#/components/parameters/instanceId'
+        - $ref: '#/components/parameters/coords'
+        - $ref: '#/components/parameters/corridor-height'
+        - $ref: '#/components/parameters/height-units'
+        - name: corridor-width
+          in: query
+          required: true
+          style: form
+          explode: false
+          description: Width of the corridor
+          schema:
+            type: number
+        - name: width-units
+          in: query
+          required: false
+          style: form
+          explode: false
+          description: Units for corridor width
+          schema:
+            type: string
+            default: m
+        - $ref: '#/components/parameters/z'
+        - $ref: '#/components/parameters/datetime'
+        - $ref: '#/components/parameters/parameter-name'
+        - $ref: '#/components/parameters/crs'
+        - $ref: '#/components/parameters/f'
+      responses:
+        '200':
+          description: Data within the corridor
+          content:
+            application/prs.coverage+json:
+              schema:
+                $ref: '#/components/schemas/CoverageJSON'
+            application/geo+json:
+              schema:
+                $ref: '#/components/schemas/GeoJSON'
+        '400':
+          description: Invalid request parameters
+        '404':
+          description: Collection not found
+
+  /collections/{collectionId}/instances/{instanceId}/locations:
+    get:
+      operationId: getInstanceLocations
+      summary: Locations query on one instance
+      description: |
+        The `locations` query of the collection, answered from the single instance (model run)
+        `instanceId` instead of the newest data: same parameters and response as
+        `/collections/{collectionId}/locations`. A `datetime` the instance does not hold is not
+        answered from another run.
+      parameters:
+        - $ref: '#/components/parameters/collectionId'
+        - $ref: '#/components/parameters/instanceId'
+      responses:
+        '200':
+          description: GeoJSON FeatureCollection of locations
+          content:
+            application/geo+json:
+              schema:
+                $ref: '#/components/schemas/GeoJSON'
+        '404':
+          description: Collection not found
+
   /locations:
     get:
       operationId: getGlobalLocations
@@ -887,10 +1310,36 @@ paths:
       description: |
         Returns all locations with data available in this collection.
         
-        For observation collections (metar, taf), returns stations with recent data.
+        For observation collections (metar, taf), returns stations with recent data, ordered by
+        id and paged: `numberMatched` is the number of stations matching the request,
+        `numberReturned` the number in this page, and `links` has a `next` link while more
+        remain (follow it until there is none). `bbox` restricts the list to a box.
         For gridded collections, returns configured named locations.
       parameters:
         - $ref: '#/components/parameters/collectionId'
+        - name: bbox
+          in: query
+          description: |
+            Station lists only: `west,south,east,north` in degrees (CRS84). West greater than
+            east is a box across the antimeridian.
+          schema:
+            type: string
+          example: "-106,39,-104,41"
+        - name: limit
+          in: query
+          description: Station lists only. Page size (default 1000, at most 10000).
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 10000
+            default: 1000
+        - name: offset
+          in: query
+          description: Station lists only. Index of the first station of the page.
+          schema:
+            type: integer
+            minimum: 0
+            default: 0
       responses:
         '200':
           description: GeoJSON FeatureCollection of locations
@@ -993,6 +1442,43 @@ components:
       schema:
         type: string
 
+    run:
+      name: run
+      in: query
+      required: false
+      description: |
+        Model run (reference time, RFC 3339) to answer from; forecast collections only.
+        Equivalent to the `/instances/{run}/` path. 404 when the collection has no such run.
+      schema:
+        type: string
+        format: date-time
+
+    forecast-hour:
+      name: forecast-hour
+      in: query
+      required: false
+      description: |
+        Forecast hour(s) of `run` (which is then required): `6`, `0,6,12`, `0/24` or `0/24/6`.
+        Every requested hour the run holds is returned; hours it lacks are left out, and it is
+        a 400 when it holds none of them.
+      schema:
+        type: string
+
+    single-run:
+      name: single-run
+      in: query
+      required: false
+      description: |
+        `true`: answer a forecast time series from ONE run (the newest run that covers the
+        request) instead of the default, the newest run per valid time (several runs
+        stitched). Has no effect when a run is named (that run answers) or on a single
+        instant. A value other than `true` / `false` / `1` / `0` is a 400. The response says
+        which run(s) answered either way: `X-EDR-Reference-Time`, `referenceTime`,
+        `referenceTimes`.
+      schema:
+        type: boolean
+        default: false
+
     datetime:
       name: datetime
       in: query
@@ -1006,6 +1492,34 @@ components:
         - Open-ended: ../2024-01-01T00:00:00Z or 2024-01-01T00:00:00Z/..
       schema:
         type: string
+
+    corridor-height:
+      name: corridor-height
+      in: query
+      required: false
+      style: form
+      explode: false
+      description: |
+        Height of the corridor, in `height-units`; any non-negative number, default 0.
+        Accepted for compatibility with the standard and NOT applied: the corridor is not
+        sampled vertically, the answer holds one level per waypoint and names it
+        (`X-EDR-Corridor-Level`, `corridorVertical`).
+      schema:
+        type: number
+        minimum: 0
+        default: 0
+
+    height-units:
+      name: height-units
+      in: query
+      required: false
+      style: form
+      explode: false
+      description: Units of `corridor-height` (echoed in `corridorVertical.heightUnits`).
+      schema:
+        type: string
+        enum: [m, km, hPa, mb, Pa]
+        default: m
 
     parameter-name:
       name: parameter-name
@@ -1302,15 +1816,40 @@ components:
               type: string
         vertical:
           type: object
+          description: |
+            The numeric levels of the collection (OGC 19-086r6 Annex C.8). Level values are
+            STRINGS in their shortest decimal form (`"850"`, `"2"`), the form `z=` accepts.
+          required:
+            - interval
+            - vrs
           properties:
             interval:
               type: array
+              description: One [min, max] pair.
               items:
                 type: array
                 items:
-                  type: number
+                  type: string
+              example: [["500", "850"]]
+            values:
+              type: array
+              description: Every level available, ascending.
+              items:
+                type: string
+              example: ["500", "700", "850"]
             vrs:
               type: string
+              description: |
+                The vertical reference system as WKT2: a parametric pressure CRS for isobaric
+                levels, a vertical CRS for heights above ground or above mean sea level, an
+                "Unspecified vertical level" CRS when the reference is not known. Not a unit.
+              example: 'PARAMETRICCRS["Atmospheric pressure",PDATUM["Zero pressure"],CS[parametric,1],AXIS["pressure (hPa)",down],PARAMETRICUNIT["hectopascal",100.0]]'
+            unit:
+              type: string
+              description: |
+                Unit symbol of the level values (`hPa`, `m`); absent when the reference is
+                unspecified. (An extension member; before WX-069 `vrs` held this symbol.)
+              example: hPa
 
     Instances:
       type: object

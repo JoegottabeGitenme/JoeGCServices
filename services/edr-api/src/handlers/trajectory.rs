@@ -119,6 +119,26 @@ where
         .await
 }
 
+/// The vertical level each waypoint is read at (and labelled with): its own Z for a
+/// LINESTRINGZ / LINESTRINGZM, otherwise the single level of the `z` parameter (or none).
+pub fn waypoint_levels(
+    waypoints: &[edr_protocol::TrajectoryWaypoint],
+    has_z: bool,
+    z_values: Option<&[f64]>,
+) -> Vec<Option<f64>> {
+    let shared = z_values.and_then(|z| z.first().copied());
+    waypoints
+        .iter()
+        .map(|waypoint| if has_z { waypoint.z } else { shared })
+        .collect()
+}
+
+/// The instant a point value is valid at: an observation's own time, or a forecast's run time
+/// plus its forecast hour (`PointValue::time` is the run's reference time for forecasts).
+pub fn valid_time_of(point_value: &grid_processor::PointValue) -> DateTime<Utc> {
+    point_value.time + chrono::Duration::hours(i64::from(point_value.forecast_hour.unwrap_or(0)))
+}
+
 /// GET /edr/collections/:collection_id/trajectory
 pub async fn trajectory_handler(
     Extension(state): Extension<Arc<AppState>>,
@@ -147,6 +167,18 @@ async fn trajectory_query(
     params: TrajectoryQueryParams,
     headers: HeaderMap,
 ) -> Response {
+    // `run` names the run like the instance path does, and a single `forecast-hour` is that
+    // run's instant (WX-078): both used to be validated and then ignored.
+    let mut params = params;
+    let instance_id = match super::forecast_params::run_as_instance(
+        instance_id,
+        params.run.as_deref(),
+        params.forecast_hour.as_deref(),
+        &mut params.datetime,
+    ) {
+        Ok(instance_id) => instance_id,
+        Err(e) => return error_response(StatusCode::BAD_REQUEST, e),
+    };
     // Start timing and extract client info
     let timer = Timer::start();
     let client_ip = extract_client_ip(&headers);
@@ -299,7 +331,7 @@ async fn trajectory_query(
         // Z values are embedded in each waypoint
         None
     } else if let Some(ref z) = params.z {
-        match PositionQuery::parse_z(z) {
+        match crate::validation::resolve_z(z, collection_def) {
             Ok(values) => {
                 // Validate z values against collection's vertical extent
                 if let Err(e) = validate_z_against_vertical_extent(&values, collection_def) {
@@ -350,6 +382,12 @@ async fn trajectory_query(
                 )),
             );
         }
+    }
+
+    // `crs` was read by /area only: here an unsupported value, or EPSG:3857, was silently
+    // answered in the default CRS (19-086r6 A.49 B: crs SHALL be one of the listed values)
+    if let Err(why) = super::lon_lat_crs_only("trajectory", params.crs.as_deref()) {
+        return error_response(StatusCode::BAD_REQUEST, ExceptionResponse::bad_request(why));
     }
 
     // Parse parameter names
@@ -457,6 +495,100 @@ async fn trajectory_query(
         None
     };
 
+    // A `datetime` that selects no instant at all is not "no datetime" (latest data)
+    if datetime_query.is_some() && time_strings.is_empty() {
+        return super::no_data_for_datetime(
+            &collection_id,
+            params.datetime.as_deref().unwrap_or_default(),
+        );
+    }
+
+    // The instant each waypoint is asked at: its own M, or the one `datetime` for all of them
+    // (several were refused above), or none (the newest data).
+    let datetime_instant: Option<DateTime<Utc>> = time_strings
+        .first()
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .map(|dt| dt.with_timezone(&Utc));
+    let mut requested_times: Vec<Option<DateTime<Utc>>> = Vec::with_capacity(waypoints.len());
+    for waypoint in &waypoints {
+        let requested = if line_type.has_m() {
+            match waypoint
+                .m
+                .and_then(|epoch| Utc.timestamp_opt(epoch, 0).single())
+            {
+                Some(t) => Some(t),
+                None => {
+                    return error_response(
+                        StatusCode::BAD_REQUEST,
+                        ExceptionResponse::bad_request(
+                            "Every waypoint of a LINESTRINGM / LINESTRINGZM needs an M value in \
+                             Unix seconds",
+                        ),
+                    );
+                }
+            }
+        } else {
+            datetime_instant
+        };
+        requested_times.push(requested);
+    }
+
+    // A time is answered by the NEAREST dataset with no bound, so resolve each requested instant
+    // against the instants the collection holds first: the read is made for, and the response
+    // labelled with, the instant the data is valid at; an instant with nothing near is not
+    // answered with the first or last grid on disk. An instance is read at exactly the
+    // requested time (or not at all), so it needs no resolving.
+    let resolved_times: Vec<Option<DateTime<Utc>>> =
+        if reference_time.is_some() || requested_times.iter().all(Option::is_none) {
+            requested_times.clone()
+        } else {
+            let mut held: Vec<DateTime<Utc>> = match state
+                .catalog
+                .get_model_run_valid_times(&model_config.model, &params_to_query)
+                .await
+            {
+                Ok(times) => times.into_iter().map(|(_, valid)| valid).collect(),
+                Err(e) => {
+                    tracing::error!("Failed to list the valid times of the collection: {}", e);
+                    return error_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    ExceptionResponse::service_unavailable(
+                        "The catalog could not be queried for this collection's times; try again",
+                    ),
+                );
+                }
+            };
+            held.sort_unstable();
+            held.dedup();
+            requested_times
+                .iter()
+                .map(|requested| requested.and_then(|t| super::nearest_valid_time(t, &held)))
+                .collect()
+        };
+    // One `datetime` for the whole line that the collection has nothing near: no data.
+    // (With M, a waypoint outside the data is a null at that waypoint instead.)
+    if !line_type.has_m()
+        && datetime_instant.is_some()
+        && resolved_times.iter().all(Option::is_none)
+    {
+        return super::no_data_for_datetime(
+            &collection_id,
+            params.datetime.as_deref().unwrap_or_default(),
+        );
+    }
+
+    // One level for the whole line: a `z` list was written on the waypoints one by one
+    // (waypoint i labelled z[min(i, n-1)]) while every waypoint was read at the first level.
+    if !line_type.has_z() && z_values.as_ref().is_some_and(|z| z.len() > 1) {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            ExceptionResponse::bad_request(
+                "A trajectory query takes one vertical level in z (or a LINESTRINGZ with a level \
+                 per waypoint), but z selects several.",
+            ),
+        );
+    }
+
     // Build coordinate arrays for CoverageJSON Trajectory domain
     let x_values: Vec<f64> = waypoints.iter().map(|wp| wp.lon).collect();
     let y_values: Vec<f64> = waypoints.iter().map(|wp| wp.lat).collect();
@@ -468,65 +600,28 @@ async fn trajectory_query(
         z_values.clone()
     };
 
-    // Time values - from embedded M coords or from datetime parameter
+    // Time values: the instant each waypoint's value is valid at (the resolved one; where the
+    // collection has nothing for a waypoint's M, the M itself, over a null). With M one per
+    // waypoint, always; with `datetime` the one instant.
+    let label = |i: usize| -> Option<String> {
+        resolved_times[i]
+            .or(requested_times[i])
+            .map(super::rfc3339_z)
+    };
     let t_values: Option<Vec<String>> = if line_type.has_m() {
-        // Convert Unix epoch timestamps to ISO8601
-        let times: Vec<String> = waypoints
-            .iter()
-            .filter_map(|wp| wp.m)
-            .map(|epoch| {
-                Utc.timestamp_opt(epoch, 0)
-                    .single()
-                    .map(|dt| dt.format("%Y-%m-%dT%H:%M:%SZ").to_string())
-                    .unwrap_or_default()
-            })
-            .filter(|s| !s.is_empty())
-            .collect();
-        if times.is_empty() {
-            None
-        } else {
-            Some(times)
-        }
-    } else if !time_strings.is_empty() {
-        Some(time_strings.clone())
+        (0..waypoints.len()).map(label).collect()
     } else {
-        None
+        label(0).map(|t| vec![t])
     };
 
-    // Determine the z value to use for queries
-    let query_z_value = if line_type.has_z() {
-        waypoints.first().and_then(|wp| wp.z)
-    } else {
-        z_values.as_ref().and_then(|v| v.first().copied())
-    };
+    // The level each waypoint is read at: its own Z (LINESTRINGZ / ZM), else the one `z`
+    let waypoint_levels = waypoint_levels(&waypoints, line_type.has_z(), z_values.as_deref());
+    let query_z_value = waypoint_levels.first().copied().flatten();
 
-    // Determine the time to use for queries
-    let query_time: Option<DateTime<Utc>> = if line_type.has_m() {
-        waypoints
-            .first()
-            .and_then(|wp| wp.m)
-            .and_then(|epoch| Utc.timestamp_opt(epoch, 0).single())
-    } else if !time_strings.is_empty() {
-        time_strings
-            .first()
-            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-            .map(|dt| dt.with_timezone(&Utc))
-    } else {
-        None
-    };
-
-    // Create CoverageJSON with Trajectory domain
-    let mut coverage = CoverageJson {
-        type_: edr_protocol::coverage_json::CoverageType::Coverage,
-        domain: edr_protocol::Domain::trajectory(
-            x_values.clone(),
-            y_values.clone(),
-            t_values.clone(),
-            z_axis.clone(),
-        ),
-        parameters: Some(std::collections::HashMap::new()),
-        ranges: Some(std::collections::HashMap::new()),
-    };
+    // The ranges are read first: with no time asked for, the `t` of the domain is the valid
+    // time of the data that was read (a Trajectory domain needs t: 21-069r2 9.10.7).
+    let mut read_valid_time: Option<DateTime<Utc>> = None;
+    let mut ranges: Vec<(String, CovJsonParameter, Vec<Option<f32>>)> = Vec::new();
 
     // Query data at each waypoint for each parameter
     for param_name in &params_to_query {
@@ -544,61 +639,82 @@ async fn trajectory_query(
             query = query.at_level(level);
         }
 
-        query = query.in_run_at(reference_time, query_time);
+        // The first instant that resolved, for the units lookup below
+        query = query.in_run_at(
+            reference_time,
+            resolved_times.iter().flatten().next().copied(),
+        );
 
-        // Sample values at each waypoint. With embedded time (M coords) each waypoint is read at
-        // its own valid time. The reads run concurrently (a route is up to a few hundred of them,
-        // each a catalog lookup and a chunk read), in waypoint order.
+        // Sample values at each waypoint, each at the instant resolved for it (its own M, or the
+        // one `datetime`). A waypoint whose instant the collection has nothing near is not
+        // read: its value is null. The reads run concurrently (a route is up to a few hundred
+        // of them, each a catalog lookup and a chunk read), in waypoint order.
+        let has_time = requested_times.iter().any(Option::is_some);
         let queries: Vec<_> = waypoints
             .iter()
-            .map(|waypoint| {
-                let at = line_type
-                    .has_m()
-                    .then(|| {
-                        waypoint
-                            .m
-                            .and_then(|epoch| Utc.timestamp_opt(epoch, 0).single())
-                    })
-                    .flatten();
+            .zip(&resolved_times)
+            .zip(&waypoint_levels)
+            .map(|((waypoint, at), z)| {
+                // Each waypoint at its own level. The level string was built once, from the
+                // FIRST waypoint's Z, so LINESTRINGZ(-100 40 850, -99 41 500) returned the
+                // 850 hPa value at both waypoints, the second labelled z = 500.
+                let query = match build_level_string(&collection_def.level_filter, param_def, *z) {
+                    Some(level) if line_type.has_z() => query.clone().at_level(&level),
+                    _ => query.clone(),
+                };
                 let wp_query = match at {
-                    Some(dt) => query.clone().in_run_at(reference_time, Some(dt)),
-                    None => query.clone(),
+                    Some(dt) => Some(query.clone().in_run_at(reference_time, Some(*dt))),
+                    // no time asked for at all: the newest data
+                    None if !has_time => Some(query.clone()),
+                    None => None,
                 };
                 (wp_query, waypoint.lon, waypoint.lat)
             })
             .collect();
-        let values: Vec<Option<f32>> = map_bounded(queries, TRAJECTORY_READ_CONCURRENCY, {
-            let state = Arc::clone(&state);
-            let param_name = param_name.clone();
-            move |(wp_query, lon, lat)| {
+        let reads: Vec<Option<(Option<f32>, DateTime<Utc>)>> =
+            map_bounded(queries, TRAJECTORY_READ_CONCURRENCY, {
                 let state = Arc::clone(&state);
                 let param_name = param_name.clone();
-                async move {
-                    match state
-                        .grid_data_service
-                        .read_point(&wp_query, lon, lat)
-                        .await
-                    {
-                        // PointValue has an Option<f32> value field
-                        Ok(point_value) => point_value.value.filter(|v| !v.is_nan()),
-                        Err(e) => {
-                            tracing::debug!(
-                                "Failed to sample {} at ({}, {}): {}",
-                                param_name,
-                                lon,
-                                lat,
-                                e
-                            );
-                            None
+                move |(wp_query, lon, lat)| {
+                    let state = Arc::clone(&state);
+                    let param_name = param_name.clone();
+                    async move {
+                        let wp_query = wp_query?;
+                        match state
+                            .grid_data_service
+                            .read_point(&wp_query, lon, lat)
+                            .await
+                        {
+                            // PointValue has an Option<f32> value field
+                            Ok(point_value) => Some((
+                                point_value.value.filter(|v| !v.is_nan()),
+                                valid_time_of(&point_value),
+                            )),
+                            Err(e) => {
+                                tracing::debug!(
+                                    "Failed to sample {} at ({}, {}): {}",
+                                    param_name,
+                                    lon,
+                                    lat,
+                                    e
+                                );
+                                None
+                            }
                         }
                     }
                 }
-            }
-        })
-        .await
-        .into_iter()
-        .map(Option::flatten)
-        .collect();
+            })
+            .await
+            .into_iter()
+            .map(Option::flatten)
+            .collect();
+        if read_valid_time.is_none() {
+            read_valid_time = reads.iter().flatten().map(|(_, valid)| *valid).next();
+        }
+        let values: Vec<Option<f32>> = reads
+            .into_iter()
+            .map(|read| read.and_then(|(value, _)| value))
+            .collect();
 
         // Get metadata for units
         let metadata = state.grid_data_service.get_metadata(&query).await.ok();
@@ -610,12 +726,48 @@ async fn trajectory_query(
         let unit = Unit::from_symbol(&units_str);
         let cov_param = CovJsonParameter::new(param_name).with_unit(unit);
 
+        ranges.push((param_name.clone(), cov_param, values));
+    }
+
+    // No time asked for: the newest data, whose valid time is the line's `t`. Nothing read at
+    // all (no dataset for any parameter): there is no data and no time to put on the domain.
+    let t_values = match (t_values, read_valid_time) {
+        (Some(t), _) => Some(t),
+        (None, Some(valid)) => Some(vec![super::rfc3339_z(valid)]),
+        (None, None) => {
+            return error_response(
+                StatusCode::NOT_FOUND,
+                ExceptionResponse::not_found(format!(
+                    "Collection {} holds no data for the requested parameters",
+                    collection_id
+                )),
+            );
+        }
+    };
+
+    // Create CoverageJSON with Trajectory domain
+    let mut coverage = CoverageJson {
+        type_: edr_protocol::coverage_json::CoverageType::Coverage,
+        domain: edr_protocol::Domain::trajectory(
+            x_values.clone(),
+            y_values.clone(),
+            t_values,
+            z_axis.clone(),
+        ),
+        parameters: Some(std::collections::HashMap::new()),
+        ranges: Some(std::collections::HashMap::new()),
+    };
+    for (param_name, cov_param, values) in ranges {
         // For trajectory, the shape is just [num_waypoints] since each waypoint has one value
         let shape = vec![waypoints.len()];
         let axis_names = vec!["composite".to_string()]; // Composite axis for trajectory
-
-        coverage = coverage
-            .with_parameter_array_nullable(param_name, cov_param, values, shape, axis_names);
+        coverage = coverage.with_parameter_array_nullable(
+            &param_name,
+            cov_param,
+            values,
+            shape,
+            axis_names,
+        );
     }
 
     // Serialize response based on requested format
@@ -692,6 +844,52 @@ fn error_response(status: StatusCode, exc: ExceptionResponse) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ---- WX-076 ----
+
+    #[test]
+    fn each_waypoint_of_a_linestringz_is_read_at_its_own_level() {
+        let line = TrajectoryQuery::parse_coords("LINESTRINGZ(-100 40 850,-99 41 500,-98 42 250)")
+            .unwrap();
+        assert_eq!(
+            waypoint_levels(&line.waypoints, line.line_type.has_z(), None),
+            vec![Some(850.0), Some(500.0), Some(250.0)]
+        );
+        // a plain line: the one z for every waypoint, or none
+        let line = TrajectoryQuery::parse_coords("LINESTRING(-100 40,-99 41)").unwrap();
+        assert_eq!(
+            waypoint_levels(&line.waypoints, false, Some(&[700.0])),
+            vec![Some(700.0), Some(700.0)]
+        );
+        assert_eq!(
+            waypoint_levels(&line.waypoints, false, None),
+            vec![None, None]
+        );
+    }
+
+    // ---- WX-071 ----
+
+    #[test]
+    fn the_valid_time_of_a_forecast_value_is_its_run_time_plus_its_forecast_hour() {
+        use chrono::TimeZone;
+        let run = Utc.with_ymd_and_hms(2026, 12, 1, 12, 0, 0).unwrap();
+        let mut value = grid_processor::PointValue {
+            value: Some(1.0),
+            units: "K".into(),
+            model: "gfs".into(),
+            parameter: "TMP".into(),
+            level: "2 m above ground".into(),
+            time: run,
+            forecast_hour: Some(9),
+        };
+        assert_eq!(
+            valid_time_of(&value),
+            Utc.with_ymd_and_hms(2026, 12, 1, 21, 0, 0).unwrap()
+        );
+        // an observation: its own time
+        value.forecast_hour = None;
+        assert_eq!(valid_time_of(&value), run);
+    }
     use edr_protocol::LineStringType;
 
     #[test]

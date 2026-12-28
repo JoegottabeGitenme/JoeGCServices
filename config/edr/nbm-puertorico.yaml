@@ -103,10 +103,10 @@ collections:
       level_type: mixed
     parameters:
       - name: CEIL
-        levels: [cloud_base]
+        levels: ["cloud ceiling"]  # GRIB2 level type 215; "cloud base" is HCB
         valid_range: { min: 0, max: 20000 }  # meters
       - name: TCDC
-        levels: [entire_atmosphere]
+        levels: [surface]  # NBM publishes total cloud cover at the surface level
         valid_range: { min: 0, max: 100 }  # percent
     run_mode: instances
 

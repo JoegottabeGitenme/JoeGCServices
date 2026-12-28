@@ -25,12 +25,13 @@ use crate::config::build_level_string;
 use crate::content_negotiation::{negotiate_format, OutputFormat};
 use crate::handlers::forecast_params::{validate_not_observation_data, ForecastParams};
 use crate::handlers::observations::{obs_area_query_handler, ObsAreaQueryParams};
+use crate::handlers::RegionGeometry;
 use crate::limits::ResponseSizeEstimate;
 use crate::metrics::{
     extract_client_ip, extract_user_agent, format_from_output, EndpointType, Timer,
 };
 use crate::resampling::{
-    extract_dateline_region, extract_prime_meridian_region, resample_to_geographic,
+    extract_dateline_region, extract_prime_meridian_region, resample_to_geographic_for_parameter,
 };
 use crate::state::AppState;
 use crate::validation::validate_z_against_vertical_extent;
@@ -359,6 +360,18 @@ async fn area_query(
     params: AreaQueryParams,
     headers: HeaderMap,
 ) -> Response {
+    // `run` names the run like the instance path does, and a single `forecast-hour` is that
+    // run's instant (WX-078): both used to be validated and then ignored.
+    let mut params = params;
+    let instance_id = match super::forecast_params::run_as_instance(
+        instance_id,
+        params.run.as_deref(),
+        params.forecast_hour.as_deref(),
+        &mut params.datetime,
+    ) {
+        Ok(instance_id) => instance_id,
+        Err(e) => return error_response(StatusCode::BAD_REQUEST, e),
+    };
     // Start timing and extract client info
     let timer = Timer::start();
     let client_ip = extract_client_ip(&headers);
@@ -512,7 +525,16 @@ async fn area_query(
 
     // Check area size limit
     // Use higher limit for PNG queries (typically used for large regional coverage)
-    let area_sq_degrees = area_query_struct.area_sq_degrees();
+    // A coverage of a MULTIPOLYGON holds every polygon, so they all count; a PNG is (and is
+    // limited as) its first polygon, as before.
+    let area_sq_degrees = if output_format == OutputFormat::Png {
+        area_query_struct.area_sq_degrees()
+    } else {
+        all_area_queries
+            .iter()
+            .map(AreaQuery::area_sq_degrees)
+            .sum()
+    };
     let max_area = if output_format == OutputFormat::Png {
         model_config
             .limits
@@ -534,7 +556,7 @@ async fn area_query(
 
     // Parse vertical levels
     let z_values = if let Some(ref z) = params.z {
-        match edr_protocol::PositionQuery::parse_z(z) {
+        match crate::validation::resolve_z(z, collection_def) {
             Ok(values) => {
                 // Validate z values against collection's vertical extent
                 if let Err(e) = validate_z_against_vertical_extent(&values, collection_def) {
@@ -818,10 +840,31 @@ async fn area_query(
         _ => time_strings,
     };
 
+    // A `datetime` that selects no instant at all (an interval with nothing in it) is not "no
+    // datetime": answering it with the newest dataset would be wrong-time weather under 200.
+    if datetime_query.is_some() && time_strings.is_empty() {
+        return super::no_data_for_datetime(
+            &collection_id,
+            params.datetime.as_deref().unwrap_or_default(),
+        );
+    }
+
     // For multi-z queries, we include all z values in the domain
-    // TODO: Full multi-z support would return a 3D grid (z, y, x) with data for each level
     let is_multi_z = z_values.as_ref().map(|v| v.len() > 1).unwrap_or(false);
     let z_val = z_values.as_ref().and_then(|v| v.first().copied());
+
+    // One level per response, and (for a coverage) one instant: the rest was never read, only
+    // listed. A PNG of several instants stays the first one: it says which in X-EDR-Valid-Time.
+    let instants = if output_format == OutputFormat::Png {
+        1
+    } else {
+        time_strings.len()
+    };
+    if let Some(why) =
+        super::single_slice_only("area", instants, z_values.as_ref().map_or(1, Vec::len))
+    {
+        return error_response(StatusCode::BAD_REQUEST, ExceptionResponse::bad_request(why));
+    }
 
     // Parse time strings to DateTime<Utc>
     let parsed_times: Vec<DateTime<Utc>> = time_strings
@@ -864,8 +907,14 @@ async fn area_query(
         query.in_run_at(reference_time, query_time)
     };
 
-    // Read the region
-    let grid_bbox = BoundingBox::new(bbox.west, bbox.south, bbox.east, bbox.north);
+    // Read the region. A coverage of a MULTIPOLYGON is read for the box around ALL its polygons
+    // (it used to be read for the first polygon's box, so the others contributed nothing). A PNG
+    // keeps the first polygon's box unless `crop` asks for the union (see `AreaReadOptions`).
+    let grid_bbox = if output_format != OutputFormat::Png && all_area_queries.len() > 1 {
+        union_bbox(&all_area_queries)
+    } else {
+        BoundingBox::new(bbox.west, bbox.south, bbox.east, bbox.north)
+    };
 
     // Read the first parameter ONCE: the dataset's metadata (units, row order, projection), the
     // time of the dataset the catalog matched and its cells come from one catalog lookup and one
@@ -890,6 +939,30 @@ async fn area_query(
     };
     let projection_type = read.metadata.projection;
 
+    // A datetime resolves to the NEAREST dataset with no bound. A CoverageJSON / GeoJSON body
+    // carries the dataset's own valid time as its `t` (below), and a request for an instant the
+    // collection has nothing near is a 404 rather than its first or last grid. (A PNG keeps
+    // answering with the nearest dataset: it says which in `X-EDR-Valid-Time`, and the map
+    // client steps its time slider through instants between the data's.)
+    if output_format != OutputFormat::Png && reference_time.is_none() {
+        if let Some(requested) = query_time {
+            if !super::datetime_is_answerable(
+                &state.catalog,
+                &model_config.model,
+                &params_to_query,
+                requested,
+                read.valid_time,
+            )
+            .await
+            {
+                return super::no_data_for_datetime(
+                    &collection_id,
+                    params.datetime.as_deref().unwrap_or_default(),
+                );
+            }
+        }
+    }
+
     // A datetime resolves to the NEAREST dataset, so the response is that instant's (and may be
     // cached as such) only if the dataset matched is valid at it. A datetime that named no
     // instant we could look up (an interval with nothing in it) was answered with the newest
@@ -908,8 +981,8 @@ async fn area_query(
     let spans_every_polygon =
         matches!(read.data, AreaData::Window(_)) && all_area_queries.len() > 1;
 
-    // The cells as a regular lat/lon grid.
-    let region = match read.data {
+    // The cells as a regular lat/lon grid, and where its cells are relative to its bbox.
+    let (region, geometry) = match read.data {
         // A projected grid cut to the box: sampled onto the box itself, at the size asked for
         // (the grid's own cell spacing when none was)
         AreaData::Window(window) => {
@@ -921,10 +994,13 @@ async fn area_query(
                 native_size = format!("{}x{}", window.width, window.height),
                 "Reprojecting cropped grid window to geographic coordinates"
             );
-            window.resample(
-                &crop_box.unwrap_or(grid_bbox),
-                width.clamp(1, MAX_PNG_DIMENSION),
-                height.clamp(1, MAX_PNG_DIMENSION),
+            (
+                window.resample(
+                    &crop_box.unwrap_or(grid_bbox),
+                    width.clamp(1, MAX_PNG_DIMENSION),
+                    height.clamp(1, MAX_PNG_DIMENSION),
+                ),
+                RegionGeometry::resampled(),
             )
         }
         AreaData::Region(region) => {
@@ -939,7 +1015,14 @@ async fn area_query(
                     )),
                 );
             }
-            into_geographic(region, projection_type, &model_config.model, &grid_bbox)
+            into_geographic(
+                region,
+                projection_type,
+                read.metadata.row_origin,
+                &model_config.model,
+                &params_to_query[0],
+                &grid_bbox,
+            )
         }
     };
 
@@ -947,13 +1030,6 @@ async fn area_query(
         // PNG output - encode data as 16-bit PNG for GPU shaders
         // We already validated that there's exactly one parameter
         let param_name = &params_to_query[0];
-
-        // After reprojection, row_origin is always North (our resampling outputs north-up)
-        let row_origin = if projection_type.requires_projection_transform() {
-            RowOrigin::North
-        } else {
-            read.metadata.row_origin
-        };
 
         let valid_range = collection_def
             .parameters
@@ -964,7 +1040,7 @@ async fn area_query(
 
         let png = match encode_area_png(
             &region,
-            row_origin,
+            geometry,
             &polygon,
             &all_area_queries,
             spans_every_polygon,
@@ -1046,20 +1122,26 @@ async fn area_query(
             .unwrap();
     }
 
-    // Build x and y coordinate arrays from the (possibly reprojected) grid
-    let x_values: Vec<f64> = (0..region.width)
-        .map(|i| region.bbox.min_lon + (i as f64 + 0.5) * region.resolution.0)
-        .collect();
-    let y_values: Vec<f64> = (0..region.height)
-        .map(|j| region.bbox.max_lat - (j as f64 + 0.5) * region.resolution.1)
-        .collect();
+    // Build x and y coordinate arrays from the (possibly reprojected) grid: where each cell
+    // really is, which depends on how the region was made (see `RegionGeometry`)
+    let (x_values, y_values) = geometry.axes(&region);
 
-    // Build the time axis
-    let t_values = if !time_strings.is_empty() {
-        Some(time_strings.clone())
-    } else {
-        None
-    };
+    // The size limit again, now that the grid's real size is known: the check before the read
+    // had to guess the cell count from an assumed 0.05 degree resolution, which a finer
+    // collection (MRMS: 0.01) exceeds 25 times over. Before the other parameters are read.
+    let sized =
+        ResponseSizeEstimate::for_grid(params_to_query.len(), 1, 1, region.width, region.height);
+    if let Err(limit_err) = sized.check_limits(&model_config.limits) {
+        return error_response(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            ExceptionResponse::payload_too_large(limit_err.to_string()),
+        );
+    }
+
+    // Build the time axis: the valid time of the dataset that was read, which is the instant
+    // the values are for. Not the requested instant (the catalog answers with the nearest
+    // dataset), and not every instant of a list or interval (only this one was read).
+    let t_values = query_time.map(|_| vec![rfc3339_utc(read.valid_time)]);
 
     // Build z axis - include all requested z values
     let z_axis = if is_multi_z {
@@ -1085,7 +1167,7 @@ async fn area_query(
 
     // For each parameter, query the data and add to coverage. The first parameter is the one
     // already read above; the others are read here.
-    let mut first_read = Some((read.metadata.units.clone(), region));
+    let mut first_read = Some((read.metadata.units.clone(), region, geometry));
     for param_name in &params_to_query {
         let loaded = match first_read.take() {
             Some(first) => Ok(first),
@@ -1101,11 +1183,14 @@ async fn area_query(
         };
 
         match loaded {
-            Ok((units_str, param_region)) => {
+            Ok((units_str, param_region, param_geometry)) => {
                 // Check if the polygon is a simple rectangle (common case for bbox queries).
                 // For rectangles, we can skip the expensive polygon containment check entirely
                 // since read_region already returns only data within the requested bbox.
-                let simple_rect = is_simple_rectangle(&polygon);
+                // Not for a MULTIPOLYGON: its region is the box around every polygon, which
+                // holds cells outside all of them even when the first one is a rectangle.
+                let simple_rect =
+                    is_simple_rectangle(&polygon).filter(|_| all_area_queries.len() == 1);
 
                 // Apply polygon mask - set values outside polygon to null
                 let values: Vec<Option<f32>> = if simple_rect.is_some() {
@@ -1124,11 +1209,9 @@ async fn area_query(
                         let row = idx / param_region.width;
                         let col = idx % param_region.width;
 
-                        // Calculate lon/lat for this grid cell (now uniformly spaced after reprojection)
-                        let lon = param_region.bbox.min_lon
-                            + (col as f64 + 0.5) * param_region.resolution.0;
-                        let lat = param_region.bbox.max_lat
-                            - (row as f64 + 0.5) * param_region.resolution.1;
+                        // Where this cell is (uniformly spaced after reprojection)
+                        let lon = param_geometry.lon_of(&param_region, col);
+                        let lat = param_geometry.lat_of(&param_region, row);
 
                         // Normalize longitude to -180/180 range for polygon comparison
                         // (grid may use 0-360 convention like GFS)
@@ -1294,15 +1377,24 @@ fn rfc3339_utc(time: DateTime<Utc>) -> String {
 /// The cells of an area read as a regular lat/lon grid: a 0-360 grid cut at the prime meridian
 /// and the dateline, and a projected grid (Lambert, Polar Stereographic, ...) resampled so that
 /// EDR output coordinates are uniformly spaced in lat/lon, which is what clients expect.
-fn into_geographic(
+///
+/// Also says where the cells of the result are relative to its bbox ([`RegionGeometry`]): a
+/// lat/lon read comes back as it is stored, on its grid points and in `row_origin` order;
+/// anything resampled here is cell-edge registered, north row first.
+pub(crate) fn into_geographic(
     region: GridRegion,
     projection_type: ProjectionType,
+    row_origin: RowOrigin,
     model: &str,
+    parameter: &str,
     grid_bbox: &BoundingBox,
-) -> GridRegion {
+) -> (GridRegion, RegionGeometry) {
     // If the request crosses the prime meridian on a 0-360 grid (like GFS),
     // extract just the requested region. The grid reader returns the full grid
     // in this case, so we need to extract the appropriate columns.
+    // (Same condition as `extract_prime_meridian_region`, which resamples onto the request box.)
+    let cut_at_prime_meridian =
+        region.bbox.uses_0_360_longitude() && grid_bbox.min_lon < 0.0 && grid_bbox.max_lon > 0.0;
     let region = extract_prime_meridian_region(&region, grid_bbox);
 
     // If the request uses extended notation crossing the dateline (e.g., 140° to 235°),
@@ -1316,9 +1408,16 @@ fn into_geographic(
             native_size = format!("{}x{}", region.width, region.height),
             "Reprojecting grid data to geographic coordinates"
         );
-        resample_to_geographic(&region, projection_type, model, None)
+        (
+            // by what the parameter is: directions as unit vectors, category codes from the
+            // nearest cell, the rest bilinear (WX-092)
+            resample_to_geographic_for_parameter(&region, projection_type, model, parameter, None),
+            RegionGeometry::resampled(),
+        )
+    } else if cut_at_prime_meridian {
+        (region, RegionGeometry::resampled())
     } else {
-        region
+        (region, RegionGeometry::grid_points(row_origin))
     }
 }
 
@@ -1371,16 +1470,23 @@ async fn read_geographic(
     query: &DatasetQuery,
     grid_bbox: &BoundingBox,
     model: &str,
-) -> Result<(String, GridRegion), GridProcessorError> {
+) -> Result<(String, GridRegion, RegionGeometry), GridProcessorError> {
     let read = state
         .grid_data_service
         .read_area(query, grid_bbox, AreaReadOptions::default())
         .await?;
     match read.data {
-        AreaData::Region(region) => Ok((
-            read.metadata.units,
-            into_geographic(region, read.metadata.projection, model, grid_bbox),
-        )),
+        AreaData::Region(region) => {
+            let (region, geometry) = into_geographic(
+                region,
+                read.metadata.projection,
+                read.metadata.row_origin,
+                model,
+                &query.parameter,
+                grid_bbox,
+            );
+            Ok((read.metadata.units, region, geometry))
+        }
         AreaData::Window(_) => Err(GridProcessorError::read_failed(
             "a window came back from a read that did not ask for one",
         )),
@@ -1429,13 +1535,14 @@ struct AreaPng {
 
 /// Mask `region` to the polygon, size it, and encode it as a data PNG.
 ///
-/// `region` is a regular lat/lon grid (see [`into_geographic`]) whose row order is `row_origin`.
+/// `region` is a regular lat/lon grid (see [`into_geographic`]) whose cells are placed by
+/// `geometry`.
 /// `spans_every_polygon` is whether it is the box around all of a MULTIPOLYGON's polygons, see
 /// [`mask_to_polygons`].
 #[allow(clippy::too_many_arguments)]
 fn encode_area_png(
     region: &GridRegion,
-    row_origin: RowOrigin,
+    geometry: RegionGeometry,
     polygon: &[(f64, f64)],
     all_area_queries: &[AreaQuery],
     spans_every_polygon: bool,
@@ -1446,9 +1553,10 @@ fn encode_area_png(
     param_name: &str,
     units: &str,
 ) -> Result<AreaPng, PngFailure> {
+    let row_origin = geometry.row_origin;
     let masked_data = mask_to_polygons(
         region,
-        row_origin,
+        geometry,
         polygon,
         all_area_queries,
         spans_every_polygon,
@@ -1498,22 +1606,20 @@ fn encode_area_png(
         }
     }
 
+    // The extent of the image: the outer edge of its cells. For a lat/lon read that is half a
+    // cell out from the first and last grid points, not `region.bbox` (which starts ON the first
+    // point and so placed the whole image half a cell south-east).
+    let [west, south, east, north] = geometry.outer_edges(region);
+
     // Transform bbox to the requested output CRS
     let png_bbox = if output_crs.is_projected() {
         // Transform WGS84 bbox corners to Web Mercator
-        let (min_x, min_y) =
-            edr_protocol::crs::wgs84_to_mercator(region.bbox.min_lon, region.bbox.min_lat);
-        let (max_x, max_y) =
-            edr_protocol::crs::wgs84_to_mercator(region.bbox.max_lon, region.bbox.max_lat);
+        let (min_x, min_y) = edr_protocol::crs::wgs84_to_mercator(west, south);
+        let (max_x, max_y) = edr_protocol::crs::wgs84_to_mercator(east, north);
         [min_x, min_y, max_x, max_y]
     } else {
         // Keep in WGS84 degrees
-        [
-            region.bbox.min_lon,
-            region.bbox.min_lat,
-            region.bbox.max_lon,
-            region.bbox.max_lat,
-        ]
+        [west, south, east, north]
     };
 
     // Encode to PNG using appropriate encoder
@@ -1573,7 +1679,7 @@ fn encode_area_png(
 /// every polygon, even when the first polygon is a rectangle, so it is always checked.
 fn mask_to_polygons(
     region: &GridRegion,
-    row_origin: RowOrigin,
+    geometry: RegionGeometry,
     polygon: &[(f64, f64)],
     all_area_queries: &[AreaQuery],
     spans_every_polygon: bool,
@@ -1600,15 +1706,10 @@ fn mask_to_polygons(
             let row = idx / region.width;
             let col = idx % region.width;
 
-            // Calculate lon/lat for this grid cell (uniformly spaced after reprojection)
-            // Latitude calculation depends on row_origin:
-            // - RowOrigin::North: row 0 is at max_lat (top), increases going south
-            // - RowOrigin::South: row 0 is at min_lat (bottom), increases going north
-            let lon = region.bbox.min_lon + (col as f64 + 0.5) * region.resolution.0;
-            let lat = match row_origin {
-                RowOrigin::North => region.bbox.max_lat - (row as f64 + 0.5) * region.resolution.1,
-                RowOrigin::South => region.bbox.min_lat + (row as f64 + 0.5) * region.resolution.1,
-            };
+            // Where this cell is: on its grid point for a lat/lon read, at the cell centre of
+            // a resampled grid; rows from the north or from the south (see `RegionGeometry`)
+            let lon = geometry.lon_of(region, col);
+            let lat = geometry.lat_of(region, row);
 
             // Normalize longitude to -180/180 range for polygon comparison
             // (grid may use 0-360 convention like GFS)
@@ -1787,7 +1888,7 @@ mod tests {
         let kept = |masked: &[Option<f32>]| masked.iter().flatten().count();
 
         // the image is bigger than the first polygon: only the pixels in a polygon are data
-        let masked = mask_to_polygons(&image, RowOrigin::North, first, &polygons, true);
+        let masked = mask_to_polygons(&image, RegionGeometry::resampled(), first, &polygons, true);
         assert_eq!(kept(&masked), 20 * 12 + 20 * 10);
         assert!(masked[5 * width + 10].is_some(), "in the first polygon");
         assert!(masked[65 * width + 144].is_some(), "in the second polygon");
@@ -1799,10 +1900,10 @@ mod tests {
         let own_box =
             polygons_of("POLYGON((-113.4 44,-111.4 44,-111.4 45.2,-113.4 45.2,-113.4 44))");
         let own = GridRegion::new(vec![1.0; 20 * 12], 20, 12, union_bbox(&own_box), (0.1, 0.1));
-        let masked = mask_to_polygons(&own, RowOrigin::North, first, &polygons, false);
+        let masked = mask_to_polygons(&own, RegionGeometry::resampled(), first, &polygons, false);
         assert_eq!(kept(&masked), 20 * 12);
         // ...and so is the whole domain for a rectangle, whatever else is in the request
-        let masked = mask_to_polygons(&image, RowOrigin::North, first, &polygons, false);
+        let masked = mask_to_polygons(&image, RegionGeometry::resampled(), first, &polygons, false);
         assert_eq!(kept(&masked), width * height);
 
         // a first polygon that is not a rectangle is always checked
@@ -1812,7 +1913,7 @@ mod tests {
         );
         let masked = mask_to_polygons(
             &image,
-            RowOrigin::North,
+            RegionGeometry::resampled(),
             &triangles[0].polygon,
             &triangles,
             false,

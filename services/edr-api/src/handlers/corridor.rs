@@ -17,6 +17,12 @@
 //! - corridor-height: Total height of corridor (defaults to 0 for 2D corridor)
 //! - height-units: Units for height (defaults to "m")
 //!
+//! **The corridor is NOT sampled vertically** (WX-076): whatever `corridor-height` is, each
+//! waypoint is read at ONE level (its own Z, else the `z` parameter, else the parameter's
+//! default level). The response says so and names the level(s) it holds: the
+//! `X-EDR-Corridor-Level` header and a top-level `corridorVertical` member of the body, see
+//! [`corridor_vertical`].
+//!
 //! The Z coordinate (in LINESTRINGZ/LINESTRINGZM) represents height.
 //! The M coordinate (in LINESTRINGM/LINESTRINGZM) represents Unix epoch time.
 //!
@@ -146,8 +152,12 @@ const DEFAULT_RESOLUTION_X: usize = 3;
 /// Earth radius in kilometers for distance calculations.
 const EARTH_RADIUS_KM: f64 = 6371.0;
 
-/// Calculate the bearing (direction) from one point to another in radians.
-/// Returns the bearing in radians (0 = North, π/2 = East).
+/// Initial great-circle bearing (forward azimuth) from point 1 to point 2, in radians,
+/// clockwise from true north: 0 = north, π/2 = east, ±π = south, -π/2 = west.
+///
+/// Standard formula on the sphere,
+/// `atan2(sin Δλ · cos φ2, cos φ1 · sin φ2 − sin φ1 · cos φ2 · cos Δλ)`;
+/// within ~0.1° of the WGS84 geodesic azimuth (pyproj) for the legs a route is made of.
 fn calculate_bearing(lon1: f64, lat1: f64, lon2: f64, lat2: f64) -> f64 {
     let lon1_rad = lon1.to_radians();
     let lat1_rad = lat1.to_radians();
@@ -156,10 +166,19 @@ fn calculate_bearing(lon1: f64, lat1: f64, lon2: f64, lat2: f64) -> f64 {
 
     let d_lon = lon2_rad - lon1_rad;
 
-    let x = d_lon.cos() * lat2_rad.cos();
-    let y = lat1_rad.cos() * lat2_rad.sin() - lat1_rad.sin() * lat2_rad.cos() * d_lon.cos();
+    // east component, north component
+    let y = d_lon.sin() * lat2_rad.cos();
+    let x = lat1_rad.cos() * lat2_rad.sin() - lat1_rad.sin() * lat2_rad.cos() * d_lon.cos();
 
     y.atan2(x)
+}
+
+/// Bearing of travel on ARRIVAL at point 2 coming from point 1 along the great circle, in
+/// radians clockwise from north. On a long or high-latitude leg this differs from the initial
+/// bearing at point 1 (a great circle is not a line of constant bearing); it is the reverse of
+/// the bearing from point 2 back to point 1.
+fn arrival_bearing(lon1: f64, lat1: f64, lon2: f64, lat2: f64) -> f64 {
+    calculate_bearing(lon2, lat2, lon1, lat1) + std::f64::consts::PI
 }
 
 /// Calculate a point at a given distance and bearing from a starting point.
@@ -182,7 +201,9 @@ fn destination_point(lon: f64, lat: f64, bearing_rad: f64, distance_km: f64) -> 
 }
 
 /// Calculate perpendicular offset points for a waypoint on a trajectory.
-/// Returns (left_offset_point, right_offset_point) at the specified distance.
+/// Returns (left_offset_point, right_offset_point): the points `offset_km` to the left and to
+/// the right of the direction of travel, measured along the great circle perpendicular to the
+/// route's bearing at the waypoint (the mean of the incoming and outgoing bearings at a turn).
 fn calculate_perpendicular_offsets(
     prev_lon: Option<f64>,
     prev_lat: Option<f64>,
@@ -196,7 +217,7 @@ fn calculate_perpendicular_offsets(
     let bearing = if let (Some(next_lon), Some(next_lat)) = (next_lon, next_lat) {
         if let (Some(prev_lon), Some(prev_lat)) = (prev_lon, prev_lat) {
             // Average of incoming and outgoing bearings
-            let b1 = calculate_bearing(prev_lon, prev_lat, lon, lat);
+            let b1 = arrival_bearing(prev_lon, prev_lat, lon, lat);
             let b2 = calculate_bearing(lon, lat, next_lon, next_lat);
             // Average the bearings (handling wrap-around)
             let sin_avg = (b1.sin() + b2.sin()) / 2.0;
@@ -208,15 +229,16 @@ fn calculate_perpendicular_offsets(
         }
     } else if let (Some(prev_lon), Some(prev_lat)) = (prev_lon, prev_lat) {
         // Last point: use bearing from previous
-        calculate_bearing(prev_lon, prev_lat, lon, lat)
+        arrival_bearing(prev_lon, prev_lat, lon, lat)
     } else {
-        // Single point: default to east-west offset
+        // Single point: no direction of travel; treat it as heading north (edges west/east)
         0.0
     };
 
-    // Perpendicular bearings (90 degrees left and right)
-    let left_bearing = bearing + std::f64::consts::FRAC_PI_2;
-    let right_bearing = bearing - std::f64::consts::FRAC_PI_2;
+    // Perpendicular bearings. Bearings grow clockwise, so the left-hand side of the direction
+    // of travel is bearing - 90 degrees and the right-hand side is bearing + 90 degrees.
+    let left_bearing = bearing - std::f64::consts::FRAC_PI_2;
+    let right_bearing = bearing + std::f64::consts::FRAC_PI_2;
 
     let left = destination_point(lon, lat, left_bearing, offset_km);
     let right = destination_point(lon, lat, right_bearing, offset_km);
@@ -252,6 +274,18 @@ async fn corridor_query(
     params: CorridorQueryParams,
     headers: HeaderMap,
 ) -> Response {
+    // `run` names the run like the instance path does, and a single `forecast-hour` is that
+    // run's instant (WX-078): both used to be validated and then ignored.
+    let mut params = params;
+    let instance_id = match super::forecast_params::run_as_instance(
+        instance_id,
+        params.run.as_deref(),
+        params.forecast_hour.as_deref(),
+        &mut params.datetime,
+    ) {
+        Ok(instance_id) => instance_id,
+        Err(e) => return error_response(StatusCode::BAD_REQUEST, e),
+    };
     // Start timing and extract client info
     let timer = Timer::start();
     let client_ip = extract_client_ip(&headers);
@@ -433,43 +467,33 @@ async fn corridor_query(
 
     // ===== Parse Corridor Dimensions =====
 
-    let corridor_width: f64 = match corridor_width_str.trim().parse() {
-        Ok(v) if v > 0.0 => v,
-        Ok(_) => {
-            return error_response(
-                StatusCode::BAD_REQUEST,
-                ExceptionResponse::bad_request("corridor-width must be a positive number"),
-            );
-        }
-        Err(_) => {
-            return error_response(
-                StatusCode::BAD_REQUEST,
-                ExceptionResponse::bad_request(format!(
-                    "Invalid corridor-width '{}'. Expected a number.",
-                    corridor_width_str
-                )),
-            );
+    let corridor_width = match parse_corridor_dimension("corridor-width", corridor_width_str, false)
+    {
+        Ok(width) => width,
+        Err(why) => {
+            return error_response(StatusCode::BAD_REQUEST, ExceptionResponse::bad_request(why));
         }
     };
 
-    let _corridor_height: f64 = match corridor_height_str.trim().parse() {
-        Ok(v) if v >= 0.0 => v, // Allow 0 for 2D corridors (no vertical extent)
-        Ok(_) => {
-            return error_response(
-                StatusCode::BAD_REQUEST,
-                ExceptionResponse::bad_request("corridor-height must be a non-negative number"),
-            );
-        }
-        Err(_) => {
-            return error_response(
-                StatusCode::BAD_REQUEST,
-                ExceptionResponse::bad_request(format!(
-                    "Invalid corridor-height '{}'. Expected a number.",
-                    corridor_height_str
-                )),
-            );
-        }
-    };
+    // The corridor is sampled on its centre line and its two edges at ONE level per waypoint:
+    // there is no vertical sampling. Any corridor-height is accepted (owner decision, WX-076;
+    // it was a 400 for a while, and silently ignored before that) and the response states
+    // the level(s) it actually holds: see `corridor_vertical`.
+    let corridor_height =
+        match parse_corridor_dimension("corridor-height", corridor_height_str, true) {
+            Ok(height) => height,
+            Err(why) => {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    ExceptionResponse::bad_request(why),
+                );
+            }
+        };
+
+    // `crs`: only lon/lat is answered here (it was ignored: EPSG:3857 got lon/lat back)
+    if let Err(why) = super::lon_lat_crs_only("corridor", params.crs.as_deref()) {
+        return error_response(StatusCode::BAD_REQUEST, ExceptionResponse::bad_request(why));
+    }
 
     // ===== Parse Coordinates =====
 
@@ -543,7 +567,7 @@ async fn corridor_query(
         // Z values are embedded in each waypoint
         None
     } else if let Some(ref z) = params.z {
-        match PositionQuery::parse_z(z) {
+        match crate::validation::resolve_z(z, collection_def) {
             Ok(values) => {
                 // Validate z values against collection's vertical extent
                 if let Err(e) = validate_z_against_vertical_extent(&values, collection_def) {
@@ -707,52 +731,91 @@ async fn corridor_query(
         z_values.clone()
     };
 
-    // Time values - from embedded M coords or from datetime parameter
-    let t_values: Option<Vec<String>> = if line_type.has_m() {
-        // Convert Unix epoch timestamps to ISO8601
-        let times: Vec<String> = waypoints
-            .iter()
-            .filter_map(|wp| wp.m)
-            .map(|epoch| {
-                Utc.timestamp_opt(epoch, 0)
-                    .single()
-                    .map(|dt| dt.format("%Y-%m-%dT%H:%M:%SZ").to_string())
-                    .unwrap_or_default()
-            })
-            .filter(|s| !s.is_empty())
-            .collect();
-        if times.is_empty() {
-            None
+    // A `datetime` that selects no instant at all is not "no datetime" (latest data)
+    if datetime_query.is_some() && time_strings.is_empty() {
+        return super::no_data_for_datetime(
+            &collection_id,
+            params.datetime.as_deref().unwrap_or_default(),
+        );
+    }
+    // One instant and one level for the whole corridor (or one per waypoint, from M / Z):
+    // several used to be written on the domain while only the first was read.
+    if let Some(why) = super::single_slice_only(
+        "corridor",
+        time_strings.len(),
+        z_values.as_ref().map_or(1, Vec::len),
+    ) {
+        return error_response(StatusCode::BAD_REQUEST, ExceptionResponse::bad_request(why));
+    }
+
+    // The instant each waypoint is asked at: its own M, or the one `datetime`, or none (the
+    // newest data).
+    let datetime_instant: Option<DateTime<Utc>> = time_strings
+        .first()
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .map(|dt| dt.with_timezone(&Utc));
+    let requested_times =
+        match waypoint_request_times(&waypoints, line_type.has_m(), datetime_instant) {
+            Ok(times) => times,
+            Err(why) => {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    ExceptionResponse::bad_request(why),
+                );
+            }
+        };
+
+    // A time is answered by the NEAREST dataset with no bound, so each requested instant is
+    // resolved against the instants the collection holds first (as /trajectory does): the read
+    // is made for, and the response labelled with, the instant the data is valid at, and an
+    // instant with nothing near is not answered with the first or last grid on disk under the
+    // requested time. An instance is read at exactly the requested time or not at all.
+    let resolved_times: Vec<Option<DateTime<Utc>>> =
+        if reference_time.is_some() || requested_times.iter().all(Option::is_none) {
+            requested_times.clone()
         } else {
-            Some(times)
-        }
-    } else if !time_strings.is_empty() {
-        Some(time_strings.clone())
-    } else {
-        None
-    };
+            let mut held: Vec<DateTime<Utc>> = match state
+                .catalog
+                .get_model_run_valid_times(&model_config.model, &params_to_query)
+                .await
+            {
+                Ok(times) => times.into_iter().map(|(_, valid)| valid).collect(),
+                Err(e) => {
+                    tracing::error!("Failed to list the valid times of the collection: {}", e);
+                    return error_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    ExceptionResponse::service_unavailable(
+                        "The catalog could not be queried for this collection's times; try again",
+                    ),
+                );
+                }
+            };
+            held.sort_unstable();
+            held.dedup();
+            requested_times
+                .iter()
+                .map(|requested| requested.and_then(|t| super::nearest_valid_time(t, &held)))
+                .collect()
+        };
+    // One `datetime` for the whole corridor that the collection has nothing near: no data.
+    // (With M, a waypoint outside the data is a null at that waypoint instead.)
+    if !line_type.has_m()
+        && datetime_instant.is_some()
+        && resolved_times.iter().all(Option::is_none)
+    {
+        return super::no_data_for_datetime(
+            &collection_id,
+            params.datetime.as_deref().unwrap_or_default(),
+        );
+    }
+    let has_time = requested_times.iter().any(Option::is_some);
+    let time_labels = waypoint_time_labels(&resolved_times, &requested_times, line_type.has_m());
 
-    // Determine the z value to use for queries
-    let query_z_value = if line_type.has_z() {
-        waypoints.first().and_then(|wp| wp.z)
-    } else {
-        z_values.as_ref().and_then(|v| v.first().copied())
-    };
-
-    // Determine the time to use for queries
-    let query_time: Option<DateTime<Utc>> = if line_type.has_m() {
-        waypoints
-            .first()
-            .and_then(|wp| wp.m)
-            .and_then(|epoch| Utc.timestamp_opt(epoch, 0).single())
-    } else if !time_strings.is_empty() {
-        time_strings
-            .first()
-            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-            .map(|dt| dt.with_timezone(&Utc))
-    } else {
-        None
-    };
+    // The level each waypoint is read at: its own Z (LINESTRINGZ / ZM), else the one `z`.
+    // (The level was built once, from the FIRST waypoint's Z.)
+    let waypoint_levels =
+        super::trajectory::waypoint_levels(&waypoints, line_type.has_z(), z_values.as_deref());
+    let query_z_value = waypoint_levels.first().copied().flatten();
 
     // Generate offset trajectories (left edge, centerline, right edge)
     // Each trajectory is a list of (lon, lat) points
@@ -798,7 +861,14 @@ async fn corridor_query(
     let mut shared_params: std::collections::HashMap<String, CovJsonParameter> =
         std::collections::HashMap::new();
 
-    // Pre-fetch metadata for all parameters to build shared definitions
+    // The ranges are read first: with no time asked for, the `t` of the domains is the valid
+    // time of the data that was read (a Trajectory domain needs t: 21-069r2 9.10.7).
+    let mut read_valid_time: Option<DateTime<Utc>> = None;
+    // per trajectory (left, centre, right): each parameter's values along it
+    let mut ranges: Vec<Vec<(String, Vec<Option<f32>>)>> = vec![Vec::new(); trajectories.len()];
+    // per parameter: the level(s) its values were read at
+    let mut levels_by_parameter: CorridorLevels = CorridorLevels::new();
+
     for param_name in &params_to_query {
         let param_def = collection_def
             .parameters
@@ -812,7 +882,11 @@ async fn corridor_query(
         if let Some(level) = &level_str {
             query = query.at_level(level);
         }
-        query = query.in_run_at(reference_time, query_time);
+        // the first instant that resolved, for the units lookup
+        query = query.in_run_at(
+            reference_time,
+            resolved_times.iter().flatten().next().copied(),
+        );
 
         let metadata = state.grid_data_service.get_metadata(&query).await.ok();
         let units_str = metadata
@@ -823,102 +897,120 @@ async fn corridor_query(
         let unit = Unit::from_symbol(&units_str);
         let cov_param = CovJsonParameter::new(param_name).with_unit(unit);
         shared_params.insert(param_name.clone(), cov_param);
+
+        // The level of each waypoint of a LINESTRINGZ / ZM (its own Z); the shared level
+        // otherwise.
+        let own_levels: Vec<Option<String>> = waypoint_levels
+            .iter()
+            .map(|z| {
+                build_level_string(&collection_def.level_filter, param_def, *z)
+                    .filter(|_| line_type.has_z())
+            })
+            .collect();
+        levels_by_parameter.insert(
+            param_name.clone(),
+            levels_read(level_str.as_deref(), &own_levels),
+        );
+
+        // The query of each waypoint: at its own level and at the instant resolved for it. A
+        // waypoint whose instant the collection has nothing near is not read (null).
+        let waypoint_queries: Vec<Option<grid_processor::DatasetQuery>> = resolved_times
+            .iter()
+            .zip(&own_levels)
+            .map(|(at, level)| {
+                let query = match level {
+                    Some(level) => query.clone().at_level(level),
+                    None => query.clone(),
+                };
+                match at {
+                    Some(dt) => Some(query.in_run_at(reference_time, Some(*dt))),
+                    // no time asked for at all: the newest data
+                    None if !has_time => Some(query),
+                    None => None,
+                }
+            })
+            .collect();
+
+        for (traj_coords, traj_ranges) in trajectories.iter().zip(ranges.iter_mut()) {
+            let mut values: Vec<Option<f32>> = Vec::with_capacity(traj_coords.len());
+            for ((lon, lat), wp_query) in traj_coords.iter().zip(&waypoint_queries) {
+                let value = match wp_query {
+                    None => None,
+                    Some(wp_query) => match state
+                        .grid_data_service
+                        .read_point(wp_query, *lon, *lat)
+                        .await
+                    {
+                        Ok(point_value) => {
+                            if read_valid_time.is_none() {
+                                read_valid_time =
+                                    Some(super::trajectory::valid_time_of(&point_value));
+                            }
+                            point_value.value.filter(|v| !v.is_nan())
+                        }
+                        Err(e) => {
+                            tracing::debug!(
+                                "Failed to sample {} at ({}, {}): {}",
+                                param_name,
+                                lon,
+                                lat,
+                                e
+                            );
+                            None
+                        }
+                    },
+                };
+                values.push(value);
+            }
+            traj_ranges.push((param_name.clone(), values));
+        }
     }
+
+    // No time asked for: the newest data, whose valid time is the corridor's `t`. Nothing read
+    // at all (no dataset for any parameter): there is no data and no time for the domain.
+    let t_values: Vec<String> = match (time_labels, read_valid_time) {
+        (Some(labels), _) => labels,
+        (None, Some(valid)) => vec![super::rfc3339_z(valid)],
+        (None, None) => {
+            return error_response(
+                StatusCode::NOT_FOUND,
+                ExceptionResponse::not_found(format!(
+                    "Collection {} holds no data for the requested parameters",
+                    collection_id
+                )),
+            );
+        }
+    };
 
     // Create a coverage for each trajectory (left, center, right)
     let mut coverages: Vec<CoverageJson> = Vec::with_capacity(trajectories.len());
-
-    for traj_coords in &trajectories {
+    for (traj_coords, traj_ranges) in trajectories.iter().zip(ranges) {
         let x_values: Vec<f64> = traj_coords.iter().map(|(lon, _)| *lon).collect();
         let y_values: Vec<f64> = traj_coords.iter().map(|(_, lat)| *lat).collect();
 
-        // Create base coverage with trajectory domain
         let mut coverage = CoverageJson {
             type_: edr_protocol::coverage_json::CoverageType::Coverage,
             domain: edr_protocol::Domain::trajectory(
-                x_values.clone(),
-                y_values.clone(),
-                t_values.clone(),
+                x_values,
+                y_values,
+                Some(t_values.clone()),
                 z_axis.clone(),
             ),
             parameters: None, // Parameters defined at collection level
             ranges: Some(std::collections::HashMap::new()),
         };
-
-        // Query data at each point in this trajectory for each parameter
-        for param_name in &params_to_query {
-            let param_def = collection_def
-                .parameters
-                .iter()
-                .find(|p| p.name == *param_name);
-
-            let level_str =
-                build_level_string(&collection_def.level_filter, param_def, query_z_value);
-
-            // Build the DatasetQuery using the appropriate type (forecast vs observation)
-            let mut query = model_config.create_query(param_name);
-
-            if let Some(level) = &level_str {
-                query = query.at_level(level);
-            }
-
-            query = query.in_run_at(reference_time, query_time);
-
-            let mut values: Vec<Option<f32>> = Vec::with_capacity(traj_coords.len());
-
-            for (i, (lon, lat)) in traj_coords.iter().enumerate() {
-                // For corridor queries with embedded time (M coords), use waypoint time
-                let wp_query = if line_type.has_m() && i < waypoints.len() {
-                    if let Some(epoch) = waypoints[i].m {
-                        if let Some(dt) = Utc.timestamp_opt(epoch, 0).single() {
-                            query.clone().in_run_at(reference_time, Some(dt))
-                        } else {
-                            query.clone()
-                        }
-                    } else {
-                        query.clone()
-                    }
-                } else {
-                    query.clone()
-                };
-
-                // Sample at this point
-                let value = match state
-                    .grid_data_service
-                    .read_point(&wp_query, *lon, *lat)
-                    .await
-                {
-                    Ok(point_value) => match point_value.value {
-                        Some(v) if !v.is_nan() => Some(v),
-                        _ => None,
-                    },
-                    Err(e) => {
-                        tracing::debug!(
-                            "Failed to sample {} at ({}, {}): {}",
-                            param_name,
-                            lon,
-                            lat,
-                            e
-                        );
-                        None
-                    }
-                };
-
-                values.push(value);
-            }
-
-            // Add the range to this coverage
-            let shape = vec![traj_coords.len()];
-            let axis_names = vec!["composite".to_string()];
-
-            if let Some(ref mut ranges) = coverage.ranges {
-                ranges.insert(
-                    param_name.clone(),
-                    edr_protocol::coverage_json::NdArray::with_missing(values, shape, axis_names),
+        if let Some(ref mut coverage_ranges) = coverage.ranges {
+            for (param_name, values) in traj_ranges {
+                coverage_ranges.insert(
+                    param_name,
+                    edr_protocol::coverage_json::NdArray::with_missing(
+                        values,
+                        vec![traj_coords.len()],
+                        vec!["composite".to_string()],
+                    ),
                 );
             }
         }
-
         coverages.push(coverage);
     }
 
@@ -932,34 +1024,31 @@ async fn corridor_query(
         collection = collection.with_coverage(cov);
     }
 
+    // What the answer holds vertically: the level(s) read, never a sampled height
+    let vertical = corridor_vertical(corridor_height, height_units_str, &levels_by_parameter);
+    let level_header = corridor_level_header(&levels_by_parameter);
+
     // Serialize response based on requested format
-    let (json, content_type) = match output_format {
-        OutputFormat::GeoJson => {
-            let geojson = EdrFeatureCollection::from(&collection);
-            match serde_json::to_string_pretty(&geojson) {
-                Ok(j) => (j, output_format.content_type()),
-                Err(e) => {
-                    tracing::error!("Failed to serialize GeoJSON: {}", e);
-                    return error_response(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        ExceptionResponse::internal_error("Failed to serialize response"),
-                    );
-                }
-            }
-        }
-        OutputFormat::CoverageJson => match serde_json::to_string_pretty(&collection) {
-            Ok(j) => (j, output_format.content_type()),
-            Err(e) => {
-                tracing::error!("Failed to serialize CoverageJSON: {}", e);
-                return error_response(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    ExceptionResponse::internal_error("Failed to serialize response"),
-                );
-            }
-        },
+    let serialized = match output_format {
+        OutputFormat::GeoJson => serde_json::to_value(EdrFeatureCollection::from(&collection)),
+        OutputFormat::CoverageJson => serde_json::to_value(&collection),
         OutputFormat::Png => {
             // PNG is rejected earlier in check_png_not_supported, this should never be reached
             unreachable!("PNG format should have been rejected earlier")
+        }
+    };
+    let content_type = output_format.content_type();
+    let json = match serialized
+        .map(|body| with_corridor_vertical(body, vertical))
+        .and_then(|body| serde_json::to_string_pretty(&body))
+    {
+        Ok(json) => json,
+        Err(e) => {
+            tracing::error!("Failed to serialize corridor response: {}", e);
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                ExceptionResponse::internal_error("Failed to serialize response"),
+            );
         }
     };
 
@@ -986,12 +1075,15 @@ async fn corridor_query(
         .with_embedded_times(line_type.has_m())
         .cache_control(300);
 
-    Response::builder()
+    let mut response = Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, content_type)
-        .header(header::CACHE_CONTROL, cache_control)
-        .body(json.into())
-        .unwrap()
+        .header(header::CACHE_CONTROL, cache_control);
+    // level names are ASCII ("850 mb", "2 m above ground"); one that is not is left to the body
+    if let Ok(value) = header::HeaderValue::from_str(&level_header) {
+        response = response.header(CORRIDOR_LEVEL_HEADER, value);
+    }
+    response.body(json.into()).unwrap()
 }
 
 fn error_response(status: StatusCode, exc: ExceptionResponse) -> Response {
@@ -1003,8 +1095,309 @@ fn error_response(status: StatusCode, exc: ExceptionResponse) -> Response {
         .unwrap()
 }
 
+/// A `corridor-width` / `corridor-height` value: a finite number, positive (or zero when
+/// `zero_allowed`). `NaN` and `inf` parse as f64 and passed the old `v > 0.0` test (`inf`) or
+/// reached the geometry as an unbounded offset.
+pub fn parse_corridor_dimension(name: &str, text: &str, zero_allowed: bool) -> Result<f64, String> {
+    let value: f64 = text
+        .trim()
+        .parse()
+        .map_err(|_| format!("Invalid {name} '{text}'. Expected a number."))?;
+    if !value.is_finite() {
+        return Err(format!(
+            "Invalid {name} '{text}'. Expected a finite number."
+        ));
+    }
+    if value < 0.0 || (value == 0.0 && !zero_allowed) {
+        return Err(if zero_allowed {
+            format!("{name} must be a non-negative number")
+        } else {
+            format!("{name} must be a positive number")
+        });
+    }
+    Ok(value)
+}
+
+/// Response header naming the level(s) a corridor answer holds (in the CORS expose list).
+pub const CORRIDOR_LEVEL_HEADER: &str = "x-edr-corridor-level";
+
+/// What a level is called when the request named none (no `z`, no Z in the coordinates): the
+/// parameter is read at the level the collection holds it at by default.
+pub const DEFAULT_LEVEL_NAME: &str = "default";
+
+/// Per parameter, the distinct levels its values were read at, in waypoint order.
+pub type CorridorLevels = std::collections::BTreeMap<String, Vec<String>>;
+
+/// The distinct levels one parameter is read at along the corridor, in waypoint order:
+/// each waypoint's own level where it has one (LINESTRINGZ / ZM), the `shared` level (the
+/// `z` parameter or the parameter's configured level) elsewhere, `default` when neither.
+pub fn levels_read(shared: Option<&str>, own: &[Option<String>]) -> Vec<String> {
+    let mut levels: Vec<String> = Vec::new();
+    let mut note = |level: Option<&str>| {
+        let level = level.unwrap_or(DEFAULT_LEVEL_NAME);
+        if !levels.iter().any(|known| known == level) {
+            levels.push(level.to_string());
+        }
+    };
+    if own.is_empty() {
+        note(shared);
+    }
+    for level in own {
+        note(level.as_deref().or(shared));
+    }
+    levels
+}
+
+/// The `corridorVertical` member of a corridor response: the corridor is not sampled
+/// vertically, so the answer says what was asked for and which level(s) the values are at.
+///
+/// ```json
+/// { "sampled": false,
+///   "requestedHeight": 500.0, "heightUnits": "m",
+///   "levels": { "TMP": ["850 mb"] },
+///   "note": "..." }
+/// ```
+pub fn corridor_vertical(
+    corridor_height: f64,
+    height_units: &str,
+    levels: &CorridorLevels,
+) -> serde_json::Value {
+    serde_json::json!({
+        "sampled": false,
+        "requestedHeight": corridor_height,
+        "heightUnits": height_units,
+        "levels": levels,
+        "note": "The corridor is not sampled vertically: corridor-height does not change the \
+                 answer. Every value is at the single level named here for its parameter \
+                 (one per waypoint for a LINESTRINGZ, in waypoint order).",
+    })
+}
+
+/// The `X-EDR-Corridor-Level` value: the distinct levels of the whole answer, comma
+/// separated (one entry when every parameter is at the same level, the usual case).
+pub fn corridor_level_header(levels: &CorridorLevels) -> String {
+    let mut distinct: Vec<&str> = Vec::new();
+    for level in levels.values().flatten() {
+        if !distinct.contains(&level.as_str()) {
+            distinct.push(level);
+        }
+    }
+    distinct.join(", ")
+}
+
+/// Add the `corridorVertical` member to a serialised CoverageJSON / GeoJSON body (both
+/// formats allow members of their own).
+pub fn with_corridor_vertical(
+    mut body: serde_json::Value,
+    vertical: serde_json::Value,
+) -> serde_json::Value {
+    if let Some(object) = body.as_object_mut() {
+        object.insert("corridorVertical".to_string(), vertical);
+    }
+    body
+}
+
+/// The instant each waypoint is asked at: its own M (Unix seconds) for a LINESTRINGM / ZM,
+/// otherwise the one `datetime` instant for all of them (or none: the newest data).
+pub fn waypoint_request_times(
+    waypoints: &[edr_protocol::TrajectoryWaypoint],
+    has_m: bool,
+    datetime_instant: Option<DateTime<Utc>>,
+) -> Result<Vec<Option<DateTime<Utc>>>, String> {
+    waypoints
+        .iter()
+        .map(|waypoint| {
+            if !has_m {
+                return Ok(datetime_instant);
+            }
+            waypoint
+                .m
+                .and_then(|epoch| Utc.timestamp_opt(epoch, 0).single())
+                .map(Some)
+                .ok_or_else(|| {
+                    "Every waypoint of a LINESTRINGM / LINESTRINGZM needs an M value in Unix \
+                     seconds"
+                        .to_string()
+                })
+        })
+        .collect()
+}
+
+/// The `t` of the corridor's domains when a time was asked for: the instant each waypoint's
+/// value is valid at (the resolved one; where the collection has nothing for a waypoint's M,
+/// the M itself, over a null). One per waypoint with M; the one instant with `datetime`;
+/// `None` when no time was asked for (the caller then uses the valid time of what it read).
+pub fn waypoint_time_labels(
+    resolved: &[Option<DateTime<Utc>>],
+    requested: &[Option<DateTime<Utc>>],
+    has_m: bool,
+) -> Option<Vec<String>> {
+    let label = |i: usize| -> Option<String> {
+        resolved
+            .get(i)
+            .copied()
+            .flatten()
+            .or(requested.get(i).copied().flatten())
+            .map(super::rfc3339_z)
+    };
+    if has_m {
+        (0..resolved.len()).map(label).collect()
+    } else {
+        label(0).map(|t| vec![t])
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    // ---- wave 2: WX-066 / WX-068 / WX-071 / WX-076 / WX-080 for /corridor ----
+
+    #[test]
+    fn corridor_dimensions_must_be_finite_numbers() {
+        assert_eq!(
+            parse_corridor_dimension("corridor-width", " 10 ", false),
+            Ok(10.0)
+        );
+        assert_eq!(
+            parse_corridor_dimension("corridor-height", "0", true),
+            Ok(0.0)
+        );
+        for bad in [
+            "NaN", "nan", "inf", "-inf", "infinity", "1e999", "abc", "", "-1",
+        ] {
+            assert!(
+                parse_corridor_dimension("corridor-width", bad, false).is_err(),
+                "{bad}"
+            );
+            assert!(
+                parse_corridor_dimension("corridor-height", bad, true).is_err(),
+                "{bad}"
+            );
+        }
+        // zero is a width nobody can sample
+        assert!(parse_corridor_dimension("corridor-width", "0", false).is_err());
+    }
+
+    /// WX-076 (owner decision 2026-12-27): any corridor-height is accepted, nothing is
+    /// sampled vertically, and the response names the level(s) it holds.
+    #[test]
+    fn a_corridor_with_a_height_is_answered_at_the_single_level_and_says_so() {
+        // any finite, non-negative height parses; there is no refusal step after it
+        for height in ["0", "500", "1e6", "0.5"] {
+            assert!(
+                parse_corridor_dimension("corridor-height", height, true).is_ok(),
+                "{height}"
+            );
+        }
+
+        // LINESTRING + z (or neither): one level for every waypoint
+        assert_eq!(levels_read(Some("850 mb"), &[None, None]), vec!["850 mb"]);
+        assert_eq!(levels_read(None, &[None, None]), vec![DEFAULT_LEVEL_NAME]);
+        assert_eq!(levels_read(Some("surface"), &[]), vec!["surface"]);
+        // LINESTRINGZ: each waypoint's own level, distinct, in waypoint order
+        assert_eq!(
+            levels_read(
+                Some("850 mb"),
+                &[
+                    Some("850 mb".to_string()),
+                    Some("500 mb".to_string()),
+                    Some("850 mb".to_string()),
+                    None
+                ]
+            ),
+            vec!["850 mb", "500 mb"]
+        );
+
+        let mut levels = CorridorLevels::new();
+        levels.insert("TMP".to_string(), vec!["850 mb".to_string()]);
+        levels.insert("UGRD".to_string(), vec!["850 mb".to_string()]);
+        assert_eq!(corridor_level_header(&levels), "850 mb");
+        levels.insert("PRMSL".to_string(), vec!["mean sea level".to_string()]);
+        assert_eq!(corridor_level_header(&levels), "mean sea level, 850 mb");
+
+        let vertical = corridor_vertical(500.0, "m", &levels);
+        assert_eq!(vertical["sampled"], false);
+        assert_eq!(vertical["requestedHeight"], 500.0);
+        assert_eq!(vertical["heightUnits"], "m");
+        assert_eq!(vertical["levels"]["TMP"], serde_json::json!(["850 mb"]));
+        assert!(vertical["note"]
+            .as_str()
+            .unwrap()
+            .contains("not sampled vertically"));
+
+        let body = serde_json::json!({"type": "CoverageCollection", "coverages": []});
+        let body = with_corridor_vertical(body, vertical);
+        assert_eq!(body["type"], "CoverageCollection");
+        assert_eq!(
+            body["corridorVertical"]["levels"]["PRMSL"][0],
+            "mean sea level"
+        );
+    }
+
+    fn at(hour: u32) -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(2026, 12, 26, hour, 0, 0).unwrap()
+    }
+
+    #[test]
+    fn each_waypoint_is_asked_at_its_own_m_or_the_one_datetime() {
+        let line = TrajectoryQuery::parse_coords(&format!(
+            "LINESTRINGM(-100 40 {}, -99 41 {})",
+            at(6).timestamp(),
+            at(9).timestamp()
+        ))
+        .unwrap();
+        assert_eq!(
+            waypoint_request_times(&line.waypoints, true, None),
+            Ok(vec![Some(at(6)), Some(at(9))])
+        );
+        let plain = TrajectoryQuery::parse_coords("LINESTRING(-100 40, -99 41)").unwrap();
+        assert_eq!(
+            waypoint_request_times(&plain.waypoints, false, Some(at(12))),
+            Ok(vec![Some(at(12)), Some(at(12))])
+        );
+        assert_eq!(
+            waypoint_request_times(&plain.waypoints, false, None),
+            Ok(vec![None, None])
+        );
+        // a line said to have M whose waypoints have none
+        assert!(waypoint_request_times(&plain.waypoints, true, None).is_err());
+    }
+
+    #[test]
+    fn the_domain_time_is_the_instant_the_data_is_valid_at() {
+        // datetime 06:20 resolved to the 06:00 step: t says 06:00, once
+        assert_eq!(
+            waypoint_time_labels(
+                &[Some(at(6)), Some(at(6))],
+                &[Some(at(7)), Some(at(7))],
+                false
+            ),
+            Some(vec!["2026-12-26T06:00:00Z".to_string()])
+        );
+        // M per waypoint: one label each; a waypoint with nothing near keeps its own M (over
+        // a null value)
+        assert_eq!(
+            waypoint_time_labels(&[Some(at(6)), None], &[Some(at(6)), Some(at(23))], true),
+            Some(vec![
+                "2026-12-26T06:00:00Z".to_string(),
+                "2026-12-26T23:00:00Z".to_string()
+            ])
+        );
+        // no time asked for: the caller labels with the valid time of what it read
+        assert_eq!(
+            waypoint_time_labels(&[None, None], &[None, None], false),
+            None
+        );
+    }
+
+    #[test]
+    fn each_waypoint_of_a_linestringz_corridor_has_its_own_level() {
+        let line = TrajectoryQuery::parse_coords("LINESTRINGZ(-100 40 850, -99 41 500)").unwrap();
+        assert_eq!(
+            crate::handlers::trajectory::waypoint_levels(&line.waypoints, true, None),
+            vec![Some(850.0), Some(500.0)]
+        );
+    }
+
     use super::*;
 
     #[test]
@@ -1052,73 +1445,69 @@ mod tests {
 
     // ==================== calculate_bearing tests ====================
     //
-    // Note: calculate_bearing computes a direction value using spherical
-    // trigonometry, suitable for determining perpendicular offsets.
-    // The exact interpretation differs from standard compass bearing.
+    // calculate_bearing is the initial great-circle bearing, clockwise from north. Reference
+    // azimuths are pyproj.Geod(ellps="WGS84").inv forward azimuths
+    // (.verification/scratch/fix-edr-met/corridor_refs.py); the sphere is within ~0.15 degrees.
+
+    fn bearing_deg(lon1: f64, lat1: f64, lon2: f64, lat2: f64) -> f64 {
+        calculate_bearing(lon1, lat1, lon2, lat2)
+            .to_degrees()
+            .rem_euclid(360.0)
+    }
 
     #[test]
-    fn test_calculate_bearing_north_positive() {
-        // Moving north (increasing latitude) should give positive bearing
-        let bearing = calculate_bearing(0.0, 0.0, 0.0, 10.0);
+    fn test_calculate_bearing_cardinal_directions() {
+        assert!(bearing_deg(0.0, 0.0, 0.0, 10.0).abs() < 1e-9, "north");
         assert!(
-            bearing > 0.0,
-            "Northward bearing should be positive, got {}",
-            bearing
+            (bearing_deg(0.0, 0.0, 1.0, 0.0) - 90.0).abs() < 1e-9,
+            "east"
+        );
+        assert!(
+            (bearing_deg(0.0, 0.0, 0.0, -10.0) - 180.0).abs() < 1e-9,
+            "south"
+        );
+        assert!(
+            (bearing_deg(0.0, 0.0, -1.0, 0.0) - 270.0).abs() < 1e-9,
+            "west"
         );
     }
 
     #[test]
-    fn test_calculate_bearing_south_negative() {
-        // Moving south (decreasing latitude) should give negative bearing
-        let bearing = calculate_bearing(0.0, 0.0, 0.0, -10.0);
-        assert!(
-            bearing < 0.0,
-            "Southward bearing should be negative, got {}",
-            bearing
-        );
-    }
-
-    #[test]
-    fn test_calculate_bearing_east_at_equator() {
-        // From (0, 0) to (1, 0) at equator - pure longitude change
-        let bearing = calculate_bearing(0.0, 0.0, 1.0, 0.0);
-        assert!(
-            bearing.abs() < 0.1,
-            "Eastward at equator should be near 0, got {}",
-            bearing
-        );
+    fn test_calculate_bearing_matches_pyproj() {
+        // (lon1, lat1, lon2, lat2, WGS84 forward azimuth)
+        let cases = [
+            (-100.0, 39.0, -99.0, 39.0, 89.685),     // due east, Kansas
+            (-100.0, 39.0, -100.0, 40.0, 0.0),       // due north
+            (-99.0, 39.0, -100.0, 39.0, 270.315),    // due west
+            (-100.0, 40.0, -100.0, 39.0, 180.0),     // due south
+            (-100.0, 39.0, -99.0, 40.0, 37.449),     // north-east
+            (-104.67, 39.86, -87.90, 41.98, 75.090), // DEN -> ORD
+            (179.5, -17.0, -179.5, -17.0, 90.146),   // across the antimeridian
+            (20.0, 70.0, 25.0, 71.0, 56.751),        // high latitude
+        ];
+        for (lon1, lat1, lon2, lat2, want) in cases {
+            let got = bearing_deg(lon1, lat1, lon2, lat2);
+            let diff = (got - want + 180.0).rem_euclid(360.0) - 180.0;
+            assert!(
+                diff.abs() < 0.15,
+                "({lon1},{lat1})->({lon2},{lat2}): bearing {got:.3}, pyproj {want:.3}"
+            );
+        }
     }
 
     #[test]
     fn test_calculate_bearing_returns_finite() {
-        // Various cases should all return finite values
+        // Degenerate cases should all return finite values
         assert!(calculate_bearing(0.0, 0.0, 0.0, 0.0).is_finite());
         assert!(calculate_bearing(-180.0, 0.0, 180.0, 0.0).is_finite());
         assert!(calculate_bearing(0.0, -90.0, 0.0, 90.0).is_finite());
     }
 
     #[test]
-    fn test_calculate_bearing_different_from_reverse() {
-        // Bearing from A to B should differ from B to A
-        let b1 = calculate_bearing(0.0, 45.0, 10.0, 50.0);
-        let b2 = calculate_bearing(10.0, 50.0, 0.0, 45.0);
-        assert!(
-            (b1 - b2).abs() > 0.01,
-            "Forward and reverse bearings should differ"
-        );
-    }
-
-    #[test]
-    fn test_calculate_bearing_magnitude_increases_with_distance() {
-        // Larger latitude changes should produce larger bearing magnitudes
-        let b1 = calculate_bearing(0.0, 0.0, 0.0, 5.0);
-        let b2 = calculate_bearing(0.0, 0.0, 0.0, 20.0);
-        assert!(
-            b2 > b1,
-            "Larger latitude change should give larger bearing: {} vs {}",
-            b1,
-            b2
-        );
+    fn test_calculate_bearing_reverse_is_opposite_on_a_meridian() {
+        let forward = bearing_deg(10.0, 45.0, 10.0, 50.0);
+        let back = bearing_deg(10.0, 50.0, 10.0, 45.0);
+        assert!((forward - 0.0).abs() < 1e-9 && (back - 180.0).abs() < 1e-9);
     }
 
     // ==================== destination_point tests ====================
@@ -1180,96 +1569,195 @@ mod tests {
     }
 
     // ==================== calculate_perpendicular_offsets tests ====================
+    //
+    // Reference edge points are pyproj.Geod(ellps="WGS84").fwd(start, azimuth -/+ 90, 25 km)
+    // (.verification/scratch/fix-edr-met/corridor_refs.py). The handler works on a sphere of
+    // radius 6371 km, which puts a 25 km offset within 140 m of the ellipsoidal one.
+
+    /// Great-circle distance in km on the handler's sphere.
+    fn dist_km(a: (f64, f64), b: (f64, f64)) -> f64 {
+        let (lon1, lat1, lon2, lat2) = (
+            a.0.to_radians(),
+            a.1.to_radians(),
+            b.0.to_radians(),
+            b.1.to_radians(),
+        );
+        let h = ((lat2 - lat1) / 2.0).sin().powi(2)
+            + lat1.cos() * lat2.cos() * ((lon2 - lon1) / 2.0).sin().powi(2);
+        2.0 * EARTH_RADIUS_KM * h.sqrt().asin()
+    }
+
+    /// Distance in km of `p` from the great circle through `a` towards `b`; positive to the
+    /// right of the direction of travel, negative to the left.
+    fn cross_track_km(p: (f64, f64), a: (f64, f64), b: (f64, f64)) -> f64 {
+        let d13 = dist_km(a, p) / EARTH_RADIUS_KM;
+        let t13 = calculate_bearing(a.0, a.1, p.0, p.1);
+        let t12 = calculate_bearing(a.0, a.1, b.0, b.1);
+        (d13.sin() * (t13 - t12).sin()).asin() * EARTH_RADIUS_KM
+    }
+
+    #[test]
+    fn test_perpendicular_offsets_match_pyproj_edges() {
+        // (start, next, pyproj left edge, pyproj right edge) for a 50 km wide corridor
+        let cases = [
+            // due east, Kansas: the old formula put both edges 0.1 km from the centreline
+            (
+                (-100.0, 39.0),
+                (-99.0, 39.0),
+                (-100.00159, 39.22519),
+                (-99.99842, 38.77481),
+            ),
+            // due north
+            (
+                (-100.0, 39.0),
+                (-100.0, 40.0),
+                (-100.28859, 38.99964),
+                (-99.71141, 38.99964),
+            ),
+            // due west
+            (
+                (-99.0, 39.0),
+                (-100.0, 39.0),
+                (-99.00158, 38.77481),
+                (-98.99841, 39.22519),
+            ),
+            // due south
+            (
+                (-100.0, 40.0),
+                (-100.0, 39.0),
+                (-99.70724, 39.99963),
+                (-100.29276, 39.99963),
+            ),
+            // north-east
+            (
+                (-100.0, 39.0),
+                (-99.0, 40.0),
+                (-100.22956, 39.13670),
+                (-99.77133, 38.86284),
+            ),
+            // DEN -> ORD
+            (
+                (-104.67, 39.86),
+                (-87.90, 41.98),
+                (-104.74542, 40.07755),
+                (-104.59506, 39.64239),
+            ),
+            // across the antimeridian, heading east
+            (
+                (179.5, -17.0),
+                (-179.5, -17.0),
+                (179.50060, -16.77410),
+                (179.49940, -17.22590),
+            ),
+            // high latitude
+            (
+                (20.0, 70.0),
+                (25.0, 71.0),
+                (19.63780, 70.18704),
+                (20.35575, 69.81223),
+            ),
+        ];
+        for (start, next, want_left, want_right) in cases {
+            let (left, right) = calculate_perpendicular_offsets(
+                None,
+                None,
+                start.0,
+                start.1,
+                Some(next.0),
+                Some(next.1),
+                25.0,
+            );
+            assert!(
+                dist_km(left, want_left) < 0.2,
+                "{start:?}->{next:?}: left edge {left:?} is {:.3} km from pyproj's {want_left:?}",
+                dist_km(left, want_left)
+            );
+            assert!(
+                dist_km(right, want_right) < 0.2,
+                "{start:?}->{next:?}: right edge {right:?} is {:.3} km from pyproj's {want_right:?}",
+                dist_km(right, want_right)
+            );
+            // each edge is the half width off the track, on its own side
+            let (xl, xr) = (
+                cross_track_km(left, start, next),
+                cross_track_km(right, start, next),
+            );
+            assert!((xl + 25.0).abs() < 0.05, "{start:?}->{next:?}: left {xl}");
+            assert!((xr - 25.0).abs() < 0.05, "{start:?}->{next:?}: right {xr}");
+        }
+    }
 
     #[test]
     fn test_perpendicular_offsets_single_point() {
-        // Single point (no prev, no next) defaults to east-west offset
+        // No direction of travel: treated as heading north, so left is west and right is east
         let ((left_lon, left_lat), (right_lon, right_lat)) =
             calculate_perpendicular_offsets(None, None, 0.0, 0.0, None, None, 10.0);
-
-        // Left and right should be offset perpendicular to default bearing (0 = north)
-        // So perpendicular would be east-west
-        assert!(left_lat.abs() < 0.1, "Left lat should be near 0");
-        assert!(right_lat.abs() < 0.1, "Right lat should be near 0");
-        // They should be on opposite sides
-        assert!(
-            (left_lon > 0.0) != (right_lon > 0.0)
-                || (left_lon.abs() < 1e-6 && right_lon.abs() < 1e-6),
-            "Left and right should be on opposite sides"
-        );
+        assert!(left_lat.abs() < 1e-6 && right_lat.abs() < 1e-6);
+        assert!(left_lon < 0.0 && right_lon > 0.0);
+        assert!((dist_km((left_lon, left_lat), (0.0, 0.0)) - 10.0).abs() < 1e-6);
     }
 
     #[test]
-    fn test_perpendicular_offsets_first_point() {
-        // First point of trajectory (no prev, has next)
-        let ((left_lon, left_lat), (right_lon, right_lat)) =
-            calculate_perpendicular_offsets(None, None, 0.0, 0.0, Some(0.0), Some(1.0), 10.0);
-
-        // Should produce valid offset points
-        assert!(left_lon.is_finite() && left_lat.is_finite());
-        assert!(right_lon.is_finite() && right_lat.is_finite());
-        // Left and right should be different
-        assert!(
-            (left_lon - right_lon).abs() > 0.001 || (left_lat - right_lat).abs() > 0.001,
-            "Left and right offsets should be different"
-        );
-    }
-
-    #[test]
-    fn test_perpendicular_offsets_last_point() {
-        // Last point of trajectory (has prev, no next)
-        let ((left_lon, left_lat), (right_lon, right_lat)) =
+    fn test_perpendicular_offsets_last_point_uses_the_incoming_leg() {
+        // Heading north into the last point: left is west, right is east
+        let (left, right) =
             calculate_perpendicular_offsets(Some(0.0), Some(-1.0), 0.0, 0.0, None, None, 10.0);
-
-        // Should produce valid offset points
-        assert!(left_lon.is_finite() && left_lat.is_finite());
-        assert!(right_lon.is_finite() && right_lat.is_finite());
-        // Left and right should be different
-        assert!(
-            (left_lon - right_lon).abs() > 0.001 || (left_lat - right_lat).abs() > 0.001,
-            "Left and right offsets should be different"
-        );
+        assert!(left.0 < 0.0 && right.0 > 0.0, "{left:?} {right:?}");
+        assert!(left.1.abs() < 1e-6 && right.1.abs() < 1e-6);
+        // Heading east into the last point: left is north, right is south
+        let (left, right) =
+            calculate_perpendicular_offsets(Some(-1.0), Some(0.0), 0.0, 0.0, None, None, 10.0);
+        assert!(left.1 > 0.0 && right.1 < 0.0, "{left:?} {right:?}");
+        assert!(left.0.abs() < 1e-6 && right.0.abs() < 1e-6);
     }
 
     #[test]
-    fn test_perpendicular_offsets_middle_point() {
-        // Middle point of trajectory (has prev and next)
-        let ((left_lon, _), (right_lon, _)) = calculate_perpendicular_offsets(
+    fn test_perpendicular_offsets_at_a_turn_bisect_the_angle() {
+        // north then east: the mean bearing is north-east, so left is to the north-west
+        let (left, right) = calculate_perpendicular_offsets(
             Some(0.0),
-            Some(-1.0), // prev: south
+            Some(-1.0),
             0.0,
-            0.0, // current: origin
+            0.0,
+            Some(1.0),
             Some(0.0),
-            Some(1.0), // next: north
             10.0,
         );
-
-        // Should produce valid offsets
-        assert!(left_lon.is_finite());
-        assert!(right_lon.is_finite());
-        // They should be on opposite sides
-        assert!(
-            left_lon != right_lon,
-            "Left and right should be different points"
-        );
+        assert!(left.0 < 0.0 && left.1 > 0.0, "left {left:?}");
+        assert!(right.0 > 0.0 && right.1 < 0.0, "right {right:?}");
+        assert!((left.0 + left.1).abs() < 1e-3 && (right.0 + right.1).abs() < 1e-3);
+        assert!((dist_km(left, (0.0, 0.0)) - 10.0).abs() < 1e-6);
+        assert!((dist_km(right, (0.0, 0.0)) - 10.0).abs() < 1e-6);
     }
 
+    /// The three sampled trajectories of an east-west corridor are three parallel lines, not
+    /// three samples of the centreline shifted fore and aft (F-MET-11).
     #[test]
-    fn test_perpendicular_offsets_symmetry() {
-        // Left and right offsets should be roughly symmetrical
-        let ((left_lon, left_lat), (right_lon, right_lat)) =
-            calculate_perpendicular_offsets(None, None, 0.0, 45.0, Some(1.0), Some(45.0), 50.0);
-
-        // The distance from center should be roughly equal for both
-        let left_dist = ((left_lon - 0.0).powi(2) + (left_lat - 45.0).powi(2)).sqrt();
-        let right_dist = ((right_lon - 0.0).powi(2) + (right_lat - 45.0).powi(2)).sqrt();
-
-        assert!(
-            (left_dist - right_dist).abs() < 0.01,
-            "Left and right distances should be roughly equal: {} vs {}",
-            left_dist,
-            right_dist
-        );
+    fn test_east_west_corridor_edges_are_off_the_centreline() {
+        let route = [(-100.0, 39.0), (-99.0, 39.0), (-98.0, 39.0)];
+        for i in 0..route.len() {
+            let prev = (i > 0).then(|| route[i - 1]);
+            let next = (i + 1 < route.len()).then(|| route[i + 1]);
+            let (left, right) = calculate_perpendicular_offsets(
+                prev.map(|p| p.0),
+                prev.map(|p| p.1),
+                route[i].0,
+                route[i].1,
+                next.map(|p| p.0),
+                next.map(|p| p.1),
+                25.0,
+            );
+            // 25 km is ~0.225 degrees of latitude; longitude barely moves
+            assert!(
+                (left.1 - 39.225).abs() < 0.01,
+                "waypoint {i}: left {left:?}"
+            );
+            assert!(
+                (right.1 - 38.775).abs() < 0.01,
+                "waypoint {i}: right {right:?}"
+            );
+            assert!((left.0 - route[i].0).abs() < 0.01 && (right.0 - route[i].0).abs() < 0.01);
+        }
     }
 
     #[test]

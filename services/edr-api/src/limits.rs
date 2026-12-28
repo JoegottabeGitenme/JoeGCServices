@@ -21,7 +21,50 @@ pub struct ResponseSizeEstimate {
     pub estimated_bytes: usize,
 }
 
+/// Bytes one grid value takes in a CoverageJSON body.
+///
+/// The bodies are `serde_json::to_string_pretty`: every value is on its own line behind its
+/// indentation, e.g. `\n      -3.25,`. Measured on a 200 x 200 reflectivity-like grid: 16.4
+/// bytes per cell. The estimate used 4 (the size of an `f32` in memory), which is how a 156 MB
+/// body passed a 50 MB limit.
+pub const JSON_BYTES_PER_GRID_VALUE: usize = 16;
+
 impl ResponseSizeEstimate {
+    /// Estimate the response size of a grid whose size is KNOWN: `width` x `height` cells per
+    /// parameter, instant and level, as read from the dataset.
+    ///
+    /// [`ResponseSizeEstimate::for_area`] / [`ResponseSizeEstimate::for_radius`] have to guess
+    /// the cell count from the request's area and an assumed resolution, before anything is
+    /// read; a 0.01 degree collection has 25 times the cells a 0.05 degree guess gives. The
+    /// handlers check again with this once the first region is in hand, before reading the
+    /// other parameters and serialising.
+    pub fn for_grid(
+        num_parameters: usize,
+        num_time_steps: usize,
+        num_vertical_levels: usize,
+        width: usize,
+        height: usize,
+    ) -> Self {
+        let num_points = (width * height).max(1);
+        let data_bytes = num_parameters
+            * num_time_steps.max(1)
+            * num_vertical_levels.max(1)
+            * num_points
+            * JSON_BYTES_PER_GRID_VALUE;
+        // the x and y axes are written out as well, one coordinate per line (~28 bytes)
+        let axis_bytes = (width + height) * 28;
+        let json_overhead = num_parameters * 200;
+        let base_overhead = 1000;
+
+        Self {
+            num_parameters,
+            num_time_steps,
+            num_vertical_levels,
+            num_points,
+            estimated_bytes: data_bytes + axis_bytes + json_overhead + base_overhead,
+        }
+    }
+
     /// Estimate the response size for a position query.
     pub fn for_position(
         num_parameters: usize,
@@ -57,7 +100,12 @@ impl ResponseSizeEstimate {
             (bbox_area_sq_degrees / (resolution_degrees * resolution_degrees)) as usize;
         let num_points = num_points.max(1);
 
-        let data_bytes = num_parameters * num_time_steps * num_vertical_levels * num_points * 4;
+        // A grid body is JSON text, one value per line (see `JSON_BYTES_PER_GRID_VALUE`)
+        let data_bytes = num_parameters
+            * num_time_steps
+            * num_vertical_levels
+            * num_points
+            * JSON_BYTES_PER_GRID_VALUE;
         let json_overhead = num_parameters * 200 + num_points * 10;
         let base_overhead = 1000;
 
@@ -94,7 +142,12 @@ impl ResponseSizeEstimate {
         let num_points = (circle_area / (resolution_degrees * resolution_degrees)) as usize;
         let num_points = num_points.max(1);
 
-        let data_bytes = num_parameters * num_time_steps * num_vertical_levels * num_points * 4;
+        // A grid body is JSON text, one value per line (see `JSON_BYTES_PER_GRID_VALUE`)
+        let data_bytes = num_parameters
+            * num_time_steps
+            * num_vertical_levels
+            * num_points
+            * JSON_BYTES_PER_GRID_VALUE;
         let json_overhead = num_parameters * 200 + num_points * 10;
         let base_overhead = 1000;
 
@@ -490,5 +543,32 @@ mod tests {
         assert_eq!(estimate.num_parameters, 3);
         assert!(estimate.estimated_bytes > 0);
         assert!(estimate.estimated_mb() > 0.0);
+    }
+
+    // ---- WX-075 ----
+
+    #[test]
+    fn a_grid_estimate_counts_json_text_not_f32_bytes() {
+        // MRMS at its limits: 250 square degrees at 0.01 degree, 4 parameters
+        let estimate = ResponseSizeEstimate::for_grid(4, 1, 1, 2500, 1000);
+        assert_eq!(estimate.num_points, 2_500_000);
+        assert!(
+            estimate.estimated_mb() > 150.0,
+            "{}",
+            estimate.estimated_mb()
+        );
+        let limits = LimitsConfig {
+            max_parameters_per_request: 4,
+            max_response_size_mb: 50,
+            ..LimitsConfig::default()
+        };
+        assert!(estimate.check_limits(&limits).is_err());
+        // a small grid passes
+        assert!(ResponseSizeEstimate::for_grid(1, 1, 1, 200, 200)
+            .check_limits(&limits)
+            .is_ok());
+        // the guess made before the read uses the same bytes per value
+        let guess = ResponseSizeEstimate::for_area(1, 1, 1, 4.0, 0.05);
+        assert!(guess.estimated_bytes >= guess.num_points * JSON_BYTES_PER_GRID_VALUE);
     }
 }

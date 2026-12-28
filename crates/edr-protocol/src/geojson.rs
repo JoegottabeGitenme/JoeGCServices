@@ -238,24 +238,62 @@ impl From<&CoverageJson> for EdrFeatureCollection {
 
 impl From<CoverageCollection> for EdrFeatureCollection {
     fn from(collection: CoverageCollection) -> Self {
-        let mut fc = EdrFeatureCollection::new();
-        for coverage in &collection.coverages {
-            let sub_fc = coverage_to_feature_collection(coverage);
-            fc.features.extend(sub_fc.features);
-        }
-        fc
+        collection_to_feature_collection(&collection)
     }
 }
 
 impl From<&CoverageCollection> for EdrFeatureCollection {
     fn from(collection: &CoverageCollection) -> Self {
-        let mut fc = EdrFeatureCollection::new();
-        for coverage in &collection.coverages {
-            let sub_fc = coverage_to_feature_collection(coverage);
-            fc.features.extend(sub_fc.features);
-        }
-        fc
+        collection_to_feature_collection(collection)
     }
+}
+
+/// Convert every coverage of a collection.
+///
+/// A collection may hold what its coverages share: /cube and /corridor keep `parameters` (and
+/// `referencing`) on the collection and leave them out of each coverage. Converting each
+/// coverage on its own found no parameters and emitted features with no values at all, so the
+/// shared members are handed down first. Feature ids are prefixed with the coverage's index
+/// (`c1-y0x0`) when there are several coverages: `y0x0` used to repeat for every level.
+fn collection_to_feature_collection(collection: &CoverageCollection) -> EdrFeatureCollection {
+    let mut fc = EdrFeatureCollection::new();
+    let several = collection.coverages.len() > 1;
+    for (index, coverage) in collection.coverages.iter().enumerate() {
+        let mut coverage = coverage.clone();
+        if coverage.parameters.as_ref().map_or(true, |p| p.is_empty()) {
+            if let Some(shared) = &collection.parameters {
+                coverage.parameters = Some(shared.clone());
+            }
+        }
+        if coverage.domain.referencing.is_none() {
+            coverage.domain.referencing = collection.referencing.clone();
+        }
+        let mut sub_fc = coverage_to_feature_collection(&coverage);
+        if several {
+            for feature in &mut sub_fc.features {
+                feature.id = feature.id.take().map(|id| format!("c{index}-{id}"));
+            }
+        }
+        fc.features.extend(sub_fc.features);
+    }
+    fc
+}
+
+/// Whether the domain's `x` / `y` axes are Web Mercator metres (`crs=EPSG:3857`).
+fn xy_is_web_mercator(coverage: &CoverageJson) -> bool {
+    coverage
+        .domain
+        .referencing
+        .iter()
+        .flatten()
+        .any(|connection| {
+            connection.coordinates.iter().any(|c| c == "x")
+                && matches!(
+                    &connection.system,
+                    crate::coverage_json::ReferenceSystem::Projected { id: Some(id) }
+                        if id.contains("3857")
+                )
+        })
 }
 
 /// Convert a CoverageJSON document to a GeoJSON FeatureCollection.
@@ -391,10 +429,24 @@ fn convert_vertical_profile_coverage(coverage: &CoverageJson) -> EdrFeatureColle
 /// Convert a Grid domain coverage to GeoJSON.
 /// Each grid point becomes a separate Feature.
 fn convert_grid_coverage(coverage: &CoverageJson) -> EdrFeatureCollection {
-    let x_values = get_axis_float_values(&coverage.domain.axes, "x");
-    let y_values = get_axis_float_values(&coverage.domain.axes, "y");
+    let mut x_values = get_axis_float_values(&coverage.domain.axes, "x");
+    let mut y_values = get_axis_float_values(&coverage.domain.axes, "y");
     let t = get_single_time(&coverage.domain.axes);
     let z = get_single_z(&coverage.domain.axes);
+
+    // RFC 7946 section 4: positions are WGS 84 longitude, latitude in decimal degrees, whatever
+    // CRS the coverage's axes were asked in. (Mercator x depends on longitude only and y on
+    // latitude only, so the axes convert independently.)
+    if xy_is_web_mercator(coverage) {
+        x_values = x_values
+            .iter()
+            .map(|x| crate::crs::mercator_to_wgs84(*x, 0.0).0)
+            .collect();
+        y_values = y_values
+            .iter()
+            .map(|y| crate::crs::mercator_to_wgs84(0.0, *y).1)
+            .collect();
+    }
 
     let mut fc = EdrFeatureCollection::new();
     let mut idx = 0;

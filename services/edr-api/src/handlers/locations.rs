@@ -63,6 +63,8 @@ pub struct LocationsListParams {
     pub min_population: Option<i64>,
     pub bbox: Option<String>,
     pub limit: Option<i64>,
+    /// Station lists (METAR, TAF, ...): index of the first station of the page.
+    pub offset: Option<i64>,
     /// Populated-places free-text name search (and optional state constraint).
     pub q: Option<String>,
     pub state: Option<String>,
@@ -123,7 +125,9 @@ pub async fn locations_list_handler(
                 // Dispatch to observation handler for both point observations and point forecasts
                 let obs_params = ObsLocationsListParams {
                     f: params.f.clone(),
-                    limit: None,
+                    limit: params.limit,
+                    offset: params.offset,
+                    bbox: params.bbox.clone(),
                     source: None,
                 };
                 return obs_locations_list_handler(
@@ -315,6 +319,18 @@ async fn location_query(
     params: LocationQueryParams,
     headers: HeaderMap,
 ) -> Response {
+    // `run` names the run like the instance path does, and a single `forecast-hour` is that
+    // run's instant (WX-078): both used to be validated and then ignored.
+    let mut params = params;
+    let instance_id = match super::forecast_params::run_as_instance(
+        instance_id,
+        params.run.as_deref(),
+        params.forecast_hour.as_deref(),
+        &mut params.datetime,
+    ) {
+        Ok(instance_id) => instance_id,
+        Err(e) => return error_response(StatusCode::BAD_REQUEST, e),
+    };
     // Start timing and extract client info
     let timer = Timer::start();
     let client_ip = extract_client_ip(&headers);
@@ -340,18 +356,15 @@ async fn location_query(
     // older than the header admits, and the CDN would keep it on top.
     let cache_entry_ttl = server_cache_ttl(time_selection);
 
-    // Build cache key early to check cache before expensive operations
-    // Include format in cache key to ensure different formats are cached separately
-    let cache_key = LocationCacheKey::new(
+    // Build cache key early to check cache before expensive operations. Its format component is
+    // the NEGOTIATED format (from `f` or `Accept`), so two Accept values never share an entry.
+    let cache_key = location_cache_key(
         &collection_id,
         &location_id,
-        instance_id.clone(),
-        params.datetime.clone(),
-        params.parameter_name.clone(),
-        params.z.clone(),
-        params.f.clone(),
-    )
-    .with_run(params.run.clone(), params.forecast_hour.clone());
+        instance_id.as_deref(),
+        &params,
+        output_format,
+    );
 
     // Check cache first
     if let Some((cached_data, cached_content_type)) = state.location_cache.get(&cache_key).await {
@@ -364,6 +377,7 @@ async fn location_query(
             .status(StatusCode::OK)
             .header(header::CONTENT_TYPE, cached_content_type)
             .header(header::CACHE_CONTROL, cache_control)
+            .header(header::VARY, "Accept")
             .header("X-Cache", "HIT")
             .body(axum::body::Body::from(cached_data))
             .unwrap();
@@ -449,7 +463,7 @@ async fn location_query(
 
     // Parse vertical levels
     let z_values = if let Some(ref z) = params.z {
-        match ParsedPositionQuery::parse_z(z) {
+        match crate::validation::resolve_z(z, collection_def) {
             Ok(values) => {
                 // Validate z values against collection's vertical extent
                 if let Err(e) = validate_z_against_vertical_extent(&values, collection_def) {
@@ -802,9 +816,34 @@ async fn location_query(
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, content_type)
         .header(header::CACHE_CONTROL, cache_control)
+        .header(header::VARY, "Accept")
         .header("X-Cache", "MISS")
         .body(json.into())
         .unwrap()
+}
+
+/// The response-cache key of a `/locations/{id}` query: every request component that changes
+/// the body, with the format taken from the NEGOTIATED output format rather than the raw `f`
+/// parameter (with no `f` the format comes from `Accept`, and two `Accept` values must not share
+/// an entry: WX-093).
+pub fn location_cache_key(
+    collection_id: &str,
+    location_id: &str,
+    instance_id: Option<&str>,
+    params: &LocationQueryParams,
+    output_format: OutputFormat,
+) -> LocationCacheKey {
+    LocationCacheKey::new(
+        collection_id,
+        location_id,
+        instance_id.map(str::to_string),
+        params.datetime.clone(),
+        params.parameter_name.clone(),
+        params.z.clone(),
+        params.f.clone(),
+    )
+    .with_run(params.run.clone(), params.forecast_hour.clone())
+    .for_output_format(output_format)
 }
 
 fn error_response(status: StatusCode, exc: ExceptionResponse) -> Response {

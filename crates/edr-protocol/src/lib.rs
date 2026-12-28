@@ -52,12 +52,12 @@ pub use parameters::{ObservedProperty, Parameter, Unit};
 pub use queries::{
     AreaQuery, BboxQuery, CoordinateParseError, CorridorQuery, DateTimeQuery, DistanceUnit,
     ForecastHourQuery, LineStringType, ParsedCoords, ParsedPolygons, ParsedTrajectory,
-    PositionQuery, RadiusQuery, TrajectoryQuery, TrajectoryWaypoint, VerticalUnit,
+    PositionQuery, RadiusQuery, TrajectoryQuery, TrajectoryWaypoint, VerticalUnit, ZQuery,
 };
 pub use responses::{ConformanceClasses, LandingPage};
 pub use types::{
     Crs, CustomDimension, Extent, Link, LinkVariables, SpatialExtent, TemporalExtent,
-    VerticalExtent,
+    VerticalExtent, VerticalReference,
 };
 
 /// EDR API conformance class URIs (OGC API - EDR v1.0)
@@ -66,6 +66,23 @@ pub mod conformance {
     pub const CORE: &str = "http://www.opengis.net/spec/ogcapi-edr-1/1.0/conf/core";
     /// Collections conformance class
     pub const COLLECTIONS: &str = "http://www.opengis.net/spec/ogcapi-edr-1/1.0/conf/collections";
+    /// JSON encoding of the metadata resources
+    pub const JSON: &str = "http://www.opengis.net/spec/ogcapi-edr-1/1.0/conf/json";
+    /// OpenAPI 3.0 API definition
+    pub const OAS30: &str = "http://www.opengis.net/spec/ogcapi-edr-1/1.0/conf/oas30";
+    /// The data queries (position, area, radius, cube, trajectory, corridor, locations,
+    /// instances are all part of this one class)
+    pub const QUERIES: &str = "http://www.opengis.net/spec/ogcapi-edr-1/1.0/conf/queries";
+    /// OGC API - Common Part 1: core
+    pub const COMMON_CORE: &str = "http://www.opengis.net/spec/ogcapi-common-1/1.0/conf/core";
+    /// OGC API - Common Part 2: collections
+    pub const COMMON_COLLECTIONS: &str =
+        "http://www.opengis.net/spec/ogcapi-common-2/1.0/conf/collections";
+
+    // The per-query URIs below are defined by NO version of the standard (19-086r5 / r6 have
+    // one `conf/queries` class). They are kept as constants for callers that name them, but
+    // are no longer declared by `ConformanceClasses::current`.
+
     /// Position query conformance class
     pub const POSITION: &str = "http://www.opengis.net/spec/ogcapi-edr-1/1.0/conf/position";
     /// Area query conformance class

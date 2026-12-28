@@ -239,6 +239,18 @@ pub struct LocationFeatureCollection {
     /// Number of features.
     #[serde(rename = "numberReturned", skip_serializing_if = "Option::is_none")]
     pub number_returned: Option<usize>,
+
+    /// Number of features matching the request over all pages (OGC API - Features).
+    #[serde(
+        rename = "numberMatched",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub number_matched: Option<usize>,
+
+    /// Paging links: `self`, `next` when more features match, `prev`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub links: Option<Vec<crate::types::Link>>,
 }
 
 impl LocationFeatureCollection {
@@ -251,6 +263,8 @@ impl LocationFeatureCollection {
             collection_type: "FeatureCollection".to_string(),
             features,
             number_returned: Some(count),
+            number_matched: None,
+            links: None,
         }
     }
 
@@ -273,6 +287,8 @@ impl LocationFeatureCollection {
             collection_type: "FeatureCollection".to_string(),
             features,
             number_returned: Some(count),
+            number_matched: None,
+            links: None,
         }
     }
 

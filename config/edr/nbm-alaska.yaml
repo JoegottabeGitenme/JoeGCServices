@@ -44,12 +44,22 @@ collections:
       - name: ASNOW06
         levels: [surface]
         valid_range: { min: 0, max: 2 }  # meters
-      - name: PSNOW06
+      # Probability of precipitation type at the valid time (instantaneous), percent
+      - name: PTYPE_SNOW
+        levels: [surface]
+        valid_range: { min: 0, max: 100 }  # percent
+      - name: PTYPE_FZRA
+        levels: [surface]
+        valid_range: { min: 0, max: 100 }  # percent
+      - name: PTYPE_RAIN
+        levels: [surface]
+        valid_range: { min: 0, max: 100 }  # percent
+      - name: PTYPE_ICEP
         levels: [surface]
         valid_range: { min: 0, max: 100 }  # percent
       - name: FZRA06
         levels: [surface]
-        valid_range: { min: 0, max: 0.5 }  # meters
+        valid_range: { min: 0, max: 200 }  # kg/m^2 (mm of flat ice, FICEAC)
       - name: SNOLEV
         levels: [surface]
         valid_range: { min: 0, max: 5000 }  # meters
@@ -119,10 +129,10 @@ collections:
       level_type: mixed
     parameters:
       - name: CEIL
-        levels: [cloud_base]
+        levels: ["cloud ceiling"]  # GRIB2 level type 215; "cloud base" is HCB
         valid_range: { min: 0, max: 20000 }  # meters
       - name: TCDC
-        levels: [entire_atmosphere]
+        levels: [surface]  # NBM publishes total cloud cover at the surface level
         valid_range: { min: 0, max: 100 }  # percent
     run_mode: instances
 

@@ -257,7 +257,7 @@ impl Catalog {
     /// The run that requests naming no time are answered from: the newest COMPLETE run of
     /// the model (see [`crate::run_completeness`]). `None` when the model has no run
     /// expectation (or no data, or the lookup failed): callers then use the newest run of
-    /// the parameter, as before. Remembered for [`DEFAULT_RUN_TTL`].
+    /// the parameter, as before. Remembered for `DEFAULT_RUN_TTL`.
     pub async fn default_run(&self, model: &str) -> Option<DateTime<Utc>> {
         let expectation = self.run_expectations.get(model)?;
         if let Ok(cache) = self.default_runs.lock() {

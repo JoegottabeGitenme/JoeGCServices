@@ -20,11 +20,14 @@ use edr_protocol::{
 use serde::Deserialize;
 use std::sync::Arc;
 
-use crate::astro::{compute_lunar, compute_solar, compute_sunrise_sunset, MoonPhase};
+use crate::astro::{compute_lunar, compute_solar_series, MoonPhase};
 use crate::content_negotiation::{check_png_not_supported, negotiate_format};
 use crate::metrics::{extract_client_ip, extract_user_agent, EndpointType, FormatType, Timer};
 use crate::state::AppState;
-use crate::temporal_interpolation::{expand_interval_with_step, parse_iso8601_duration};
+use crate::temporal_interpolation::{expand_interval_bounded, parse_iso8601_duration};
+
+/// Most instants one astro request may ask for.
+pub const MAX_TIME_STEPS: usize = 1000;
 
 /// Query parameters for astro position endpoint.
 #[derive(Debug, Deserialize)]
@@ -130,13 +133,15 @@ pub async fn position_handler(
         }
     };
 
-    // Enforce reasonable limits
-    if times.len() > 1000 {
+    // Enforce reasonable limits (an interval is already refused, unexpanded, by
+    // `parse_datetime_param`; this covers any other source of instants)
+    if times.len() > MAX_TIME_STEPS {
         return error_response(
             StatusCode::BAD_REQUEST,
             ExceptionResponse::bad_request(format!(
-                "Too many time steps requested: {}. Maximum is 1000.",
-                times.len()
+                "Too many time steps requested: {}. Maximum is {}.",
+                times.len(),
+                MAX_TIME_STEPS
             )),
         );
     }
@@ -149,22 +154,14 @@ pub async fn position_handler(
         return error_response(StatusCode::BAD_REQUEST, ExceptionResponse::bad_request(e));
     }
 
-    // Compute astro data for each time
-    let mut solar_data = Vec::new();
-    let mut lunar_data = Vec::new();
-
-    for time in &times {
-        solar_data.push(compute_solar(lat, lon, time));
-        lunar_data.push(compute_lunar(lat, lon, time));
-    }
-
-    // Compute sunrise/sunset once per unique date
-    use std::collections::{HashMap, HashSet};
-    let unique_dates: HashSet<_> = times.iter().map(|dt| dt.date_naive()).collect();
-    let mut sunrise_sunset_by_date: HashMap<_, _> = HashMap::new();
-    for date in unique_dates {
-        sunrise_sunset_by_date.insert(date, compute_sunrise_sunset(lat, lon, date));
-    }
+    // Compute astro data for each time. Sunrise, sunset and solar noon are those of the local
+    // solar day each instant belongs to (not of its UTC date); the rise/set search runs once
+    // per solar day, not once per instant.
+    let solar_data = compute_solar_series(lat, lon, &times);
+    let lunar_data: Vec<_> = times
+        .iter()
+        .map(|time| compute_lunar(lat, lon, time))
+        .collect();
 
     // Build CoverageJSON response
     let coverage = build_coverage_json(
@@ -173,7 +170,6 @@ pub async fn position_handler(
         &times,
         &solar_data,
         &lunar_data,
-        &sunrise_sunset_by_date,
         &requested_params,
     );
 
@@ -232,9 +228,10 @@ fn parse_datetime_param(
                     None => Duration::hours(1), // Default to hourly
                 };
 
-                // Generate times
-                let times = expand_interval_with_step(start, end, step_duration);
-                Ok(times)
+                // Generate times. The count is checked arithmetically BEFORE anything is
+                // allocated: start, end and step all come from the request.
+                expand_interval_bounded(start, end, step_duration, MAX_TIME_STEPS)
+                    .map_err(|e| e.to_string())
             } else {
                 // Single datetime
                 let dt: DateTime<Utc> = dt_str
@@ -298,10 +295,6 @@ fn build_coverage_json(
     times: &[DateTime<Utc>],
     solar_data: &[crate::astro::SolarData],
     lunar_data: &[crate::astro::LunarData],
-    sunrise_sunset_by_date: &std::collections::HashMap<
-        chrono::NaiveDate,
-        (Option<i64>, Option<i64>),
-    >,
     requested_params: &[String],
 ) -> CoverageJson {
     let time_strings: Vec<String> = times.iter().map(|t| t.to_rfc3339()).collect();
@@ -320,35 +313,21 @@ fn build_coverage_json(
     for param_name in requested_params {
         match param_name.as_str() {
             "sunrise_time" => {
-                let values: Vec<Option<i64>> = times
-                    .iter()
-                    .map(|dt| {
-                        let date = dt.date_naive();
-                        sunrise_sunset_by_date.get(&date).and_then(|(sr, _)| *sr)
-                    })
-                    .collect();
                 coverage = add_timestamp_parameter(
                     coverage,
                     "sunrise_time",
                     "Sunrise Time",
-                    "Time of sunrise for this date (Unix timestamp in seconds). Null during polar night.",
-                    values,
+                    "Sunrise of the local solar day containing the requested instant, at this longitude (Unix timestamp in seconds). Null when the sun does not rise that day (polar night or midnight sun).",
+                    solar_data.iter().map(|s| s.sunrise).collect(),
                 );
             }
             "sunset_time" => {
-                let values: Vec<Option<i64>> = times
-                    .iter()
-                    .map(|dt| {
-                        let date = dt.date_naive();
-                        sunrise_sunset_by_date.get(&date).and_then(|(_, ss)| *ss)
-                    })
-                    .collect();
                 coverage = add_timestamp_parameter(
                     coverage,
                     "sunset_time",
                     "Sunset Time",
-                    "Time of sunset for this date (Unix timestamp in seconds). Null during midnight sun.",
-                    values,
+                    "Sunset of the local solar day containing the requested instant, at this longitude (Unix timestamp in seconds). Null when the sun does not set that day (polar night or midnight sun).",
+                    solar_data.iter().map(|s| s.sunset).collect(),
                 );
             }
             "solar_noon" => {
@@ -356,7 +335,7 @@ fn build_coverage_json(
                     coverage,
                     "solar_noon",
                     "Solar Noon",
-                    "Time when sun reaches highest point (Unix timestamp in seconds).",
+                    "Local solar noon: the sun's transit nearest to the requested instant (Unix timestamp in seconds).",
                     solar_data.iter().map(|s| Some(s.solar_noon)).collect(),
                 );
             }
@@ -365,7 +344,7 @@ fn build_coverage_json(
                     coverage,
                     "sun_altitude",
                     "Sun Altitude",
-                    "Sun elevation angle above horizon.",
+                    "Sun elevation angle above the horizon (geometric, no refraction; negative below the horizon).",
                     "degrees",
                     "deg",
                     solar_data.iter().map(|s| s.altitude as f32).collect(),
@@ -388,7 +367,7 @@ fn build_coverage_json(
                     coverage,
                     "moon_phase",
                     "Moon Phase",
-                    "Current phase of the moon.",
+                    "Current phase of the moon (eight 45-degree sectors of sun-moon elongation, centred on the principal phases).",
                     lunar_data.iter().map(|l| l.phase).collect(),
                 );
             }
@@ -408,7 +387,7 @@ fn build_coverage_json(
                     coverage,
                     "moon_age",
                     "Moon Age",
-                    "Days since last new moon.",
+                    "Days since the last new moon.",
                     "days",
                     "d",
                     lunar_data.iter().map(|l| l.age_days as f32).collect(),
@@ -422,7 +401,10 @@ fn build_coverage_json(
 }
 
 /// Add a timestamp parameter (Unix seconds) to the coverage.
-fn add_timestamp_parameter(
+///
+/// Written as an integer range (`dataType: "integer"`), exactly: an f32 near 1.8e9 has values
+/// 128 s apart, which is larger than the error of the sunrise algorithm itself (WX-083).
+pub fn add_timestamp_parameter(
     coverage: CoverageJson,
     name: &str,
     label: &str,
@@ -445,22 +427,12 @@ fn add_timestamp_parameter(
     };
 
     if values.len() == 1 {
-        // Single value
-        if let Some(v) = values[0] {
-            coverage.with_parameter(name, param, v as f32)
-        } else {
-            coverage.with_parameter_null(name, param)
-        }
+        // Single value: a scalar range, as the float parameters of a single point are
+        coverage.with_integer_array(name, param, values, vec![], vec![])
     } else {
         // Array of values (with nulls)
-        let float_values: Vec<Option<f32>> = values.iter().map(|v| v.map(|x| x as f32)).collect();
-        coverage.with_parameter_array_nullable(
-            name,
-            param,
-            float_values,
-            vec![values.len()],
-            vec!["t".to_string()],
-        )
+        let len = values.len();
+        coverage.with_integer_array(name, param, values, vec![len], vec!["t".to_string()])
     }
 }
 
@@ -567,4 +539,47 @@ fn add_phase_parameter(
 /// Helper to create error responses.
 fn error_response(status: StatusCode, exception: ExceptionResponse) -> Response {
     (status, Json(exception)).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn times(datetime: &str, step: Option<&str>) -> Result<Vec<DateTime<Utc>>, String> {
+        parse_datetime_param(&Some(datetime.to_string()), &step.map(str::to_string))
+    }
+
+    /// WX-091: `datetime=1970-01-01T00:00:00Z/9999-12-31T00:00:00Z&step=PT1S` is 2.5e11
+    /// instants. It must be refused from the count alone, not after building the vector.
+    #[test]
+    fn an_oversized_interval_is_refused_without_being_expanded() {
+        let started = std::time::Instant::now();
+        let err = times("1970-01-01T00:00:00Z/9999-12-31T00:00:00Z", Some("PT1S")).unwrap_err();
+        assert!(
+            err.contains("Too many time steps") && err.contains("Maximum is 1000"),
+            "{err}"
+        );
+        let err = times("2000-01-01T00:00:00Z/2100-01-01T00:00:00Z", Some("PT1S")).unwrap_err();
+        assert!(err.contains("Too many time steps"), "{err}");
+        // default step (hourly): 1001 instants is one too many, 1000 is fine
+        let err = times("2026-01-01T00:00:00Z/2026-02-11T16:00:00Z", None).unwrap_err();
+        assert!(err.contains("1001"), "{err}");
+        assert!(started.elapsed() < std::time::Duration::from_millis(200));
+        assert_eq!(
+            times("2026-01-01T00:00:00Z/2026-02-11T15:00:00Z", None)
+                .unwrap()
+                .len(),
+            1000
+        );
+    }
+
+    #[test]
+    fn an_interval_within_the_limit_expands_with_both_ends() {
+        let t = times("2026-06-21T00:00:00Z/2026-06-21T06:00:00Z", Some("PT3H")).unwrap();
+        assert_eq!(t.len(), 3);
+        assert_eq!(t[0].to_rfc3339(), "2026-06-21T00:00:00+00:00");
+        assert_eq!(t[2].to_rfc3339(), "2026-06-21T06:00:00+00:00");
+        assert!(times("2026-06-21T06:00:00Z/2026-06-21T00:00:00Z", None).is_err());
+        assert_eq!(times("2026-06-21T06:00:00Z", None).unwrap().len(), 1);
+    }
 }

@@ -46,7 +46,7 @@ collections:
   # Surface-level parameters
   - id: gfs-surface
     title: "GFS - Surface"
-    description: "Surface-level parameters including precipitation, convective indices, and visibility"
+    description: "Surface-level parameters including precipitation, convective indices, and visibility. APCP is NOT a per-step amount: it is the raw NOAA accumulation (kg/m^2 = mm) since the last 6-hourly reset of the run (forecast hours 0, 6, 12, ...), so the window grows from 1 to 6 hours and then restarts; difference consecutive steps inside a window to get per-step precipitation."
     level_filter:
       level_type: surface
       level_code: 1
@@ -54,6 +54,9 @@ collections:
       - name: GUST
         levels: [surface]
         valid_range: { min: 0, max: 150 }  # m/s
+      # APCP (WX-111): accumulation since the last 6-hourly reset ("6-hourly bucket", window
+      # 1-6 h), raw NOAA values. The exact window of every stored step is in the dataset
+      # metadata (statistical_window). Not a per-step amount.
       - name: APCP
         levels: [surface]
         valid_range: { min: 0, max: 1000 }  # kg/m^2 (mm)
@@ -81,7 +84,7 @@ collections:
   # Parameters at specific heights above ground level
   - id: gfs-height-agl
     title: "GFS - Heights Above Ground"
-    description: "Parameters at specific heights above ground level (2m temp/humidity/wind)"
+    description: "Parameters at specific heights above ground level (2 m temperature/humidity, 10 m wind)"
     level_filter:
       level_type: height_above_ground
       level_code: 103
@@ -95,11 +98,13 @@ collections:
       - name: RH
         levels: [2]
         valid_range: { min: 0, max: 100 }  # percent
+      # GFS wind is at 10 m (UGRD/VGRD:10 m above ground); it used to be listed at 2 because
+      # ingestion stored every level-103 message as "2 m above ground" (WX-107).
       - name: UGRD
-        levels: [2]
+        levels: [10]
         valid_range: { min: -200, max: 200 }  # m/s
       - name: VGRD
-        levels: [2]
+        levels: [10]
         valid_range: { min: -200, max: 200 }  # m/s
     run_mode: instances
 
@@ -195,7 +200,7 @@ collections:
 
   - id: gfs-surface-latest
     title: "GFS - Surface (Latest)"
-    description: "Most recent surface-level data"
+    description: "Most recent surface-level data. APCP is the raw NOAA accumulation (kg/m^2 = mm) since the last 6-hourly reset of the run (window of 1 to 6 hours), not a per-step amount."
     level_filter:
       level_type: surface
       level_code: 1

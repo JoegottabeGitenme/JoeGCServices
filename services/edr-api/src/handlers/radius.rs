@@ -30,6 +30,7 @@ use crate::config::build_level_string;
 use crate::content_negotiation::{check_png_not_supported, negotiate_format, OutputFormat};
 use crate::handlers::forecast_params::{validate_not_observation_data, ForecastParams};
 use crate::handlers::observations::{obs_radius_query_handler, ObsRadiusQueryParams};
+use crate::handlers::{CellRegistration, RegionGeometry};
 use crate::limits::ResponseSizeEstimate;
 use crate::metrics::{
     extract_client_ip, extract_user_agent, format_from_output, EndpointType, Timer,
@@ -175,6 +176,7 @@ fn obs_radius_params(p: &RadiusQueryParams) -> ObsRadiusQueryParams {
     ObsRadiusQueryParams {
         coords: p.coords.clone().unwrap_or_default(),
         within: p.within.clone(),
+        within_units: p.within_units.clone(),
         datetime: p.datetime.clone(),
         parameter_name: p.parameter_name.clone(),
         f: p.f.clone(),
@@ -280,6 +282,18 @@ async fn radius_query(
     params: RadiusQueryParams,
     headers: HeaderMap,
 ) -> Response {
+    // `run` names the run like the instance path does, and a single `forecast-hour` is that
+    // run's instant (WX-078): both used to be validated and then ignored.
+    let mut params = params;
+    let instance_id = match super::forecast_params::run_as_instance(
+        instance_id,
+        params.run.as_deref(),
+        params.forecast_hour.as_deref(),
+        &mut params.datetime,
+    ) {
+        Ok(instance_id) => instance_id,
+        Err(e) => return error_response(StatusCode::BAD_REQUEST, e),
+    };
     // Start timing and extract client info
     let timer = Timer::start();
     let client_ip = extract_client_ip(&headers);
@@ -456,7 +470,7 @@ async fn radius_query(
 
     // Parse vertical levels
     let z_values = if let Some(ref z) = params.z {
-        match PositionQuery::parse_z(z) {
+        match crate::validation::resolve_z(z, collection_def) {
             Ok(values) => {
                 // Validate z values against collection's vertical extent
                 if let Err(e) = validate_z_against_vertical_extent(&values, collection_def) {
@@ -492,6 +506,12 @@ async fn radius_query(
     } else {
         None
     };
+
+    // `crs` was read by /area only: here an unsupported value, or EPSG:3857, was silently
+    // answered in the default CRS (19-086r6 A.49 B: crs SHALL be one of the listed values)
+    if let Err(why) = super::lon_lat_crs_only("radius", params.crs.as_deref()) {
+        return error_response(StatusCode::BAD_REQUEST, ExceptionResponse::bad_request(why));
+    }
 
     // Parse parameter names
     let requested_params = params
@@ -538,6 +558,14 @@ async fn radius_query(
     } else {
         Vec::new()
     };
+
+    // A `datetime` that selects no instant at all is not "no datetime" (latest data)
+    if datetime_query.is_some() && time_strings.is_empty() {
+        return super::no_data_for_datetime(
+            &collection_id,
+            params.datetime.as_deref().unwrap_or_default(),
+        );
+    }
 
     // Check response size limits
     let num_levels = z_values.as_ref().map(|v| v.len()).unwrap_or(1);
@@ -609,6 +637,15 @@ async fn radius_query(
     let is_multi_z = z_values.as_ref().map(|v| v.len() > 1).unwrap_or(false);
     let z_val = z_values.as_ref().and_then(|v| v.first().copied());
 
+    // One instant and one level per response: the rest was never read, only listed
+    if let Some(why) = super::single_slice_only(
+        "radius",
+        time_strings.len(),
+        z_values.as_ref().map_or(1, Vec::len),
+    ) {
+        return error_response(StatusCode::BAD_REQUEST, ExceptionResponse::bad_request(why));
+    }
+
     // Parse time strings to DateTime<Utc>
     let parsed_times: Vec<DateTime<Utc>> = time_strings
         .iter()
@@ -656,27 +693,51 @@ async fn radius_query(
         union_bbox.north,
     );
 
-    let region = match read_circle_region(&state.grid_data_service, &query, &grid_bbox).await {
-        Ok(r) => r,
-        Err(e) => {
-            return handle_grid_read_error(e, "read region");
+    let (region, geometry, valid_time) =
+        match read_circle_region(&state.grid_data_service, &query, &grid_bbox).await {
+            Ok(r) => r,
+            Err(e) => {
+                return handle_grid_read_error(e, "read region");
+            }
+        };
+
+    // A datetime resolves to the NEAREST dataset with no bound: an instant the collection has
+    // nothing near is a 404, not its first or last grid (and the `t` below is the dataset's own
+    // valid time, not the requested instant).
+    if let (Some(requested), None) = (query_time, reference_time) {
+        if !super::datetime_is_answerable(
+            &state.catalog,
+            &model_config.model,
+            &params_to_query,
+            requested,
+            valid_time,
+        )
+        .await
+        {
+            return super::no_data_for_datetime(
+                &collection_id,
+                params.datetime.as_deref().unwrap_or_default(),
+            );
         }
-    };
+    }
 
-    // Build x and y coordinate arrays from the grid metadata
-    let x_values: Vec<f64> = (0..region.width)
-        .map(|i| region.bbox.min_lon + (i as f64 + 0.5) * region.resolution.0)
-        .collect();
-    let y_values: Vec<f64> = (0..region.height)
-        .map(|j| region.bbox.max_lat - (j as f64 + 0.5) * region.resolution.1)
-        .collect();
+    // Build x and y coordinate arrays: where each cell really is (see `RegionGeometry`)
+    let (x_values, y_values) = geometry.axes(&region);
 
-    // Build the time axis
-    let t_values = if !time_strings.is_empty() {
-        Some(time_strings.clone())
-    } else {
-        None
-    };
+    // The size limit again, now that the grid's real size is known (the check before the read
+    // guessed the cell count from an assumed 0.05 degree resolution)
+    let sized =
+        ResponseSizeEstimate::for_grid(params_to_query.len(), 1, 1, region.width, region.height);
+    if let Err(limit_err) = sized.check_limits(&model_config.limits) {
+        return error_response(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            ExceptionResponse::payload_too_large(limit_err.to_string()),
+        );
+    }
+
+    // Build the time axis: the valid time of the dataset that was read (the instant the values
+    // are for), not the requested instant and not every instant of a list or interval
+    let t_values = query_time.map(|_| vec![super::rfc3339_z(valid_time)]);
 
     // Build z axis - include all requested z values
     let z_axis = if is_multi_z {
@@ -722,33 +783,10 @@ async fn radius_query(
 
         // Read the region for this parameter
         match read_circle_region(&state.grid_data_service, &query, &grid_bbox).await {
-            Ok(param_region) => {
+            Ok((param_region, param_geometry, _)) => {
                 // Apply radius mask - set values outside all circles to null
                 // Uses Haversine distance for accurate distance calculation
-                let mut values: Vec<Option<f32>> = Vec::with_capacity(param_region.data.len());
-
-                for (idx, &value) in param_region.data.iter().enumerate() {
-                    let row = idx / param_region.width;
-                    let col = idx % param_region.width;
-
-                    // Calculate lon/lat for this grid cell
-                    let lon =
-                        param_region.bbox.min_lon + (col as f64 + 0.5) * param_region.resolution.0;
-                    let lat =
-                        param_region.bbox.max_lat - (row as f64 + 0.5) * param_region.resolution.1;
-
-                    // Check if point is inside any of the radius circles (union)
-                    let inside_any = radius_queries.iter().any(|rq| rq.contains_point(lon, lat));
-                    if inside_any {
-                        if value.is_nan() {
-                            values.push(None);
-                        } else {
-                            values.push(Some(value));
-                        }
-                    } else {
-                        values.push(None);
-                    }
-                }
+                let values = mask_to_circles(&param_region, param_geometry, &radius_queries);
 
                 let unit = Unit::from_symbol(&units_str);
                 let cov_param = CovJsonParameter::new(param_name).with_unit(unit);
@@ -862,11 +900,14 @@ async fn radius_query(
 /// `min + (i + 0.5) * resolution` put every cell kilometres from where it is (a 2 km circle on a
 /// cell's centre found other cells, or none). Read just the cells the box needs and sample them
 /// onto a lattice of native spacing (see [`lattice_over`]).
+///
+/// The second value says where the cells are relative to the region's bbox: a lat/lon read sits
+/// on its grid points, a resampled lattice is cell-edge registered ([`RegionGeometry`]).
 async fn read_circle_region(
     service: &GridDataService,
     query: &DatasetQuery,
     bbox: &BoundingBox,
-) -> Result<GridRegion, GridProcessorError> {
+) -> Result<(GridRegion, RegionGeometry, DateTime<Utc>), GridProcessorError> {
     let read = service
         .read_area(
             query,
@@ -877,10 +918,42 @@ async fn read_circle_region(
             },
         )
         .await?;
-    Ok(match read.data {
-        AreaData::Region(region) => region,
-        AreaData::Window(window) => lattice_over(&window, bbox),
-    })
+    let valid_time = read.valid_time;
+    let (region, geometry) = match read.data {
+        // A lat/lon grid as stored. (A projected grid that could not be windowed comes back
+        // whole and has no regular lon/lat spacing at all; it keeps the old cell-edge reading.)
+        AreaData::Region(region) if !read.metadata.projection.requires_projection_transform() => (
+            region,
+            RegionGeometry {
+                registration: CellRegistration::GridPoint,
+                row_origin: read.metadata.row_origin,
+            },
+        ),
+        AreaData::Region(region) => (region, RegionGeometry::resampled()),
+        AreaData::Window(window) => (lattice_over(&window, bbox), RegionGeometry::resampled()),
+    };
+    Ok((region, geometry, valid_time))
+}
+
+/// The cells of `region` inside any of the circles (`None` elsewhere, and where there is no
+/// data), in the row order of `region`. A cell is where `geometry` says it is.
+pub fn mask_to_circles(
+    region: &GridRegion,
+    geometry: RegionGeometry,
+    circles: &[RadiusQuery],
+) -> Vec<Option<f32>> {
+    region
+        .data
+        .iter()
+        .enumerate()
+        .map(|(idx, &value)| {
+            let lon = geometry.lon_of(region, idx % region.width);
+            let lat = geometry.lat_of(region, idx / region.width);
+            // Check if point is inside any of the radius circles (union)
+            let inside_any = circles.iter().any(|rq| rq.contains_point(lon, lat));
+            (inside_any && !value.is_nan()).then_some(value)
+        })
+        .collect()
 }
 
 /// Sample the cells of a projected grid onto a lon/lat lattice centred on the middle of `bbox`

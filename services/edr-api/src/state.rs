@@ -175,8 +175,13 @@ impl AppState {
 
         let availability_cache = Arc::new(AvailabilityCache::new(availability_cache_ttl));
 
-        // Create metrics collector
+        // Create metrics collector. It is told which collections exist, so that a request for
+        // any other path segment is counted under one label instead of minting a series each
+        // (WX-097).
         let metrics = Arc::new(MetricsCollector::new());
+        metrics
+            .set_known_collections(known_collection_ids(&edr_config))
+            .await;
 
         Ok(Self {
             catalog,
@@ -208,6 +213,9 @@ impl AppState {
         let config_dir = std::env::var("CONFIG_DIR").unwrap_or_else(|_| "config".to_string());
         let edr_dir = format!("{}/edr", config_dir);
         let new_config = EdrConfig::load_from_dir(&edr_dir)?;
+        self.metrics
+            .set_known_collections(known_collection_ids(&new_config))
+            .await;
         let mut config = self.edr_config.write().await;
         *config = new_config;
 
@@ -215,7 +223,24 @@ impl AppState {
         self.availability_cache.invalidate_all().await;
         // The cached /collections body was built from the old config.
         self.collections_snapshot.invalidate().await;
+        // Cached /locations responses were rendered from the old config (parameters,
+        // levels, units, location definitions) and would be served for up to their TTL.
+        self.location_cache.clear().await;
 
         Ok(())
     }
+}
+
+/// Collections served by handlers of their own, with no entry in the EDR config.
+pub const BUILT_IN_COLLECTIONS: [&str; 2] = ["astro", "light-pollution"];
+
+/// Every collection id this service answers for: the configured ones and the built-in ones.
+/// What the metrics count per collection; anything else is "unknown".
+pub fn known_collection_ids(config: &EdrConfig) -> Vec<String> {
+    config
+        .all_collections()
+        .into_iter()
+        .map(|collection| collection.id.clone())
+        .chain(BUILT_IN_COLLECTIONS.iter().map(|id| id.to_string()))
+        .collect()
 }

@@ -24,7 +24,7 @@ collections:
         valid_range: { min: 180, max: 340 }  # Kelvin (~-93C to 67C)
       - name: HGT
         levels: [1000, 925, 850, 700, 500, 300, 250]
-        valid_range: { min: 0, max: 20000 }  # geopotential meters
+        valid_range: { min: -500, max: 20000 }  # geopotential meters (1000 hPa heights go negative under deep lows)
       - name: UGRD
         levels: [1000, 925, 850, 700, 500, 300, 250]
         valid_range: { min: -150, max: 150 }  # m/s
@@ -38,7 +38,7 @@ collections:
 
   - id: hrrr-surface
     title: "HRRR - Surface"
-    description: "Surface-level parameters"
+    description: "Surface-level parameters. APCP is NOT a per-step amount: it is the raw NOAA accumulation (kg/m^2 = mm) since the START OF THE RUN (run total), so it only grows within a run and drops where a newer run takes over; difference consecutive steps of one run to get per-step precipitation."
     level_filter:
       level_type: surface
       level_code: 1
@@ -52,6 +52,8 @@ collections:
       - name: CIN
         levels: [surface]
         valid_range: { min: -2000, max: 0 }  # J/kg (negative)
+      # APCP (WX-111): accumulation since the start of the run ("run total"), raw NOAA values.
+      # The exact window of every stored step is in the dataset metadata (statistical_window).
       - name: APCP
         levels: [surface]
         valid_range: { min: 0, max: 500 }  # kg/m^2 (mm)
@@ -117,7 +119,7 @@ collections:
     description: "Column-integrated atmospheric parameters (PWAT, smoke) plus composite reflectivity and total cloud cover"
     level_filter:
       level_type: entire_atmosphere
-      level_code: 200
+      level_codes: [200, 10]  # PWAT/COLMD/AOTK are type 200; REFC and TCDC are type 10
     parameters:
       - name: PWAT
         levels: [entire_atmosphere]
