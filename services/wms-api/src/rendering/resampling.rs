@@ -10,11 +10,103 @@
 //!
 //! All resampling uses bilinear interpolation for smooth results.
 
-use grid_processor::LevelPlacement;
+use grid_processor::projection::NativeGrid;
+use grid_processor::{LevelPlacement, ProjectionType};
 use projection::{Geostationary, LambertConformal, Mercator, PolarStereographic};
 use tracing::debug;
+use wms_common::tile::TileBufferConfig;
+use wms_common::BoundingBox;
 
 use super::types::GoesProjectionParams;
+
+// ============================================================================
+// Output image geometry
+// ============================================================================
+
+/// How the pixel rows of an output image are spaced in latitude.
+///
+/// The bbox handed to the resamplers is always `[min_lon, min_lat, max_lon,
+/// max_lat]` in degrees; this says what lies between its top and bottom edge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowSpacing {
+    /// Rows are equally spaced in latitude: `WorldCRS84Quad` tiles and
+    /// geographic (CRS:84 / EPSG:4326) maps.
+    LinearLatitude,
+    /// Rows are equally spaced in Web Mercator y: `WebMercatorQuad` / XYZ tiles.
+    Mercator,
+}
+
+impl RowSpacing {
+    /// Row spacing of the tiles of a WMTS TileMatrixSet. Only
+    /// `WebMercatorQuad` has Mercator rows; a `WorldCRS84Quad` tile is linear
+    /// in latitude and must not be resampled with Mercator row spacing.
+    pub fn for_tile_matrix_set(tile_matrix_set: &str) -> Self {
+        if tile_matrix_set == "WebMercatorQuad" {
+            RowSpacing::Mercator
+        } else {
+            RowSpacing::LinearLatitude
+        }
+    }
+
+    /// The `use_mercator` flag of the resampling functions in this module.
+    pub fn is_mercator(self) -> bool {
+        self == RowSpacing::Mercator
+    }
+}
+
+/// A tile rendered with a pixel margin around it (wind barbs, so that a barb
+/// centred outside the tile still draws its part inside it). The render is
+/// `render_width x render_height` pixels over `render_bbox`, and the tile is
+/// its centre: rows and columns `[buffer, buffer + tile_size)`.
+#[derive(Debug, Clone, Copy)]
+pub struct BufferedTileRender {
+    /// `[min_lon, min_lat, max_lon, max_lat]` of the tile plus its margin.
+    pub render_bbox: [f32; 4],
+    pub render_width: usize,
+    pub render_height: usize,
+    /// Row spacing of the tile, and so of the whole render.
+    pub rows: RowSpacing,
+    pub buffer: TileBufferConfig,
+}
+
+/// Geometry for rendering the tile with lat/lon bounds `tile_bbox` and row
+/// spacing `rows` with `buffer`'s margin.
+///
+/// `tile_bbox` is the bbox of the tile in ITS matrix set (the caller has it:
+/// `tile_to_latlon_bounds` for WebMercatorQuad, `wgs84_tile_to_latlon_bounds`
+/// for WorldCRS84Quad). It must not be recomputed here from a z/x/y index,
+/// which means different areas in the two sets.
+pub fn buffered_tile_render(
+    tile_bbox: [f32; 4],
+    rows: RowSpacing,
+    buffer: TileBufferConfig,
+) -> BufferedTileRender {
+    let tile = BoundingBox::new(
+        tile_bbox[0] as f64,
+        tile_bbox[1] as f64,
+        tile_bbox[2] as f64,
+        tile_bbox[3] as f64,
+    );
+    // The margin is `buffer_pixels` of the tile's OWN pixels. A Mercator tile's pixels are
+    // equal steps of Mercator y, not of latitude: adding the margin in degrees there would
+    // leave the tile off-centre in the render (by 97 px at z3) and can pass the pole.
+    let expanded = match rows {
+        RowSpacing::Mercator => buffer.expanded_bbox_mercator(&tile),
+        RowSpacing::LinearLatitude => buffer.expanded_bbox(&tile),
+    };
+    BufferedTileRender {
+        render_bbox: [
+            expanded.min_x as f32,
+            expanded.min_y as f32,
+            expanded.max_x as f32,
+            expanded.max_y as f32,
+        ],
+        render_width: buffer.render_width() as usize,
+        render_height: buffer.render_height() as usize,
+        rows,
+        buffer,
+    }
+}
 
 // ============================================================================
 // Web Mercator coordinate conversions
@@ -411,6 +503,72 @@ pub fn resample_for_mercator(
 }
 
 // ============================================================================
+// Direction fields
+// ============================================================================
+
+/// Whether `parameter` is a compass direction in degrees (wind, wave, swell or current
+/// direction; GRIB2 abbreviations), whose values live on a circle: 350 and 10 are 20 degrees
+/// apart and their mean is 0, not 180.
+///
+/// Such a field must never be blended as a scalar. Resample it with
+/// [`resample_direction_with`], and do not read it from a pyramid level built with an
+/// arithmetic mean (see `render_weather_data`).
+pub fn is_direction_parameter(parameter: &str) -> bool {
+    ["WDIR", "WVDIR", "SWDIR", "DIRPW", "DIRSW", "DIRC"]
+        .iter()
+        .any(|direction| parameter.eq_ignore_ascii_case(direction))
+}
+
+/// Resample a direction field (degrees) with any of this module's resamplers, on the circle.
+///
+/// `resample` is the scalar resampling to apply (a closure over one of the `resample_*`
+/// functions with everything but the data filled in). It is run on the east and north
+/// components of the unit vector of each direction, and the two results are recombined, so
+/// neighbours of 350 and 10 give 0 where scalar bilinear interpolation gives 180. Missing data
+/// stays missing; results are in `[0, 360)`.
+pub fn resample_direction_with(
+    direction_deg: &[f32],
+    resample: impl Fn(&[f32]) -> Vec<f32>,
+) -> Vec<f32> {
+    let (east, north): (Vec<f32>, Vec<f32>) = direction_deg
+        .iter()
+        .map(|d| {
+            let (sin, cos) = (*d as f64).to_radians().sin_cos();
+            (sin as f32, cos as f32)
+        })
+        .unzip();
+    let (east, north) = (resample(&east), resample(&north));
+    east.iter()
+        .zip(&north)
+        .map(|(&e, &n)| {
+            if e.is_nan() || n.is_nan() {
+                return f32::NAN;
+            }
+            let degrees = (e as f64).atan2(n as f64).to_degrees().rem_euclid(360.0) as f32;
+            // 359.99999 rounds to 360.0 in f32
+            if degrees >= 360.0 {
+                0.0
+            } else {
+                degrees
+            }
+        })
+        .collect()
+}
+
+/// [`resample_direction_with`] when `is_direction`, plain `resample(data)` otherwise.
+pub fn resample_scalar_or_direction(
+    data: &[f32],
+    is_direction: bool,
+    resample: impl Fn(&[f32]) -> Vec<f32>,
+) -> Vec<f32> {
+    if is_direction {
+        resample_direction_with(data, resample)
+    } else {
+        resample(data)
+    }
+}
+
+// ============================================================================
 // Model-aware resampling dispatchers
 // ============================================================================
 
@@ -472,6 +630,25 @@ pub fn resample_grid_for_bbox_with_proj(
     )
 }
 
+/// The projection of a model whose grid is not laid out in degrees, from the one
+/// model -> projection table (`grid_processor::projection::NativeGrid::for_model`) that the
+/// grid reader and EDR use. `None` means a lat/lon grid (or a model the table does not know),
+/// which is placed linearly by its bounds.
+///
+/// Every resampling entry point goes through this, so a model added to (or missing from) the
+/// table behaves the same for gradient tiles, isolines, wind barbs, WMTS and WMS. It used to be
+/// a string comparison per entry point: the WMS wind-barb one knew only `hrrr` and treated NBM
+/// and NDFD as north-up lat/lon grids, and none of them knew `hrrr-subh`.
+pub fn native_grid_for_model(model: &str) -> Option<NativeGrid> {
+    [
+        ProjectionType::LambertConformal,
+        ProjectionType::PolarStereographic,
+        ProjectionType::Mercator,
+    ]
+    .into_iter()
+    .find_map(|kind| NativeGrid::for_model(model, kind))
+}
+
 /// [`resample_grid_for_bbox_with_proj`] for `data` read from a pyramid level, which `level`
 /// describes (`LevelPlacement::NATIVE` for level 0).
 ///
@@ -494,8 +671,8 @@ pub fn resample_grid_for_bbox_at_level(
     grid_uses_360: bool,
     level: LevelPlacement,
 ) -> Vec<f32> {
-    // Use Lambert Conformal resampling for HRRR and NDFD (native projection)
-    if model == "hrrr" || model == "ndfd" {
+    // Projected grids (HRRR, NDFD, NBM): resample through the grid's own projection.
+    if let Some(native) = native_grid_for_model(model) {
         debug!(
             model = model,
             use_mercator = use_mercator,
@@ -504,360 +681,123 @@ pub fn resample_grid_for_bbox_at_level(
             output_width = output_width,
             output_height = output_height,
             output_bbox = ?output_bbox,
-            "Using Lambert Conformal resampling for {}", model
+            projection = ?native,
+            "Using native-projection resampling"
         );
-        // Select the appropriate Lambert projection based on model
-        let proj = if model == "ndfd" {
-            LambertConformal::ndfd()
-        } else {
-            LambertConformal::hrrr()
+        return match (&native, use_mercator) {
+            (NativeGrid::Lambert(proj), true) => resample_lambert_to_mercator_with_proj(
+                data,
+                data_width,
+                data_height,
+                output_width,
+                output_height,
+                output_bbox,
+                proj,
+                level,
+            ),
+            (NativeGrid::Lambert(proj), false) => resample_lambert_to_geographic_with_proj(
+                data,
+                data_width,
+                data_height,
+                output_width,
+                output_height,
+                output_bbox,
+                proj,
+                level,
+            ),
+            (NativeGrid::Polar(proj), true) => resample_polar_stereo_to_mercator_with_proj(
+                data,
+                data_width,
+                data_height,
+                output_width,
+                output_height,
+                output_bbox,
+                proj,
+                level,
+            ),
+            (NativeGrid::Polar(proj), false) => resample_polar_stereo_to_geographic_with_proj(
+                data,
+                data_width,
+                data_height,
+                output_width,
+                output_height,
+                output_bbox,
+                proj,
+                level,
+            ),
+            (NativeGrid::Mercator(proj), true) => resample_mercator_to_mercator_with_proj(
+                data,
+                data_width,
+                data_height,
+                output_width,
+                output_height,
+                output_bbox,
+                proj,
+                level,
+            ),
+            (NativeGrid::Mercator(proj), false) => resample_mercator_to_geographic_with_proj(
+                data,
+                data_width,
+                data_height,
+                output_width,
+                output_height,
+                output_bbox,
+                proj,
+                level,
+            ),
         };
-
-        if use_mercator {
-            resample_lambert_to_mercator_with_proj(
-                data,
-                data_width,
-                data_height,
-                output_width,
-                output_height,
-                output_bbox,
-                &proj,
-                level,
-            )
-        } else {
-            resample_lambert_to_geographic_with_proj(
-                data,
-                data_width,
-                data_height,
-                output_width,
-                output_height,
-                output_bbox,
-                &proj,
-                level,
-            )
-        }
-    } else if model == "goes18"
-        || model == "goes19"
-        || model == "goes18-fulldisk"
-        || model == "goes19-fulldisk"
-        || model == "goes"
-    {
-        // GOES satellite data handling
-        // If goes_projection is present, data is in native geostationary projection (raw NetCDF)
-        // If goes_projection is None, data has been pre-projected to geographic (Zarr)
-        if let Some(params) = goes_projection {
-            // Native geostationary data - use projection transform
-            let proj = Geostationary::from_goes(
-                params.perspective_point_height,
-                params.semi_major_axis,
-                params.semi_minor_axis,
-                params.longitude_origin,
-                params.x_origin,
-                params.y_origin,
-                params.dx,
-                params.dy,
-                data_width,
-                data_height,
-            );
-            if use_mercator {
-                resample_geostationary_to_mercator_with_proj(
-                    data,
-                    data_width,
-                    data_height,
-                    output_width,
-                    output_height,
-                    output_bbox,
-                    &proj,
-                )
-            } else {
-                resample_geostationary_to_geographic_with_proj(
-                    data,
-                    data_width,
-                    data_height,
-                    output_width,
-                    output_height,
-                    output_bbox,
-                    &proj,
-                )
-            }
-        } else {
-            // Pre-projected geographic data (from Zarr) - treat as regular lat/lon grid
-            // This is the path for GOES data that was reprojected during ingestion
-            debug!(
-                model = model,
-                data_width = data_width,
-                data_height = data_height,
-                "GOES data from Zarr (pre-projected to geographic), using geographic resampling"
-            );
-            if use_mercator {
-                resample_for_mercator(
-                    data,
-                    data_width,
-                    data_height,
-                    output_width,
-                    output_height,
-                    output_bbox,
-                    data_bounds,
-                    grid_uses_360,
-                )
-            } else {
-                resample_from_geographic(
-                    data,
-                    data_width,
-                    data_height,
-                    output_width,
-                    output_height,
-                    output_bbox,
-                    data_bounds,
-                    grid_uses_360,
-                )
-            }
-        }
-    } else if model == "nbm-conus" {
-        // NBM CONUS uses Lambert Conformal projection
-        debug!(
-            model = model,
-            use_mercator = use_mercator,
-            data_width = data_width,
-            data_height = data_height,
-            output_bbox = ?output_bbox,
-            "Using Lambert Conformal resampling for NBM CONUS"
-        );
-        let proj = LambertConformal::nbm_conus();
-
-        if use_mercator {
-            resample_lambert_to_mercator_with_proj(
-                data,
-                data_width,
-                data_height,
-                output_width,
-                output_height,
-                output_bbox,
-                &proj,
-                level,
-            )
-        } else {
-            resample_lambert_to_geographic_with_proj(
-                data,
-                data_width,
-                data_height,
-                output_width,
-                output_height,
-                output_bbox,
-                &proj,
-                level,
-            )
-        }
-    } else if model == "nbm-alaska" {
-        // NBM Alaska uses Polar Stereographic projection
-        debug!(
-            model = model,
-            use_mercator = use_mercator,
-            data_width = data_width,
-            data_height = data_height,
-            output_bbox = ?output_bbox,
-            "Using Polar Stereographic resampling for NBM Alaska"
-        );
-        let proj = PolarStereographic::nbm_alaska();
-
-        if use_mercator {
-            resample_polar_stereo_to_mercator_with_proj(
-                data,
-                data_width,
-                data_height,
-                output_width,
-                output_height,
-                output_bbox,
-                &proj,
-                level,
-            )
-        } else {
-            resample_polar_stereo_to_geographic_with_proj(
-                data,
-                data_width,
-                data_height,
-                output_width,
-                output_height,
-                output_bbox,
-                &proj,
-                level,
-            )
-        }
-    } else if model == "nbm-hawaii" {
-        // NBM Hawaii uses Mercator projection
-        debug!(
-            model = model,
-            use_mercator = use_mercator,
-            data_width = data_width,
-            data_height = data_height,
-            output_bbox = ?output_bbox,
-            "Using Mercator resampling for NBM Hawaii"
-        );
-        let proj = Mercator::nbm_hawaii();
-
-        if use_mercator {
-            resample_mercator_to_mercator_with_proj(
-                data,
-                data_width,
-                data_height,
-                output_width,
-                output_height,
-                output_bbox,
-                &proj,
-                level,
-            )
-        } else {
-            resample_mercator_to_geographic_with_proj(
-                data,
-                data_width,
-                data_height,
-                output_width,
-                output_height,
-                output_bbox,
-                &proj,
-                level,
-            )
-        }
-    } else if model == "nbm-puertorico" {
-        // NBM Puerto Rico uses Mercator projection
-        debug!(
-            model = model,
-            use_mercator = use_mercator,
-            data_width = data_width,
-            data_height = data_height,
-            output_bbox = ?output_bbox,
-            "Using Mercator resampling for NBM Puerto Rico"
-        );
-        let proj = Mercator::nbm_puertorico();
-
-        if use_mercator {
-            resample_mercator_to_mercator_with_proj(
-                data,
-                data_width,
-                data_height,
-                output_width,
-                output_height,
-                output_bbox,
-                &proj,
-                level,
-            )
-        } else {
-            resample_mercator_to_geographic_with_proj(
-                data,
-                data_width,
-                data_height,
-                output_width,
-                output_height,
-                output_bbox,
-                &proj,
-                level,
-            )
-        }
-    } else if model == "nbm-guam" {
-        // NBM Guam uses Mercator projection
-        debug!(
-            model = model,
-            use_mercator = use_mercator,
-            data_width = data_width,
-            data_height = data_height,
-            output_bbox = ?output_bbox,
-            "Using Mercator resampling for NBM Guam"
-        );
-        let proj = Mercator::nbm_guam();
-
-        if use_mercator {
-            resample_mercator_to_mercator_with_proj(
-                data,
-                data_width,
-                data_height,
-                output_width,
-                output_height,
-                output_bbox,
-                &proj,
-                level,
-            )
-        } else {
-            resample_mercator_to_geographic_with_proj(
-                data,
-                data_width,
-                data_height,
-                output_width,
-                output_height,
-                output_bbox,
-                &proj,
-                level,
-            )
-        }
-    } else {
-        // GFS and other models use geographic (lat/lon) grids
-        if use_mercator {
-            resample_for_mercator(
-                data,
-                data_width,
-                data_height,
-                output_width,
-                output_height,
-                output_bbox,
-                data_bounds,
-                grid_uses_360,
-            )
-        } else {
-            resample_from_geographic(
-                data,
-                data_width,
-                data_height,
-                output_width,
-                output_height,
-                output_bbox,
-                data_bounds,
-                grid_uses_360,
-            )
-        }
     }
-}
 
-/// Model-aware resampling for geographic output (used for wind barbs and other non-Mercator rendering)
-///
-/// This wraps the projection-specific resampling functions to handle different grid types.
-pub fn resample_for_model_geographic(
-    data: &[f32],
-    data_width: usize,
-    data_height: usize,
-    output_width: usize,
-    output_height: usize,
-    output_bbox: [f32; 4],
-    data_bounds: [f32; 4],
-    model: &str,
-    grid_uses_360: bool,
-) -> Vec<f32> {
-    if model == "hrrr" {
-        resample_lambert_to_geographic(
-            data,
+    // Raw GOES data in its native geostationary projection (NetCDF). GOES from Zarr was
+    // reprojected to lat/lon at ingestion, carries no `goes_projection`, and is handled as a
+    // lat/lon grid below.
+    if let Some(params) = goes_projection {
+        let proj = Geostationary::from_goes(
+            params.perspective_point_height,
+            params.semi_major_axis,
+            params.semi_minor_axis,
+            params.longitude_origin,
+            params.x_origin,
+            params.y_origin,
+            params.dx,
+            params.dy,
             data_width,
             data_height,
-            output_width,
-            output_height,
-            output_bbox,
-        )
-    } else if model == "goes18"
-        || model == "goes19"
-        || model == "goes18-fulldisk"
-        || model == "goes19-fulldisk"
-        || model == "goes"
-    {
-        let satellite_lon = if model == "goes18" || model == "goes18-fulldisk" {
-            -137.2
+        );
+        return if use_mercator {
+            resample_geostationary_to_mercator_with_proj(
+                data,
+                data_width,
+                data_height,
+                output_width,
+                output_height,
+                output_bbox,
+                &proj,
+            )
         } else {
-            -75.2
+            resample_geostationary_to_geographic_with_proj(
+                data,
+                data_width,
+                data_height,
+                output_width,
+                output_height,
+                output_bbox,
+                &proj,
+            )
         };
-        resample_geostationary_to_geographic(
+    }
+
+    // GFS, MRMS, GOES from Zarr and other models use geographic (lat/lon) grids
+    if use_mercator {
+        resample_for_mercator(
             data,
             data_width,
             data_height,
             output_width,
             output_height,
             output_bbox,
-            satellite_lon,
+            data_bounds,
+            grid_uses_360,
         )
     } else {
         resample_from_geographic(
@@ -873,91 +813,72 @@ pub fn resample_for_model_geographic(
     }
 }
 
-// ============================================================================
-// Lambert Conformal projection resampling (HRRR)
-// ============================================================================
-
-/// Resample from Lambert Conformal grid (HRRR) to geographic output
-///
-/// This handles the projection transformation from HRRR's native Lambert Conformal
-/// grid to a regular lat/lon grid for WMS output.
-fn resample_lambert_to_geographic(
+/// Model-aware resampling of `data` to an image over `output_bbox` whose rows are spaced as
+/// `rows`. The one call both wind-barb paths make, for tiles of either matrix set and for
+/// plain geographic images, so the data under a pixel is always the data of that pixel's
+/// own latitude.
+pub fn resample_for_rows(
     data: &[f32],
     data_width: usize,
     data_height: usize,
     output_width: usize,
     output_height: usize,
     output_bbox: [f32; 4],
+    data_bounds: [f32; 4],
+    rows: RowSpacing,
+    model: &str,
+    grid_uses_360: bool,
 ) -> Vec<f32> {
-    let [out_min_lon, out_min_lat, out_max_lon, out_max_lat] = output_bbox;
-
-    // Create HRRR projection
-    let proj = LambertConformal::hrrr();
-
-    let mut output = vec![f32::NAN; output_width * output_height];
-
-    // For each output pixel, find the corresponding grid point in the Lambert grid
-    for out_y in 0..output_height {
-        for out_x in 0..output_width {
-            // Calculate geographic coordinates of this output pixel (pixel center)
-            let x_ratio = (out_x as f32 + 0.5) / output_width as f32;
-            let y_ratio = (out_y as f32 + 0.5) / output_height as f32;
-
-            let lon = out_min_lon + x_ratio * (out_max_lon - out_min_lon);
-            let lat = out_max_lat - y_ratio * (out_max_lat - out_min_lat); // Y is inverted
-
-            // Convert geographic to Lambert grid indices
-            // proj.geo_to_grid returns indices for the native resolution grid (e.g., 1799x1059 for HRRR)
-            let (native_i, native_j) = proj.geo_to_grid(lat as f64, lon as f64);
-
-            // The projection gives level-0 positions; a pyramid level's cells sit on level 0's as
-            // `LevelPlacement` says (block centres for mean/max, block corners for nearest).
-            let grid_i = LevelPlacement::NATIVE.index(native_i);
-            let grid_j = LevelPlacement::NATIVE.index(native_j);
-
-            // Check if within grid bounds
-            if grid_i < 0.0
-                || grid_i >= data_width as f64 - 1.0
-                || grid_j < 0.0
-                || grid_j >= data_height as f64 - 1.0
-            {
-                // Outside HRRR coverage - leave as NaN
-                continue;
-            }
-
-            // Bilinear interpolation
-            let i1 = grid_i.floor() as usize;
-            let j1 = grid_j.floor() as usize;
-            let i2 = (i1 + 1).min(data_width - 1);
-            let j2 = (j1 + 1).min(data_height - 1);
-
-            let di = grid_i - i1 as f64;
-            let dj = grid_j - j1 as f64;
-
-            // Sample four surrounding grid points
-            let v11 = data.get(j1 * data_width + i1).copied().unwrap_or(f32::NAN);
-            let v21 = data.get(j1 * data_width + i2).copied().unwrap_or(f32::NAN);
-            let v12 = data.get(j2 * data_width + i1).copied().unwrap_or(f32::NAN);
-            let v22 = data.get(j2 * data_width + i2).copied().unwrap_or(f32::NAN);
-
-            // Skip if any corner is NaN
-            if v11.is_nan() || v21.is_nan() || v12.is_nan() || v22.is_nan() {
-                continue;
-            }
-
-            // Bilinear interpolation
-            let di = di as f32;
-            let dj = dj as f32;
-            let v1 = v11 * (1.0 - di) + v21 * di;
-            let v2 = v12 * (1.0 - di) + v22 * di;
-            let value = v1 * (1.0 - dj) + v2 * dj;
-
-            output[out_y * output_width + out_x] = value;
-        }
-    }
-
-    output
+    resample_grid_for_bbox(
+        data,
+        data_width,
+        data_height,
+        output_width,
+        output_height,
+        output_bbox,
+        data_bounds,
+        rows.is_mercator(),
+        model,
+        grid_uses_360,
+    )
 }
+
+/// Model-aware resampling for geographic output: rows linear in latitude (WMS GetMap wind
+/// barbs, WorldCRS84Quad barb tiles).
+///
+/// This is [`resample_grid_for_bbox`] with `use_mercator = false`: the same projection-aware
+/// dispatch the WMTS tile path uses. It used to have a table of its own that knew `hrrr` only,
+/// so NBM (Lambert / polar stereographic / Mercator) and NDFD (Lambert) wind grids were mapped
+/// linearly across their lat/lon envelope with row 0 taken as the northern row: mirrored
+/// north-south and hundreds of km out.
+pub fn resample_for_model_geographic(
+    data: &[f32],
+    data_width: usize,
+    data_height: usize,
+    output_width: usize,
+    output_height: usize,
+    output_bbox: [f32; 4],
+    data_bounds: [f32; 4],
+    model: &str,
+    grid_uses_360: bool,
+) -> Vec<f32> {
+    resample_grid_for_bbox(
+        data,
+        data_width,
+        data_height,
+        output_width,
+        output_height,
+        output_bbox,
+        data_bounds,
+        false,
+        model,
+        grid_uses_360,
+    )
+}
+
+// ============================================================================
+// Lambert Conformal projection resampling (HRRR)
+// ============================================================================
 
 /// Resample from Lambert Conformal grid to geographic output with custom projection
 ///
@@ -1175,44 +1096,6 @@ fn resample_lambert_to_mercator_with_proj(
 // ============================================================================
 // Geostationary projection resampling (GOES)
 // ============================================================================
-
-/// Resample from Geostationary grid (GOES) to geographic output
-///
-/// This handles the projection transformation from GOES native geostationary
-/// grid to a regular lat/lon grid for WMS output.
-fn resample_geostationary_to_geographic(
-    data: &[f32],
-    data_width: usize,
-    data_height: usize,
-    output_width: usize,
-    output_height: usize,
-    output_bbox: [f32; 4],
-    satellite_lon: f64,
-) -> Vec<f32> {
-    // Create GOES projection based on satellite position and grid size (fallback if no dynamic projection)
-    // Full disk grids are 5424x5424, CONUS grids are 5000x3000
-    let is_fulldisk = data_width == 5424 && data_height == 5424;
-    let proj = if satellite_lon < -100.0 {
-        if is_fulldisk {
-            Geostationary::goes18_fulldisk()
-        } else {
-            Geostationary::goes18_conus()
-        }
-    } else if is_fulldisk {
-        Geostationary::goes19_fulldisk()
-    } else {
-        Geostationary::goes19_conus()
-    };
-    resample_geostationary_to_geographic_with_proj(
-        data,
-        data_width,
-        data_height,
-        output_width,
-        output_height,
-        output_bbox,
-        &proj,
-    )
-}
 
 /// Resample from Geostationary grid (GOES) to geographic output with custom projection
 fn resample_geostationary_to_geographic_with_proj(

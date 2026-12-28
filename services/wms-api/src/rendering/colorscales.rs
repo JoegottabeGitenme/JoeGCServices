@@ -32,9 +32,11 @@ use std::sync::RwLock;
 // Pre-computed palette cache
 // ============================================================================
 
-/// Cache for pre-computed palettes, keyed by (style_file_path, style_name).
-/// Palettes are computed once per style and reused for all subsequent renders.
-static PALETTE_CACHE: Lazy<RwLock<HashMap<(String, String), PrecomputedPalette>>> =
+/// Cache for pre-computed palettes, keyed by (style_file_path, style_name) and
+/// holding the style file revision the palette was computed from. A palette of
+/// another revision (the file was edited) is recomputed, so a colour-ramp edit
+/// takes effect without a restart.
+static PALETTE_CACHE: Lazy<RwLock<HashMap<(String, String), (String, PrecomputedPalette)>>> =
     Lazy::new(|| RwLock::new(HashMap::new()));
 
 /// Get or compute a palette for the given style.
@@ -43,13 +45,30 @@ fn get_or_compute_palette(
     style_name: &str,
     config: &StyleConfig,
 ) -> Result<PrecomputedPalette, String> {
+    get_or_compute_palette_at(
+        style_file_path,
+        style_name,
+        config,
+        &crate::tile_version::style_revision(style_file_path),
+    )
+}
+
+/// [`get_or_compute_palette`] for a known revision of the style file.
+fn get_or_compute_palette_at(
+    style_file_path: &str,
+    style_name: &str,
+    config: &StyleConfig,
+    revision: &str,
+) -> Result<PrecomputedPalette, String> {
     let cache_key = (style_file_path.to_string(), style_name.to_string());
 
     // Try to get from cache first (read lock)
     {
         let cache = PALETTE_CACHE.read().unwrap();
-        if let Some(palette) = cache.get(&cache_key) {
-            return Ok(palette.clone());
+        if let Some((cached_revision, palette)) = cache.get(&cache_key) {
+            if cached_revision == revision {
+                return Ok(palette.clone());
+            }
         }
     }
 
@@ -57,8 +76,10 @@ fn get_or_compute_palette(
     let mut cache = PALETTE_CACHE.write().unwrap();
 
     // Double-check after acquiring write lock
-    if let Some(palette) = cache.get(&cache_key) {
-        return Ok(palette.clone());
+    if let Some((cached_revision, palette)) = cache.get(&cache_key) {
+        if cached_revision == revision {
+            return Ok(palette.clone());
+        }
     }
 
     // Get the style definition
@@ -77,8 +98,8 @@ fn get_or_compute_palette(
         )
     })?;
 
-    // Cache it
-    cache.insert(cache_key, palette.clone());
+    // Cache it (replacing a palette of an older revision of the file)
+    cache.insert(cache_key, (revision.to_string(), palette.clone()));
 
     Ok(palette)
 }
@@ -265,3 +286,37 @@ pub fn render_with_style_file(
 // All layers MUST have a valid style file configured. If style loading fails,
 // the rendering will return an error rather than silently using incorrect colors.
 // This ensures consistent rendering across all tiles.
+
+#[cfg(test)]
+mod palette_cache_tests {
+    use super::*;
+
+    /// WX-057: the palette cache had no invalidation, so an edited colour ramp
+    /// was ignored until the process restarted. A palette is now tied to the
+    /// revision of the style file it was computed from.
+    #[test]
+    fn an_edited_style_file_gets_a_new_palette() {
+        let styles = concat!(env!("CARGO_MANIFEST_DIR"), "/../../config/styles");
+        let before = StyleConfig::from_file(&format!("{styles}/temperature.json")).unwrap();
+        // stands in for the same file after an edit: other stops, other colours
+        let after = StyleConfig::from_file(&format!("{styles}/cape.json")).unwrap();
+        let path = "wx057/edited-style.json";
+
+        let first = get_or_compute_palette_at(path, "default", &before, "s00000001").unwrap();
+        // same revision: served from the cache, whatever config is passed
+        let cached = get_or_compute_palette_at(path, "default", &after, "s00000001").unwrap();
+        assert_eq!(first.colors, cached.colors);
+
+        // the file changed: recomputed from the new contents
+        let second = get_or_compute_palette_at(path, "default", &after, "s00000002").unwrap();
+        let expected = after
+            .get_default_style()
+            .and_then(|(_, style)| style.compute_palette())
+            .unwrap();
+        assert_eq!(second.colors, expected.colors);
+        assert_ne!(first.colors, second.colors);
+        // and the new one is what stays cached
+        let again = get_or_compute_palette_at(path, "default", &before, "s00000002").unwrap();
+        assert_eq!(again.colors, second.colors);
+    }
+}

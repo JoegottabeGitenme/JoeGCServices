@@ -78,12 +78,12 @@ layers:
     parameter: UGRD
     title: "U-Component of Wind"
     abstract: "Eastward wind component"
-    style_file: wind.json
+    style_file: wind_component.json
     units:
       native: m/s
       display: m/s
     levels:
-      - value: "2 m above ground"
+      - value: "10 m above ground"
         default: true
       # Lower troposphere
       - value: "1000 mb"
@@ -105,12 +105,12 @@ layers:
     parameter: VGRD
     title: "V-Component of Wind"
     abstract: "Northward wind component"
-    style_file: wind.json
+    style_file: wind_component.json
     units:
       native: m/s
       display: m/s
     levels:
-      - value: "2 m above ground"
+      - value: "10 m above ground"
         default: true
       # Lower troposphere
       - value: "1000 mb"
@@ -148,7 +148,7 @@ layers:
     composite: true
     requires: [UGRD, VGRD]
     levels:
-      - value: "2 m above ground"
+      - value: "10 m above ground"
         default: true
       - value: "1000 mb"
       - value: "700 mb"
@@ -183,8 +183,9 @@ layers:
       native: gpm
       display: m
     levels:
-      # 500 mb is the default because styles/geopotential.json is tuned for it (480-600 dkm).
-      # Every other level sits outside that range and renders in the end colours.
+      # 500 mb is the default level. Each pressure surface sits in its own height range
+      # (1000 mb about 10 dkm, 10 mb about 3100 dkm), so one colour ramp cannot serve them
+      # all: `level_styles` below names the default style per level.
       - value: "500 mb"
         default: true
       # Lower troposphere
@@ -203,6 +204,23 @@ layers:
       - value: "30 mb"
       - value: "20 mb"
       - value: "10 mb"
+    # Default style per level (used when STYLES / Style is empty or "default").
+    # Keys are level values from `levels`, values are styles of `style_file`.
+    level_styles:
+      "1000 mb": height_1000mb
+      "925 mb": height_925mb
+      "850 mb": height_850mb
+      "700 mb": height_700mb
+      "500 mb": gradient
+      "300 mb": height_300mb
+      "250 mb": height_250mb
+      "200 mb": height_200mb
+      "100 mb": height_100mb
+      "70 mb": height_70mb
+      "50 mb": height_50mb
+      "30 mb": height_30mb
+      "20 mb": height_20mb
+      "10 mb": height_10mb
 
   # ==========================================================================
   # Moisture Layers
@@ -235,7 +253,7 @@ layers:
     parameter: PWAT
     title: "Precipitable Water"
     abstract: "Total column precipitable water"
-    style_file: humidity.json
+    style_file: precipitable_water.json
     units:
       native: "kg/m^2"
       display: mm
@@ -249,9 +267,9 @@ layers:
   
   - id: gfs_APCP
     parameter: APCP
-    title: "Total Precipitation"
-    abstract: "Accumulated precipitation"
-    style_file: precipitation.json
+    title: "Precipitation (6-hourly bucket)"
+    abstract: "Precipitation accumulated since the last 6-hourly reset of the run (6 h bucket, window 1-6 h; raw NOAA values, not a per-step amount)"
+    style_file: precip_accum.json
     units:
       native: "kg/m^2"
       display: mm
@@ -402,7 +420,7 @@ layers:
     parameter: ICETK
     title: "Sea Ice Thickness"
     abstract: "Average thickness of sea ice in the grid cell"
-    style_file: sea_ice.json
+    style_file: ice_thickness.json
     units:
       native: m
       display: m
@@ -414,7 +432,7 @@ layers:
     parameter: ICETMP
     title: "Sea Ice Temperature"
     abstract: "Temperature at the surface of sea ice"
-    style_file: sst.json
+    style_file: temperature.json
     units:
       native: K
       display: "°C"

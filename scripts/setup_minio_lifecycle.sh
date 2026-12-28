@@ -32,14 +32,19 @@ COMPOSE_NET="${COMPOSE_NET:-weather-wms_default}"
 ENV_FILE="${ENV_FILE:-/opt/weather-wms/.env}"
 
 # model:expiry_days  — derived from config/models/*.yaml retention.hours (+2d slack).
-# Everything except the NLDAS/GLDAS family has <=48h retention, so 3-4 days is
-# already several times the app's window.
+# Everything except the NLDAS/GLDAS family and mrms-qpe (72 h) has <=48h retention,
+# so 3-4 days is already several times the app's window.
+#
+# One line per model directory: the prefix is "grids/<model>/" with its trailing
+# slash, so "hrrr" does NOT cover "hrrr-subh" and "mrms" does NOT cover "mrms-qpe".
+# A model added to config/models/ needs its own line here.
 RULES="
 aigefs:4
 aigfs:4
 gfs:4
 gfswave:4
 hrrr:3
+hrrr-subh:3
 ndfd:3
 nbm-conus:3
 nbm-alaska:3
@@ -47,6 +52,7 @@ nbm-guam:3
 nbm-hawaii:3
 nbm-puertorico:3
 mrms:3
+mrms-qpe:5
 goes18:3
 goes19:3
 goes18-fulldisk:3

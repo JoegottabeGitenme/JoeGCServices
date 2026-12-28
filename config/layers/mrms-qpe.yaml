@@ -1,6 +1,6 @@
 # MRMS QPE Layer Configuration
 # WMS/WMTS layers for the hourly multi-sensor precipitation accumulations.
-# Layer names are {model}_{parameter}: mrms-qpe_QPE_01H, mrms-qpe_QPE_24H. (They were
+# Layer names are {model}_{parameter}: mrms-qpe_QPE_01H, mrms-qpe_QPE_24H, mrms-qpe_QPE_72H. (They were
 # mrms_QPE_01H / mrms_QPE_24H before QPE got its own model for its 72 hours of history.)
 
 model: mrms-qpe
@@ -20,7 +20,7 @@ layers:
     parameter: QPE_01H
     title: "1-Hour QPE"
     abstract: "1-hour quantitative precipitation estimate"
-    style_file: precipitation.json
+    style_file: precip_accum.json
     units:
       native: mm
       display: mm
@@ -33,7 +33,20 @@ layers:
     parameter: QPE_24H
     title: "24-Hour QPE"
     abstract: "24-hour quantitative precipitation estimate"
-    style_file: precipitation.json
+    style_file: precip_accum.json
+    units:
+      native: mm
+      display: mm
+    accumulation: true
+    levels:
+      - value: "0 m above MSL"
+        default: true
+
+  - id: mrms-qpe_QPE_72H
+    parameter: QPE_72H
+    title: "72-Hour QPE"
+    abstract: "72-hour quantitative precipitation estimate"
+    style_file: precip_accum.json
     units:
       native: mm
       display: mm

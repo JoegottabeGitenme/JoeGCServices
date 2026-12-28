@@ -87,7 +87,7 @@ layers:
     parameter: APCP01
     title: "1-Hour Precipitation"
     abstract: "Total precipitation over 1-hour period"
-    style_file: precipitation.json
+    style_file: precip_accum.json
     units:
       native: "kg/m^2"
       display: mm
@@ -100,7 +100,7 @@ layers:
     parameter: APCP06
     title: "6-Hour Precipitation"
     abstract: "Total precipitation over 6-hour period"
-    style_file: precipitation.json
+    style_file: precip_accum.json
     units:
       native: "kg/m^2"
       display: mm
@@ -211,7 +211,7 @@ layers:
       display: ft
       conversion: m_to_ft
     levels:
-      - value: "cloud base"
+      - value: "cloud ceiling"
         default: true
 
   - id: nbm_alaska_TCDC
@@ -223,7 +223,7 @@ layers:
       native: "%"
       display: "%"
     levels:
-      - value: "entire atmosphere"
+      - value: "surface"
         default: true
 
   # ==========================================================================
@@ -244,10 +244,48 @@ layers:
       - value: "surface"
         default: true
 
-  - id: nbm_alaska_PSNOW06
-    parameter: PSNOW06
-    title: "Probability of Snow"
-    abstract: "Probability of snow over 6-hour period"
+  # Precipitation-type probabilities: NBM PTYPE probability messages, instantaneous at
+  # the valid time (not a 6 h window), 0-100 %.
+  - id: nbm_alaska_PTYPE_SNOW
+    parameter: PTYPE_SNOW
+    title: "Probability of Precipitation Type: Snow"
+    abstract: "Probability of precipitation type at the valid time: snow"
+    style_file: probability.json
+    units:
+      native: "%"
+      display: "%"
+    levels:
+      - value: "surface"
+        default: true
+
+  - id: nbm_alaska_PTYPE_FZRA
+    parameter: PTYPE_FZRA
+    title: "Probability of Precipitation Type: Freezing Rain"
+    abstract: "Probability of precipitation type at the valid time: freezing rain"
+    style_file: probability.json
+    units:
+      native: "%"
+      display: "%"
+    levels:
+      - value: "surface"
+        default: true
+
+  - id: nbm_alaska_PTYPE_RAIN
+    parameter: PTYPE_RAIN
+    title: "Probability of Precipitation Type: Rain"
+    abstract: "Probability of precipitation type at the valid time: rain"
+    style_file: probability.json
+    units:
+      native: "%"
+      display: "%"
+    levels:
+      - value: "surface"
+        default: true
+
+  - id: nbm_alaska_PTYPE_ICEP
+    parameter: PTYPE_ICEP
+    title: "Probability of Precipitation Type: Ice Pellets"
+    abstract: "Probability of precipitation type at the valid time: ice pellets"
     style_file: probability.json
     units:
       native: "%"
@@ -262,9 +300,8 @@ layers:
     abstract: "Freezing rain/ice accumulation over 6-hour period"
     style_file: ice.json
     units:
-      native: m
-      display: in
-      conversion: m_to_in
+      native: "kg/m^2"
+      display: mm
     accumulation: true
     levels:
       - value: "surface"

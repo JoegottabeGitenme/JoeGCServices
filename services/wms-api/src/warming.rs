@@ -9,9 +9,11 @@ use std::time::Instant;
 use tracing::{debug, info, warn};
 use wms_common::TileCoord;
 
-use crate::rendering;
+use crate::handlers::wmts::{render_tile_png_pooled, OwnedTileRender};
 use crate::state::AppState;
-use crate::tile_version::{resolve_latest_version, TileCachePlan, TileRequestDims};
+use crate::tile_version::{
+    resolve_latest_version, tile_cache_keys, ResolvedTileDims, TileCacheKeys, TileCachePlan,
+};
 
 /// Cache warming configuration.
 #[derive(Clone, Debug)]
@@ -171,6 +173,30 @@ impl CacheWarmer {
     }
 }
 
+/// The cache keys and dimensions of a warmed tile: those of the GetTile request
+/// `FORECAST=<hour>` on the layer, without `ELEVATION`, for a WebMercatorQuad
+/// tile. Built with the functions GetTile itself uses
+/// ([`ResolvedTileDims::for_request`], [`tile_cache_keys`]); warming used to
+/// format its own L1 key and leave the default level out of the suffix, so
+/// neither the L1 nor the L2 entry it wrote could be read by any request.
+pub fn warming_dims(
+    is_observation: bool,
+    forecast_hour: u32,
+    default_level: Option<&str>,
+) -> ResolvedTileDims {
+    ResolvedTileDims::for_request(
+        is_observation,
+        None,
+        None,
+        Some(forecast_hour),
+        None,
+        default_level,
+    )
+}
+
+/// The TileMatrixSet warming renders: XYZ / WebMercatorQuad tiles.
+pub const WARMING_TILE_MATRIX_SET: &str = "WebMercatorQuad";
+
 /// Warm a single tile by rendering it and storing in cache.
 async fn warm_single_tile(
     state: &Arc<AppState>,
@@ -179,9 +205,6 @@ async fn warm_single_tile(
     coord: TileCoord,
     forecast_hour: u32,
 ) -> WarmResult {
-    use storage::CacheKey;
-    use wms_common::{BoundingBox, CrsCode};
-
     // Parse layer name (format: "model_parameter")
     let parts: Vec<&str> = layer.split('_').collect();
     if parts.len() < 2 {
@@ -193,14 +216,23 @@ async fn warm_single_tile(
     // canonical name from config to match database storage (CF NetCDF uses mixed-case)
     let mut parameter = parts[1..].join("_").to_uppercase();
 
-    // Get default level from layer config for consistent data selection
-    let (layer_configured, default_level): (bool, Option<String>) = {
+    // Get default level and style file from the layer config registry (single
+    // source of truth, as GetTile). A layer named in CACHE_WARMING_LAYERS that
+    // is not configured cannot be rendered; report it instead of panicking.
+    let (default_level, style_file, config_revision): (Option<String>, String, String) = {
         let configs = state.layer_configs.read().await;
-        if let Some(lc) = configs.get_layer_by_param(model, &parameter) {
-            parameter = lc.parameter.clone();
-            (true, lc.default_level().map(|s| s.to_string()))
-        } else {
-            (false, None)
+        match configs.get_layer_by_param(model, &parameter) {
+            Some(lc) => {
+                parameter = lc.parameter.clone();
+                (
+                    lc.default_level().map(|s| s.to_string()),
+                    configs.get_style_path(lc),
+                    configs.config_revision(model).to_string(),
+                )
+            }
+            None => {
+                return WarmResult::Failed(format!("Layer '{}' is not configured", layer));
+            }
         }
     };
 
@@ -208,21 +240,21 @@ async fn warm_single_tile(
     // (the newest run holding that hour is rendered), so the key carries the run
     // the same way GetTile's does; otherwise warmed tiles would never be found,
     // or would outlive the run they were rendered from. See `tile_version`.
-    let dims = TileRequestDims {
-        is_observation: state.model_dimensions.is_observation(model),
-        observation_time: None,
-        run: None,
-        forecast_hour: Some(forecast_hour),
-        elevation: None,
-    };
-    let latest_version = if layer_configured && dims.needs_latest_lookup() {
+    let resolved_dims = warming_dims(
+        state.model_dimensions.is_observation(model),
+        forecast_hour,
+        default_level.as_deref(),
+    );
+    let dims = resolved_dims.dims();
+    let latest_version = if dims.needs_latest_lookup() {
         resolve_latest_version(
             &state.catalog,
             &state.latest_versions,
             model,
             &parameter,
             Some(forecast_hour),
-            default_level.as_deref(),
+            resolved_dims.elevation.as_deref(),
+            resolved_dims.run,
         )
         .await
     } else {
@@ -234,26 +266,20 @@ async fn warm_single_tile(
         ..
     } = dims.cache_plan(latest_version.as_ref());
 
-    let cache_key = CacheKey::new(
-        layer,
-        style,
-        CrsCode::Epsg3857,
-        BoundingBox::new(coord.x as f64, coord.y as f64, coord.z as f64, 0.0),
-        256,
-        256,
-        dimension_suffix.clone(),
-        "png",
-    );
-
-    // Build string key for L1 cache
-    let cache_key_str = format!(
-        "{}:{}:EPSG:3857:{}_{}_{}:{}",
+    // The keys GetTile looks up, from the function GetTile builds them with.
+    let TileCacheKeys {
+        l1: cache_key_str,
+        l2: cache_key,
+    } = tile_cache_keys(
+        WARMING_TILE_MATRIX_SET,
         layer,
         style,
         coord.z,
         coord.x,
         coord.y,
-        dimension_suffix.as_deref().unwrap_or("current")
+        dimension_suffix.as_deref(),
+        &style_file,
+        &config_revision,
     );
 
     // Check if already in L1 cache
@@ -264,7 +290,7 @@ async fn warm_single_tile(
 
     // Check if already in L2 cache
     {
-        let mut cache = state.cache.lock().await;
+        let mut cache = state.cache.clone();
         if let Ok(Some(_)) = cache.get(&cache_key).await {
             debug!(layer = %layer, z = coord.z, x = coord.x, y = coord.y, "Already in L2 cache");
             return WarmResult::AlreadyCached;
@@ -274,86 +300,23 @@ async fn warm_single_tile(
     // Not cached - render the tile
     debug!(layer = %layer, z = coord.z, x = coord.x, y = coord.y, hour = forecast_hour, "Rendering tile for warming");
 
-    // Get tile bounding box
-    let latlon_bbox = wms_common::tile::tile_to_latlon_bounds(&coord);
-    let bbox_array = [
-        latlon_bbox.min_x as f32,
-        latlon_bbox.min_y as f32,
-        latlon_bbox.max_x as f32,
-        latlon_bbox.max_y as f32,
-    ];
-
-    // Render the tile based on layer type
-    let result = if parameter == "WIND_BARBS" {
-        // Get wind barbs style file
-        let wind_style_file = state
-            .layer_configs
-            .read()
-            .await
-            .get_style_file_for_parameter(model, "WIND_BARBS");
-        rendering::render_wind_barbs_tile_with_level(
-            &state.catalog,
-            &state.grid_processor_factory,
-            model,
-            Some(coord),
-            256,
-            256,
-            bbox_array,
-            Some(forecast_hour),
-            default_level.as_deref(), // Use default level
-            Some(&wind_style_file),
-            None, // Use default style
-        )
-        .await
-    } else if style == "isolines" {
-        let style_config_dir =
-            std::env::var("STYLE_CONFIG_DIR").unwrap_or_else(|_| "./config/styles".to_string());
-        let style_file = format!("{}/temperature.json", style_config_dir);
-        rendering::render_isolines_tile_with_level(
-            &state.catalog,
-            &state.grid_processor_factory,
-            model,
-            &parameter,
-            Some(coord), // tile_coord
-            256,
-            256,
-            bbox_array,
-            &style_file,
-            "isolines",               // style name within the file
-            Some(forecast_hour),      // forecast_hour
-            None,                     // observation_time - warming uses forecast_hour
-            default_level.as_deref(), // Use default level
-            true,                     // use_mercator
-        )
-        .await
-    } else {
-        // Get style file from layer config registry (single source of truth)
-        let style_file = state
-            .layer_configs
-            .read()
-            .await
-            .get_style_file_for_parameter(model, &parameter);
-        // Check if model requires full grid reads (non-geographic projection)
-        let requires_full_grid = state.model_dimensions.requires_full_grid(model);
-
-        rendering::render_weather_data_with_level(
-            &state.catalog,
-            &state.metrics,
-            &state.grid_processor_factory,
-            model,
-            &parameter,
-            Some(forecast_hour),
-            default_level.as_deref(), // Use default level for consistent data selection
-            256,
-            256,
-            Some(bbox_array),
-            &style_file,
-            Some(style), // style_name
-            true,        // use_mercator
-            requires_full_grid,
-        )
-        .await
-    };
+    // Render with the renderer GetTile uses, from the dimensions the key was
+    // built from, so the warmed entry holds what GetTile would have rendered.
+    // On the render pool, like every other tile render: warming must not block
+    // the async workers the first requests are served by.
+    let result = render_tile_png_pooled(
+        state.clone(),
+        OwnedTileRender {
+            model: model.to_string(),
+            parameter: parameter.to_string(),
+            style: style.to_string(),
+            style_file: style_file.to_string(),
+            tile_matrix_set: WARMING_TILE_MATRIX_SET.to_string(),
+            coord,
+            dims: resolved_dims.clone(),
+        },
+    )
+    .await;
 
     match result {
         Ok(tile_data) => {
@@ -366,7 +329,7 @@ async fn warm_single_tile(
 
             // Store in L2 cache
             {
-                let mut cache = state.cache.lock().await;
+                let mut cache = state.cache.clone();
                 if let Err(e) = cache.set(&cache_key, &tile_data, entry_ttl).await {
                     warn!(error = %e, layer = %layer, "Failed to store in L2 cache");
                 }

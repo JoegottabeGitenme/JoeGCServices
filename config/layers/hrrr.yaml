@@ -51,7 +51,7 @@ layers:
     parameter: UGRD
     title: "U-Component of Wind"
     abstract: "Eastward wind component at 10m above ground"
-    style_file: wind.json
+    style_file: wind_component.json
     units:
       native: m/s
       display: m/s
@@ -63,7 +63,7 @@ layers:
     parameter: VGRD
     title: "V-Component of Wind"
     abstract: "Northward wind component at 10m above ground"
-    style_file: wind.json
+    style_file: wind_component.json
     units:
       native: m/s
       display: m/s
@@ -134,9 +134,9 @@ layers:
 
   - id: hrrr_APCP
     parameter: APCP
-    title: "Total Precipitation"
-    abstract: "Accumulated precipitation"
-    style_file: precipitation.json
+    title: "Precipitation (run total)"
+    abstract: "Precipitation accumulated since the start of the run (run total; raw NOAA values, not a per-step amount)"
+    style_file: precip_accum.json
     units:
       native: "kg/m^2"
       display: mm
@@ -248,6 +248,46 @@ layers:
     units:
       native: W/m^2
       display: W/m^2
+    levels:
+      - value: "surface"
+        default: true
+
+  # ==========================================================================
+  # Convection (ingested and styled; exposed as layers for WX-127)
+  # ==========================================================================
+
+  - id: hrrr_REFC
+    parameter: REFC
+    title: "Composite Reflectivity"
+    abstract: "Maximum simulated radar reflectivity in the column"
+    style_file: reflectivity.json
+    units:
+      native: dBZ
+      display: dBZ
+    levels:
+      - value: "entire atmosphere"
+        default: true
+
+  - id: hrrr_CAPE
+    parameter: CAPE
+    title: "CAPE"
+    abstract: "Surface-based Convective Available Potential Energy - indicates thunderstorm potential"
+    style_file: cape.json
+    units:
+      native: "J/kg"
+      display: "J/kg"
+    levels:
+      - value: "surface"
+        default: true
+
+  - id: hrrr_CIN
+    parameter: CIN
+    title: "CIN"
+    abstract: "Surface-based Convective Inhibition - energy barrier to convection initiation"
+    style_file: cin.json
+    units:
+      native: "J/kg"
+      display: "J/kg"
     levels:
       - value: "surface"
         default: true

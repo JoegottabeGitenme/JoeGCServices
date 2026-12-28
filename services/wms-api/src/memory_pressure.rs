@@ -21,6 +21,46 @@ pub struct MemoryPressureMonitor {
     target: f64,
     /// Check interval
     check_interval: Duration,
+    /// When the chunk cache was last cleared under pressure
+    last_chunk_clear: std::sync::Mutex<Option<std::time::Instant>>,
+}
+
+/// Minimum time between two pressure-triggered evictions of the chunk cache.
+///
+/// Freed memory is returned to the allocator, not necessarily to the OS, so
+/// RSS need not fall after an eviction; the monitor then finds the process
+/// still above the threshold at the next check and would evict again, every
+/// 30 s, for as long as RSS stayed high. One eviction per cool-down bounds
+/// that.
+pub const CHUNK_CACHE_CLEAR_COOLDOWN: Duration = Duration::from_secs(300);
+
+/// Whether a pressure pass should evict from the chunk cache.
+///
+/// The eviction is partial (WX-142): the least recently used chunks go until
+/// the cache holds half of its byte budget
+/// (`ChunkCache::evict_lru_to_half_budget`), so the chunks of the tiles being
+/// rendered right now stay. It used to be a clear of the whole cache (4 GiB
+/// in production).
+///
+/// `bytes_to_free` is how far RSS is above the target, `chunk_cache_bytes`
+/// what the cache holds, `chunk_cache_budget` its byte limit,
+/// `since_last_eviction` the time since the previous pressure eviction
+/// (`None`: never).
+pub fn should_evict_chunk_cache(
+    bytes_to_free: u64,
+    chunk_cache_bytes: u64,
+    chunk_cache_budget: u64,
+    since_last_eviction: Option<Duration>,
+    cooldown: Duration,
+) -> bool {
+    if bytes_to_free == 0 {
+        return false;
+    }
+    // Eviction stops at half the budget: a cache at or below it has nothing to give.
+    if chunk_cache_bytes <= chunk_cache_budget / 2 {
+        return false;
+    }
+    since_last_eviction.is_none_or(|elapsed| elapsed >= cooldown)
 }
 
 impl MemoryPressureMonitor {
@@ -46,6 +86,7 @@ impl MemoryPressureMonitor {
             threshold,
             target,
             check_interval: Duration::from_secs(check_interval_secs),
+            last_chunk_clear: std::sync::Mutex::new(None),
         }
     }
 
@@ -137,19 +178,40 @@ impl MemoryPressureMonitor {
 
         // Evict from chunk cache first (largest entries)
         if chunk_stats.memory_bytes > 0 {
-            // Calculate percentage to evict based on how much we need to free
-            // If we need to free more than the chunk cache has, evict all of it
-            let evict_ratio = (bytes_to_free as f64 / chunk_stats.memory_bytes as f64).min(0.5);
-            if evict_ratio > 0.1 {
-                // Clear chunk cache completely (no partial eviction API)
-                let (evicted, _bytes) = self.state.grid_processor_factory.clear_chunk_cache().await;
+            let chunk_cache = self.state.grid_processor_factory.chunk_cache();
+            let chunk_budget = chunk_cache.read().await.memory_limit() as u64;
+            let since_last_clear = self
+                .last_chunk_clear
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .map(|at| at.elapsed());
+            if should_evict_chunk_cache(
+                bytes_to_free,
+                chunk_stats.memory_bytes,
+                chunk_budget,
+                since_last_clear,
+                CHUNK_CACHE_CLEAR_COOLDOWN,
+            ) {
+                // Partial eviction: least recently used chunks, down to half the budget
+                let (evicted, freed_bytes) = chunk_cache.write().await.evict_lru_to_half_budget();
+                *self
+                    .last_chunk_clear
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
                 total_evicted += evicted;
                 info!(
                     evicted_entries = evicted,
-                    evict_ratio = format!("{:.0}%", evict_ratio * 100.0),
-                    "Cleared chunk cache"
+                    freed_mb = freed_bytes / (1024 * 1024),
+                    chunk_budget_mb = chunk_budget / (1024 * 1024),
+                    "Evicted least recently used chunks down to half the chunk cache budget"
                 );
                 metrics::counter!("memory_pressure_chunk_evictions").increment(evicted as u64);
+            } else if since_last_clear.is_some_and(|elapsed| elapsed < CHUNK_CACHE_CLEAR_COOLDOWN) {
+                debug!(
+                    chunk_cache_mb = chunk_cache_mb,
+                    "Chunk cache was evicted recently; not evicting from it again yet"
+                );
+                metrics::counter!("memory_pressure_chunk_clear_skipped").increment(1);
             }
         }
 
@@ -255,4 +317,42 @@ fn get_process_rss() -> u64 {
         }
     }
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const GIB: u64 = 1024 * 1024 * 1024;
+
+    /// WX-142: RSS that stays above the threshold after an eviction must not
+    /// evict from the (refilling) chunk cache again at every 30 s check, and
+    /// the eviction is partial: only a cache above half its budget gives.
+    #[test]
+    fn the_chunk_cache_is_not_evicted_again_within_the_cooldown() {
+        let cooldown = CHUNK_CACHE_CLEAR_COOLDOWN;
+        let budget = 4 * GIB;
+        let evict =
+            |to_free, held, since| should_evict_chunk_cache(to_free, held, budget, since, cooldown);
+        // first time under pressure: evict
+        assert!(evict(2 * GIB, 4 * GIB, None));
+        // 30 s later, RSS unchanged, cache refilling: leave it
+        assert!(!evict(2 * GIB, 3 * GIB, Some(Duration::from_secs(30))));
+        assert!(!evict(
+            2 * GIB,
+            4 * GIB,
+            Some(cooldown - Duration::from_secs(1))
+        ));
+        // after the cool-down it may be evicted again
+        assert!(evict(2 * GIB, 4 * GIB, Some(cooldown)));
+        // nothing to gain: empty cache, nothing to free, or a cache that is
+        // already at or below half its budget (where the eviction stops)
+        assert!(!evict(2 * GIB, 0, None));
+        assert!(!evict(0, 4 * GIB, None));
+        assert!(!evict(2 * GIB, 2 * GIB, None));
+        assert!(evict(2 * GIB, 2 * GIB + 1, None));
+        // a small overshoot is worth a partial eviction (it was not worth a full clear)
+        assert!(evict(GIB / 4, 4 * GIB, None));
+        assert!(cooldown >= Duration::from_secs(120));
+    }
 }

@@ -27,7 +27,8 @@ grid-processor = { path = "../../crates/grid-processor" }
 tokio = { workspace = true }
 axum = { workspace = true }
 tower = { workspace = true }
-tower-http = { workspace = true }
+# catch-panic: a handler panic is a 500 response, not a dropped connection (WX-058)
+tower-http = { workspace = true, features = ["catch-panic"] }
 
 serde = { workspace = true }
 serde_json = { workspace = true }

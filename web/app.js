@@ -11,6 +11,10 @@
 // - Otherwise (production/K8s) -> use relative URLs (same origin)
 const IS_LOCAL_DEV = window.location.port === '8000';
 const API_BASE = IS_LOCAL_DEV ? 'http://localhost:8080' : '';
+// Operator routes (/api/admin/*) are served by the wms-api admin listener (ADMIN_BIND_ADDR), not the
+// public port. Deployed: same origin, the proxy routes /api/admin/ to it. Local dev: publish the admin
+// port on localhost:8090 and set ADMIN_CORS_ORIGINS=http://localhost:8000 on wms-api.
+const ADMIN_BASE = IS_LOCAL_DEV ? 'http://localhost:8090' : '';
 const EDR_URL = IS_LOCAL_DEV ? 'http://localhost:8083/edr' : '/edr';
 
 let map;
@@ -1179,7 +1183,7 @@ const SERVICE_CHECKS = {
     edr: { url: EDR_URL },
     // wms-api proxies the ingester's /status and answers 200 with an "error" field when it is unreachable
     ingester: {
-        url: `${API_BASE}/api/admin/ingestion/active`,
+        url: `${ADMIN_BASE}/api/admin/ingestion/active`,
         isOnline: async response => !(await response.json()).error
     }
 };
@@ -1844,45 +1848,51 @@ function buildGetFeatureInfoUrl(layer, bounds, width, height, x, y) {
     const sw = bounds.getSouthWest();
     const ne = bounds.getNorthEast();
     
-    // Determine CRS based on protocol
-    const crs = selectedProtocol === 'wmts' ? 'EPSG:3857' : 'EPSG:4326';
-    
-    // Convert bounds to bbox string based on CRS
-    let bbox;
-    if (crs === 'EPSG:3857') {
-        // Convert lat/lng to Web Mercator
-        const swMerc = latLngToWebMercator(sw.lat, sw.lng);
-        const neMerc = latLngToWebMercator(ne.lat, ne.lng);
-        bbox = `${swMerc.x},${swMerc.y},${neMerc.x},${neMerc.y}`;
-    } else {
-        bbox = `${sw.lng},${sw.lat},${ne.lng},${ne.lat}`;
-    }
-    
-    // Determine TIME parameter based on layer mode
-    let timeValue;
-    if (layerTimeMode === 'observation') {
-        timeValue = currentObservationTime || '';
-    } else {
-        timeValue = currentForecastHour.toString();
-    }
-    
+    // The click is a pixel of the Leaflet map, which is drawn in Web Mercator in
+    // both protocol modes (WMS GetMap is requested with CRS=EPSG:3857 as well), so
+    // the query describes that same map: EPSG:3857 and a BBOX in metres. With
+    // VERSION=1.3.0 + CRS=EPSG:4326 the BBOX would have to be lat,lon ordered (the
+    // lon,lat BBOX sent before named a different place), and a pixel row would be
+    // mapped linearly in latitude instead of along the Mercator axis.
+    const crs = 'EPSG:3857';
+    const swMerc = latLngToWebMercator(sw.lat, sw.lng);
+    const neMerc = latLngToWebMercator(ne.lat, ne.lng);
+    const bbox = `${swMerc.x},${swMerc.y},${neMerc.x},${neMerc.y}`;
+
     const params = new URLSearchParams({
         SERVICE: 'WMS',
         REQUEST: 'GetFeatureInfo',
         VERSION: '1.3.0',
         LAYERS: layer,
         QUERY_LAYERS: layer,
-        STYLES: selectedStyle || 'default',
+        STYLES: selectedStyle || '',
         CRS: crs,
         BBOX: bbox,
         WIDTH: width.toString(),
         HEIGHT: height.toString(),
         I: x.toString(),
         J: y.toString(),
-        INFO_FORMAT: 'application/json',
-        TIME: timeValue
+        INFO_FORMAT: 'application/json'
     });
-    
+
+    // The same dimension parameters as the GetMap / GetTile that drew the map
+    // (see buildWmsUrl): TIME for observation layers, RUN + FORECAST for forecast
+    // layers. (TIME=<hour> on a forecast layer is a legacy form the server still
+    // reads, but it cannot name the run.)
+    if (layerTimeMode === 'observation') {
+        if (currentObservationTime) {
+            params.set('TIME', currentObservationTime);
+        }
+    } else {
+        if (currentRun) {
+            params.set('RUN', currentRun);
+        }
+        const forecastHour = (currentForecastHour !== undefined && currentForecastHour !== null)
+            ? currentForecastHour
+            : 0;
+        params.set('FORECAST', forecastHour.toString());
+    }
+
     // Add elevation if set
     if (currentElevation) {
         params.set('ELEVATION', currentElevation);
@@ -2298,7 +2308,7 @@ function toggleDataSection(sectionId) {
 
 async function fetchDatabaseTree() {
     try {
-        const response = await fetch(`${API_BASE}/api/admin/database/details`);
+        const response = await fetch(`${ADMIN_BASE}/api/admin/database/details`);
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
         
         const data = await response.json();
@@ -2412,7 +2422,7 @@ async function toggleDbParamNode(nodeId, modelName, paramName) {
         // Fetch datasets if not already loaded
         if (childrenEl && childrenEl.querySelector('.tree-loading')) {
             try {
-                const response = await fetch(`${API_BASE}/api/admin/database/datasets/${modelName}/${paramName}`);
+                const response = await fetch(`${ADMIN_BASE}/api/admin/database/datasets/${modelName}/${paramName}`);
                 if (!response.ok) throw new Error(`HTTP ${response.status}`);
                 
                 const datasets = await response.json();

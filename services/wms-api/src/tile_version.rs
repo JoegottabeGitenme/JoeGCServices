@@ -4,10 +4,10 @@
 //! # Why
 //!
 //! A tile requested without a time resolves to the newest dataset the catalog
-//! holds: the newest radar scan or satellite image, or for a model layer the
-//! newest run (the RUN dimension is parsed but never honoured by GetTile, so
-//! even a tile with an explicit FORECAST hour comes from the newest run that
-//! has that hour). The tile cache key used to carry no trace of that choice, so
+//! holds: the newest radar scan or satellite image, or for a model layer
+//! without `RUN` the newest run that has the requested FORECAST hour. (A tile
+//! WITH `RUN` is drawn from that run; its dataset is resolved the same way, so
+//! its key names the run too.) The tile cache key used to carry no trace of that choice, so
 //! a request without a time was keyed with the literal `current` and the entry
 //! lived for the full L1 (5 min) / L2 Redis (1 h) TTL. After new data arrived,
 //! the server kept answering with the old tile ("x-cache: L2-HIT") for up to
@@ -66,11 +66,11 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
-use storage::{Catalog, CatalogEntry};
+use storage::{CacheKey, Catalog, CatalogEntry, ParameterAvailability};
 use tokio::sync::Mutex as AsyncMutex;
 use tracing::debug;
 use wms_common::cache_control::{TimeSelection, LATEST_MAX_AGE_SECS};
-use wms_common::WmsResult;
+use wms_common::{BoundingBox, CrsCode, WmsResult};
 
 /// How long a resolved version is reused before the catalog is asked again.
 ///
@@ -113,13 +113,18 @@ pub const UNRESOLVED_VERSION: &str = "unresolved";
 /// cell: about 1.5 km at MRMS level 2. 2 draws it where it is. 2 still drew the low-zoom tiles of
 /// projected layers (HRRR, NBM, ...) from their pyramid levels by scaling indices by the width
 /// ratio, which ignores that a level cell is centred on its block: up to 1.5 native cells (about
-/// 4.5 km) off at HRRR level 2. 3 places them by the level's factor and downsampling method. A
+/// 4.5 km) off at HRRR level 2. 3 places them by the level's factor and downsampling method. 3
+/// still rendered `WorldCRS84Quad` tiles with Web Mercator row spacing (and their wind barbs for
+/// the area of the Web Mercator tile with the same index); 4 renders them linear in latitude
+/// over their own bbox. 4 also places wind barbs of Web Mercator tiles in Mercator rows (3 added
+/// the render margin in degrees of latitude and sampled U/V linearly in latitude: barbs up to
+/// 97 px off at z3), and resamples NBM/NDFD/hrrr-subh through their own projection everywhere. A
 /// tile cached by an older revision has a key of its own that nothing reads, and ages out through
 /// the normal TTL.
 ///
 /// Bump it with any change that moves where a tile draws its data. Like the other parts of the
 /// key it contains no `:` or glob characters.
-pub const TILE_GEOMETRY: &str = "g3";
+pub const TILE_GEOMETRY: &str = "g4";
 
 /// The parameter name of the composite wind barb layers.
 pub const WIND_BARBS_PARAMETER: &str = "WIND_BARBS";
@@ -191,23 +196,21 @@ impl LatestVersion {
     }
 }
 
-/// Identifies the dataset a latest request resolves to: run, forecast hour and
-/// minute. Contains no `:` or glob characters, so it is safe inside both the
+/// Identifies the dataset a latest request resolves to: run, forecast hour,
+/// minute and (WX-141) the ingest that produced it, so re-ingesting the same
+/// run and hour - corrected or re-downloaded data upserts the same catalog
+/// row - is a new token and the tiles of the replaced data are not read again.
+/// Contains no `:` or glob characters, so it is safe inside both the
 /// `:`-separated L1 key and a Redis key.
 pub fn version_token(entry: &CatalogEntry) -> String {
-    format!(
-        "r{}f{}m{}",
-        entry.reference_time.timestamp(),
-        entry.forecast_hour,
-        entry.forecast_minute
-    )
+    entry.version_token()
 }
 
 /// The dimension part of a tile cache key.
 ///
 /// Keys for explicit requests keep their original shape (`t6`, `obs1700000000`,
 /// `t6_2_m_above_ground`, an elevation alone, or none) here. The cache plan appends the
-/// geometry revision (`.g3`) afterwards, so tiles cached under the old level geometry are
+/// geometry revision ([`TILE_GEOMETRY`]) afterwards, so tiles cached under the old level geometry are
 /// never read. A latest request that
 /// resolved to a `version` gets `@<version>` appended, which is what makes new
 /// data a new key.
@@ -287,10 +290,50 @@ pub struct TileCachePlan {
     pub entry_ttl: Option<Duration>,
 }
 
+/// How an explicit observation `TIME` relates to the times the layer holds.
+///
+/// A scan time that does not exist (yet) used to be answered with the nearest
+/// scan and cached, at the CDN and in Redis, as if the URL named it: for an
+/// hour the URL of a minute whose scan had not been ingested kept returning
+/// the previous scan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TimeMatch {
+    /// The requested time is one the layer advertises (or no time was
+    /// requested): the URL names what it returns.
+    #[default]
+    Exact,
+    /// The request was answered with the nearest advertised time (within the
+    /// tolerance). The dimensions, and so the key, carry THAT time; only the
+    /// response for the requested URL must stay short-lived, because a scan
+    /// nearer to the requested time may still arrive.
+    Snapped,
+    /// The layer's times could not be read, so the request was passed through
+    /// and the catalog picks the nearest scan, whichever that is. Neither the
+    /// response nor the cache entry may live long.
+    Unverified,
+}
+
+impl TileCachePlan {
+    /// The plan for a request whose explicit observation `TIME` matched the
+    /// layer's times as `time_match`.
+    pub fn for_time_match(mut self, time_match: TimeMatch) -> Self {
+        match time_match {
+            TimeMatch::Exact => {}
+            TimeMatch::Snapped => self.selection = TimeSelection::Latest,
+            TimeMatch::Unverified => {
+                self.selection = TimeSelection::Latest;
+                self.entry_ttl = Some(unresolved_ttl());
+            }
+        }
+        self
+    }
+}
+
 impl TileRequestDims<'_> {
     /// Whether the dataset must be looked up to build the key: the request left
-    /// it to the server (no `TIME` on an observation layer; any forecast-model
-    /// layer, whose run GetTile never pins).
+    /// it to the server (no `TIME` on an observation layer), or it is a
+    /// forecast-model layer, whose key always carries the resolved run and
+    /// hour (the newest run without `RUN`, the named run with it).
     pub fn needs_latest_lookup(&self) -> bool {
         if self.is_observation {
             self.observation_time.is_none()
@@ -304,21 +347,24 @@ impl TileRequestDims<'_> {
     /// `latest` is what [`resolve_latest_version`] returned; it is ignored when
     /// [`Self::needs_latest_lookup`] is false.
     ///
-    /// - Observation layer: explicit exactly when `TIME` was given.
-    /// - Forecast layer: GetTile discards RUN (the catalog picks the newest run
-    ///   that has the hour), so a tile is latest by default. It is explicit
-    ///   when RUN was given AND the dataset resolved is that very run: then the
-    ///   URL names what it returns, and a long CDN lifetime is as correct as
-    ///   for a pinned scan. When a newer run has landed the tile shows that
-    ///   newer run, so it is latest again. (The memo can lag the catalog by
-    ///   [`VERSION_MEMO_TTL`], so for that long after a run lands a request for
-    ///   the previous run may still be classified explicit while rendering the
-    ///   new one; before this change such a URL was cached for an hour
-    ///   regardless.)
+    /// - Observation layer: explicit exactly when `TIME` was given. (Whether
+    ///   that time is one the layer has is applied on top by
+    ///   [`ResolvedTileDims::cache_plan`], see [`TimeMatch`].)
+    /// - Forecast layer: without RUN the catalog picks the newest run that has
+    ///   the hour, so the tile is latest. With RUN the renderer draws that run
+    ///   (`rendering::find_run_dataset`) and `latest` must be the version of
+    ///   that run's dataset ([`resolve_latest_version`] with the same `run`):
+    ///   the tile is explicit when the resolved dataset is from the requested
+    ///   run, i.e. the URL names what it returns, and a long CDN lifetime is
+    ///   as correct as for a pinned scan. A RUN whose dataset could not be
+    ///   resolved (not in the catalog, or the catalog is unreachable) is
+    ///   short-lived.
     ///
     /// The version token is appended to the key whenever a lookup was made,
     /// even for an explicit RUN, so a RUN-pinned request and the plain latest
-    /// request share one entry only while they really are the same tile.
+    /// request share one entry exactly while they are the same dataset. An
+    /// unresolved RUN-pinned request still names its run in the key, so its
+    /// short-lived entry is never read for another run.
     /// [`TILE_GEOMETRY`] ends every key.
     pub fn cache_plan(&self, latest: Option<&LatestVersion>) -> TileCachePlan {
         let looked_up = self.needs_latest_lookup();
@@ -333,18 +379,20 @@ impl TileRequestDims<'_> {
             TimeSelection::from_explicit(run_matches)
         };
 
-        let version = if looked_up {
-            Some(latest.map_or(UNRESOLVED_VERSION, |v| v.token.as_str()))
-        } else {
-            None
-        };
+        let version: Option<String> = looked_up.then(|| match (latest, self.run) {
+            (Some(resolved), _) => resolved.token.clone(),
+            (None, Some(run)) if !self.is_observation => {
+                format!("{UNRESOLVED_VERSION}-r{}", run.timestamp())
+            }
+            (None, _) => UNRESOLVED_VERSION.to_string(),
+        });
         let unresolved = looked_up && latest.is_none();
 
         let dimensions = tile_dimension_suffix(
             self.forecast_hour,
             self.observation_time,
             self.elevation,
-            version,
+            version.as_deref(),
         );
         TileCachePlan {
             selection,
@@ -357,12 +405,212 @@ impl TileRequestDims<'_> {
     }
 }
 
+/// The dimensions of a tile request as GetTile resolves them, owned so they can
+/// travel to the tasks that render the same tile set later (neighbour prefetch)
+/// or without a request (startup warming).
+///
+/// The one rule it exists for: a request without `ELEVATION` is a request for
+/// the layer's default level, and that level is part of the key. GetTile
+/// substitutes it before building the key, so every other writer of the tile
+/// caches has to as well. Prefetch and warming used to build their keys with
+/// `elevation: None` and wrote entries no request could read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedTileDims {
+    pub is_observation: bool,
+    pub observation_time: Option<DateTime<Utc>>,
+    pub run: Option<DateTime<Utc>>,
+    pub forecast_hour: Option<u32>,
+    /// The requested `ELEVATION`, or the layer's default level without one.
+    pub elevation: Option<String>,
+    /// How `observation_time` relates to the request's `TIME`.
+    pub time_match: TimeMatch,
+}
+
+impl ResolvedTileDims {
+    /// Dimensions of a request for a layer whose configured default level is
+    /// `default_level`. `elevation` is the request's `ELEVATION`, verbatim.
+    pub fn for_request(
+        is_observation: bool,
+        observation_time: Option<DateTime<Utc>>,
+        run: Option<DateTime<Utc>>,
+        forecast_hour: Option<u32>,
+        elevation: Option<&str>,
+        default_level: Option<&str>,
+    ) -> Self {
+        Self {
+            is_observation,
+            observation_time,
+            run,
+            forecast_hour,
+            elevation: elevation.or(default_level).map(str::to_string),
+            time_match: TimeMatch::Exact,
+        }
+    }
+
+    /// Record how the request's `TIME` was matched against the layer's times.
+    /// Request handlers must call this; [`Self::for_request`] alone assumes
+    /// `observation_time` is a time the layer has.
+    pub fn with_time_match(mut self, time_match: TimeMatch) -> Self {
+        self.time_match = time_match;
+        self
+    }
+
+    /// [`TileRequestDims::cache_plan`] for these dimensions, with the
+    /// [`TimeMatch`] rule applied. GetTile and neighbour prefetch use this.
+    pub fn cache_plan(&self, latest: Option<&LatestVersion>) -> TileCachePlan {
+        let plan = self.dims().cache_plan(latest);
+        if self.observation_time.is_some() {
+            plan.for_time_match(self.time_match)
+        } else {
+            plan
+        }
+    }
+
+    /// The borrowed form [`TileRequestDims::cache_plan`] is defined on.
+    pub fn dims(&self) -> TileRequestDims<'_> {
+        TileRequestDims {
+            is_observation: self.is_observation,
+            observation_time: self.observation_time,
+            run: self.run,
+            forecast_hour: self.forecast_hour,
+            elevation: self.elevation.as_deref(),
+        }
+    }
+}
+
+/// The two cache keys of one tile.
+#[derive(Debug, Clone)]
+pub struct TileCacheKeys {
+    /// In-memory (L1) key.
+    pub l1: String,
+    /// Redis (L2) key.
+    pub l2: CacheKey,
+}
+
+/// The CRS a TileMatrixSet's tiles are keyed under in L2.
+pub fn tile_matrix_set_crs(tile_matrix_set: &str) -> CrsCode {
+    if tile_matrix_set == "WorldCRS84Quad" {
+        CrsCode::Epsg4326
+    } else {
+        CrsCode::Epsg3857
+    }
+}
+
+// ============================================================================
+// Style revision
+// ============================================================================
+
+/// How long a style file's revision is remembered before the file is read
+/// again. An edited style reaches the cache keys within this time, on every
+/// pod, without a reload call.
+pub const STYLE_REVISION_TTL: Duration = Duration::from_secs(5);
+
+/// FNV-1a, 64 bit: the revision must be the same in every process and build
+/// that shares the Redis cache, which `std`'s hasher does not promise.
+fn fnv1a(seed: u64, bytes: &[u8]) -> u64 {
+    bytes.iter().fold(seed, |hash, byte| {
+        (hash ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3)
+    })
+}
+
+/// Revision of a style file with the given contents (`None`: unreadable).
+/// Names the file too, so pointing a layer at another file is a new revision
+/// even when the two files are byte-identical copies today.
+pub fn style_revision_of(style_file: &str, contents: Option<&[u8]>) -> String {
+    let hash = fnv1a(0xcbf2_9ce4_8422_2325, style_file.as_bytes());
+    let hash = fnv1a(hash, &[0]);
+    let hash = match contents {
+        Some(bytes) => fnv1a(hash, bytes),
+        None => hash,
+    };
+    format!("s{:08x}", (hash >> 32) as u32 ^ hash as u32)
+}
+
+/// The current revision of `style_file`: a short hash of its path and
+/// contents, re-read at most every [`STYLE_REVISION_TTL`].
+///
+/// It is part of every tile cache key ([`tile_cache_keys`]) and of the palette
+/// cache key. `TILE_GEOMETRY` covers where a tile draws its data; nothing
+/// covered HOW it is drawn: after a style edit (or a deploy that changes a
+/// style JSON) Redis kept serving tiles in the old colours for its whole TTL,
+/// `/api/config/reload` did not touch Redis, and the in-process palette cache
+/// was never invalidated at all. With the revision in the key those entries
+/// are simply never read again.
+pub fn style_revision(style_file: &str) -> String {
+    static MEMO: std::sync::OnceLock<Mutex<HashMap<String, (Instant, String)>>> =
+        std::sync::OnceLock::new();
+    let memo = MEMO.get_or_init(|| Mutex::new(HashMap::new()));
+    let now = Instant::now();
+    {
+        let memo = memo.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((read_at, revision)) = memo.get(style_file) {
+            if now.saturating_duration_since(*read_at) < STYLE_REVISION_TTL {
+                return revision.clone();
+            }
+        }
+    }
+    // A few kB of JSON every few seconds per style file; not worth a task.
+    let contents = std::fs::read(style_file).ok();
+    let revision = style_revision_of(style_file, contents.as_deref());
+    let mut memo = memo.lock().unwrap_or_else(|e| e.into_inner());
+    if memo.len() >= 1024 {
+        memo.clear();
+    }
+    memo.insert(style_file.to_string(), (now, revision.clone()));
+    revision
+}
+
+/// L1 and L2 keys of a tile, for every reader and writer of the tile caches
+/// (GetTile, neighbour prefetch, startup warming). `dimension_suffix` is
+/// [`TileCachePlan::dimension_suffix`]; `style_file` is the layer's style file,
+/// whose [`style_revision`] is appended to it, followed by `config_revision`:
+/// `LayerConfigRegistry::config_revision` of the layer's model (nothing is
+/// appended when it is empty).
+#[allow(clippy::too_many_arguments)]
+pub fn tile_cache_keys(
+    tile_matrix_set: &str,
+    layer: &str,
+    style: &str,
+    z: u32,
+    x: u32,
+    y: u32,
+    dimension_suffix: Option<&str>,
+    style_file: &str,
+    config_revision: &str,
+) -> TileCacheKeys {
+    let mut revision = style_revision(style_file);
+    if !config_revision.is_empty() {
+        revision.push('.');
+        revision.push_str(config_revision);
+    }
+    let suffix = match dimension_suffix {
+        Some(dimensions) => format!("{dimensions}.{revision}"),
+        None => revision,
+    };
+    let dimension_suffix = Some(suffix.as_str());
+    TileCacheKeys {
+        l1: l1_cache_key(tile_matrix_set, layer, style, z, x, y, dimension_suffix),
+        l2: CacheKey::new(
+            layer,
+            style,
+            tile_matrix_set_crs(tile_matrix_set),
+            BoundingBox::new(x as f64, y as f64, z as f64, 0.0),
+            256,
+            256,
+            dimension_suffix.map(str::to_string),
+            "png",
+        ),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct MemoKey {
     model: String,
     parameter: String,
     forecast_hour: Option<u32>,
     level: Option<String>,
+    /// Explicit `RUN`; `None` is "the newest run".
+    run: Option<DateTime<Utc>>,
 }
 
 /// One memoised lookup.
@@ -523,10 +771,196 @@ impl LatestVersionMemo {
     }
 }
 
-/// Resolve the dataset a latest tile request will be rendered from into a
-/// version, or `None` when it cannot be resolved (see module docs).
+// ============================================================================
+// Dimension availability memo
+// ============================================================================
+
+/// How long the dimension values of a layer (its runs / times, forecast hours
+/// and levels) are served from memory before the catalog is asked again.
+pub const AVAILABILITY_MEMO_TTL: Duration = Duration::from_secs(10);
+
+/// Longest a tile request waits for the availability aggregate. It scans all
+/// rows of a model/parameter, so it gets more room than the version point
+/// query, but nowhere near the pool's 30 s acquire timeout.
+pub const AVAILABILITY_LOOKUP_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// When a request names a value the memoised answer does not contain (a scan
+/// that arrived a second ago), the catalog is asked again, but at most this
+/// often per layer, so a client sending bogus values cannot turn every request
+/// into a query.
+pub const AVAILABILITY_RECHECK: Duration = Duration::from_secs(1);
+
+/// Keys are (model, parameter) as they appear in the request's layer name,
+/// before the layer is known to exist; the cap guards against a name sweep.
+const AVAILABILITY_MEMO_MAX_ENTRIES: usize = 2048;
+
+struct AvailabilitySlot {
+    /// Last answer of the catalog; kept when a refresh fails.
+    answer: Option<Arc<ParameterAvailability>>,
+    /// When the catalog was last asked (successfully or not).
+    checked_at: Option<Instant>,
+    fresh_until: Option<Instant>,
+    refresh: Arc<AsyncMutex<()>>,
+}
+
+/// Short-lived memo of [`Catalog::get_parameter_availability`] per layer, for
+/// the dimension validation of tile requests.
 ///
-/// `forecast_hour` and `level` are the values GetTile passes to the renderer,
+/// That aggregate used to run for every KVP and REST GetTile before the tile
+/// cache was looked at: a map view of 30 cached tiles cost 30 aggregates, and
+/// with the database slow every cached tile waited for it. Like
+/// [`LatestVersionMemo`]: one caller per layer asks the catalog, bounded by a
+/// timeout; everyone else, and every caller while the catalog is failing, gets
+/// the last good answer.
+pub struct AvailabilityMemo {
+    ttl: Duration,
+    lookup_timeout: Duration,
+    failure_retry: Duration,
+    recheck: Duration,
+    slots: Mutex<HashMap<(String, String), AvailabilitySlot>>,
+}
+
+impl Default for AvailabilityMemo {
+    fn default() -> Self {
+        Self::with_timing(
+            AVAILABILITY_MEMO_TTL,
+            AVAILABILITY_LOOKUP_TIMEOUT,
+            FAILURE_RETRY,
+            AVAILABILITY_RECHECK,
+        )
+    }
+}
+
+impl AvailabilityMemo {
+    pub fn with_timing(
+        ttl: Duration,
+        lookup_timeout: Duration,
+        failure_retry: Duration,
+        recheck: Duration,
+    ) -> Self {
+        Self {
+            ttl,
+            lookup_timeout,
+            failure_retry,
+            recheck,
+            slots: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// The memo shared by the tile handlers of this process.
+    pub fn global() -> &'static AvailabilityMemo {
+        static MEMO: std::sync::OnceLock<AvailabilityMemo> = std::sync::OnceLock::new();
+        MEMO.get_or_init(AvailabilityMemo::default)
+    }
+
+    fn lock_slots(&self) -> std::sync::MutexGuard<'_, HashMap<(String, String), AvailabilitySlot>> {
+        self.slots.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// (answer, usable without asking the catalog, refresh lock)
+    fn peek(
+        &self,
+        key: &(String, String),
+        now: Instant,
+        satisfies: &dyn Fn(&ParameterAvailability) -> bool,
+    ) -> (
+        Option<Arc<ParameterAvailability>>,
+        bool,
+        Arc<AsyncMutex<()>>,
+    ) {
+        let mut slots = self.lock_slots();
+        if !slots.contains_key(key) && slots.len() >= AVAILABILITY_MEMO_MAX_ENTRIES {
+            slots.clear();
+        }
+        let slot = slots
+            .entry(key.clone())
+            .or_insert_with(|| AvailabilitySlot {
+                answer: None,
+                checked_at: None,
+                fresh_until: None,
+                refresh: Arc::new(AsyncMutex::new(())),
+            });
+        let fresh = slot.fresh_until.is_some_and(|until| now < until);
+        let just_checked = slot
+            .checked_at
+            .is_some_and(|at| now.saturating_duration_since(at) < self.recheck);
+        let usable = fresh
+            && match &slot.answer {
+                Some(answer) => just_checked || satisfies(answer),
+                None => true,
+            };
+        (slot.answer.clone(), usable, slot.refresh.clone())
+    }
+
+    /// The availability of `model`/`parameter`, from memory while fresh.
+    ///
+    /// `satisfies` says whether an answer contains the values the request
+    /// names; a memoised answer that does not is re-checked against the
+    /// catalog (rate-limited, see [`AVAILABILITY_RECHECK`]) before the request
+    /// is rejected with it. `None` when the catalog has no data for the layer
+    /// or could never be asked; the caller then skips validation, as it always
+    /// did on a catalog error.
+    pub async fn get<F, Fut, E>(
+        &self,
+        model: &str,
+        parameter: &str,
+        satisfies: impl Fn(&ParameterAvailability) -> bool,
+        lookup: F,
+    ) -> Option<Arc<ParameterAvailability>>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<Option<ParameterAvailability>, E>>,
+        E: std::fmt::Display,
+    {
+        let key = (model.to_string(), parameter.to_string());
+        let (answer, usable, refresh) = self.peek(&key, Instant::now(), &satisfies);
+        if usable {
+            return answer;
+        }
+
+        let _refreshing = match refresh.clone().try_lock_owned() {
+            Ok(guard) => guard,
+            // Someone else is already asking the catalog.
+            Err(_) if answer.is_some() => return answer,
+            Err(_) => {
+                let _wait = refresh.lock().await;
+                return self.peek(&key, Instant::now(), &satisfies).0;
+            }
+        };
+        let (answer, usable, _) = self.peek(&key, Instant::now(), &satisfies);
+        if usable {
+            return answer;
+        }
+
+        let outcome = tokio::time::timeout(self.lookup_timeout, lookup()).await;
+        let now = Instant::now();
+        let mut slots = self.lock_slots();
+        let slot = slots.get_mut(&key)?;
+        slot.checked_at = Some(now);
+        match outcome {
+            Ok(Ok(found)) => {
+                slot.answer = found.map(Arc::new);
+                slot.fresh_until = Some(now + self.ttl);
+            }
+            Ok(Err(e)) => {
+                debug!(error = %e, model = %model, parameter = %parameter, "availability lookup failed");
+                slot.fresh_until = Some(now + self.failure_retry);
+            }
+            Err(_) => {
+                debug!(model = %model, parameter = %parameter, "availability lookup timed out");
+                slot.fresh_until = Some(now + self.failure_retry);
+            }
+        }
+        slot.answer.clone()
+    }
+}
+
+/// Resolve the dataset a tile request without an observation time will be
+/// rendered from into a version, or `None` when it cannot be resolved (see
+/// module docs).
+///
+/// `forecast_hour`, `level` and `run` (an explicit `RUN`; `None` = the newest
+/// run) are the values GetTile passes to the renderer,
 /// and the lookup mirrors the renderer's no-observation-time branch
 /// (`rendering::render_weather_data`, `rendering::wind::get_wind_entry`) so the
 /// token names the dataset that will actually be drawn. Keep them in step.
@@ -537,10 +971,17 @@ pub async fn resolve_latest_version(
     parameter: &str,
     forecast_hour: Option<u32>,
     level: Option<&str>,
+    run: Option<DateTime<Utc>>,
 ) -> Option<LatestVersion> {
-    resolve_with(memo, model, parameter, forecast_hour, level, |parameter| {
-        lookup_default_entry(catalog, model, parameter, forecast_hour, level)
-    })
+    resolve_with(
+        memo,
+        model,
+        parameter,
+        forecast_hour,
+        level,
+        run,
+        |parameter| lookup_default_entry(catalog, model, parameter, forecast_hour, level, run),
+    )
     .await
 }
 
@@ -553,6 +994,7 @@ async fn resolve_with<'a, F, Fut>(
     parameter: &'a str,
     forecast_hour: Option<u32>,
     level: Option<&str>,
+    run: Option<DateTime<Utc>>,
     lookup: F,
 ) -> Option<LatestVersion>
 where
@@ -565,6 +1007,7 @@ where
             parameter: parameter.to_string(),
             forecast_hour,
             level: level.map(str::to_string),
+            run,
         };
         let lookup = &lookup;
         async move { memo.resolve(&key, || lookup(parameter)).await }
@@ -579,14 +1022,27 @@ where
     }
 }
 
-/// The catalog's default dataset for a request with no observation time.
+/// The catalog's dataset for a request with no observation time: of the named
+/// `run`, or the default (newest run) without one.
 async fn lookup_default_entry(
     catalog: &Catalog,
     model: &str,
     parameter: &str,
     forecast_hour: Option<u32>,
     level: Option<&str>,
+    run: Option<DateTime<Utc>>,
 ) -> WmsResult<Option<CatalogEntry>> {
+    if let Some(run) = run {
+        return crate::rendering::find_run_dataset(
+            catalog,
+            model,
+            parameter,
+            run,
+            forecast_hour,
+            level,
+        )
+        .await;
+    }
     match (forecast_hour, level) {
         (Some(hour), Some(lev)) => {
             catalog
@@ -632,6 +1088,39 @@ mod tests {
 
     fn at(secs: i64) -> DateTime<Utc> {
         Utc.timestamp_opt(secs, 0).unwrap()
+    }
+
+    /// WX-141: the same run / hour / minute ingested again is another token,
+    /// and with it another tile key.
+    #[test]
+    fn re_ingesting_a_dataset_changes_the_token_and_the_tile_keys() {
+        let ingested = |at_secs: i64| {
+            let mut e = entry(at(1_700_000_000), 6, 0);
+            e.zarr_metadata = Some(serde_json::json!({ "ingested_at": at_secs }));
+            e
+        };
+        let first = ingested(1_700_003_600);
+        let again = ingested(1_700_090_000);
+        assert_eq!(first.ingest_revision(), Some(1_700_003_600));
+        assert_ne!(version_token(&first), version_token(&again));
+        assert_eq!(
+            version_token(&first),
+            version_token(&ingested(1_700_003_600))
+        );
+        // rows from before the stamp keep the old token shape
+        assert_eq!(
+            version_token(&entry(at(1_700_000_000), 6, 0)),
+            "r1700000000f6m0"
+        );
+        assert!(version_token(&first).starts_with("r1700000000f6m0i"));
+        assert!(!version_token(&first).contains([':', '*', '?', '[']));
+
+        let plan = |e: &CatalogEntry| {
+            dims(false)
+                .cache_plan(Some(&LatestVersion::from_entry(e)))
+                .dimension_suffix
+        };
+        assert_ne!(plan(&first), plan(&again));
     }
 
     fn version(secs: i64, hour: u32) -> LatestVersion {
@@ -776,6 +1265,144 @@ mod tests {
         };
         let new = new_run.cache_plan(Some(&version(1_700_021_600, 6)));
         assert_ne!(old.dimension_suffix, new.dimension_suffix);
+    }
+
+    /// WX-028: an explicit RUN is part of the request. Resolved, its key is the
+    /// key of that run's dataset (shared with the latest request exactly while
+    /// that run IS the latest) and the tile is explicit; unresolved, the key
+    /// still names the run and the entry is short-lived.
+    #[test]
+    fn an_explicit_run_is_keyed_by_the_run_it_names() {
+        let older = TileRequestDims {
+            run: Some(at(1_700_000_000)),
+            forecast_hour: Some(6),
+            ..dims(false)
+        };
+        let latest = TileRequestDims {
+            forecast_hour: Some(6),
+            ..dims(false)
+        };
+        let older_plan = older.cache_plan(Some(&version(1_700_000_000, 6)));
+        assert_eq!(older_plan.selection, TimeSelection::Explicit);
+        assert_eq!(older_plan.entry_ttl, None);
+        assert!(older_plan
+            .dimension_suffix
+            .as_deref()
+            .unwrap()
+            .contains("@r1700000000f6m0"));
+        // the latest request, while a newer run is the newest: another key
+        let newest = latest.cache_plan(Some(&version(1_700_021_600, 6)));
+        assert_ne!(older_plan.dimension_suffix, newest.dimension_suffix);
+        assert_eq!(newest.selection, TimeSelection::Latest);
+        // ... and the same entry while the named run is the newest
+        assert_eq!(
+            older_plan.dimension_suffix,
+            latest
+                .cache_plan(Some(&version(1_700_000_000, 6)))
+                .dimension_suffix
+        );
+
+        // nothing resolved: short-lived, and never shared between runs or
+        // with the unresolved latest request
+        let unresolved = older.cache_plan(None);
+        assert_eq!(unresolved.selection, TimeSelection::Latest);
+        assert_eq!(unresolved.entry_ttl, Some(unresolved_ttl()));
+        let suffix = unresolved.dimension_suffix.unwrap();
+        assert!(suffix.contains("@unresolved-r1700000000"), "{suffix}");
+        let other_run = TileRequestDims {
+            run: Some(at(1_700_021_600)),
+            ..older
+        };
+        assert_ne!(
+            Some(&suffix),
+            other_run.cache_plan(None).dimension_suffix.as_ref()
+        );
+        assert_ne!(
+            Some(&suffix),
+            latest.cache_plan(None).dimension_suffix.as_ref()
+        );
+    }
+
+    /// WX-028: the version of a named run is looked up (and memoised) for that
+    /// run, not answered from the memo of the newest run.
+    #[tokio::test]
+    async fn a_named_run_is_resolved_separately_from_the_newest_run() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let memo = fast_memo(Duration::from_secs(60));
+        let calls = AtomicUsize::new(0);
+        let (older, newest) = (at(1_700_000_000), at(1_700_021_600));
+        let lookup_for = |run: DateTime<Utc>| {
+            let calls = &calls;
+            move |_parameter: &str| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                async move { Ok(Some(entry(run, 6, 0))) }
+            }
+        };
+        let latest = resolve_with(&memo, "gfs", "TMP", Some(6), None, None, lookup_for(newest))
+            .await
+            .unwrap();
+        let pinned = resolve_with(
+            &memo,
+            "gfs",
+            "TMP",
+            Some(6),
+            None,
+            Some(older),
+            lookup_for(older),
+        )
+        .await
+        .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(latest.run, Some(newest));
+        assert_eq!(pinned.run, Some(older));
+        assert_ne!(latest.token, pinned.token);
+        // memoised under its own key
+        let again = resolve_with(
+            &memo,
+            "gfs",
+            "TMP",
+            Some(6),
+            None,
+            Some(older),
+            lookup_for(newest),
+        )
+        .await
+        .unwrap();
+        assert_eq!(again, pinned);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    /// WX-035: an explicit TIME is long-lived only when it is a time the layer
+    /// has. A snapped request keeps a normal entry under the snapped time but
+    /// a short Cache-Control; an unverified one is short everywhere.
+    #[test]
+    fn an_explicit_time_is_long_lived_only_when_the_layer_has_that_time() {
+        let scan = at(1_700_000_000);
+        let request = |m: TimeMatch| {
+            ResolvedTileDims::for_request(true, Some(scan), None, None, None, None)
+                .with_time_match(m)
+        };
+        let exact = request(TimeMatch::Exact).cache_plan(None);
+        assert_eq!(exact.selection, TimeSelection::Explicit);
+        assert_eq!(exact.entry_ttl, None);
+
+        let snapped = request(TimeMatch::Snapped).cache_plan(None);
+        assert_eq!(snapped.selection, TimeSelection::Latest);
+        assert_eq!(snapped.entry_ttl, None);
+        // same entry as the request that names the scan exactly
+        assert_eq!(snapped.dimension_suffix, exact.dimension_suffix);
+
+        let unverified = request(TimeMatch::Unverified).cache_plan(None);
+        assert_eq!(unverified.selection, TimeSelection::Latest);
+        assert_eq!(unverified.entry_ttl, Some(unresolved_ttl()));
+
+        // no TIME: the latest rules, whatever the flag says
+        let latest = ResolvedTileDims::for_request(true, None, None, None, None, None)
+            .with_time_match(TimeMatch::Unverified);
+        assert_eq!(
+            latest.cache_plan(Some(&version(1_700_000_000, 0))),
+            latest.dims().cache_plan(Some(&version(1_700_000_000, 0)))
+        );
     }
 
     #[test]
@@ -960,7 +1587,7 @@ mod tests {
             let suffix_str = suffix.as_deref().unwrap();
             assert_eq!(
                 suffix_str,
-                format!("{}.g3", before.as_deref().unwrap()),
+                format!("{}.{TILE_GEOMETRY}", before.as_deref().unwrap()),
                 "{request:?}"
             );
             assert!(!suffix_str.contains(':') && !suffix_str.contains('*'));
@@ -1000,6 +1627,7 @@ mod tests {
             parameter: "REFL".to_string(),
             forecast_hour: hour,
             level: None,
+            run: None,
         }
     }
 
@@ -1203,6 +1831,245 @@ mod tests {
         assert_eq!(answer, Some(good));
     }
 
+    // ---- Style revision (WX-057) ----
+
+    #[test]
+    fn a_style_edit_changes_every_tile_key_of_layers_using_that_file() {
+        let before = style_revision_of("config/styles/temperature.json", Some(b"{\"a\":1}"));
+        let after = style_revision_of("config/styles/temperature.json", Some(b"{\"a\":2}"));
+        assert_ne!(before, after);
+        // deterministic (shared Redis: every pod must compute the same revision)
+        assert_eq!(
+            before,
+            style_revision_of("config/styles/temperature.json", Some(b"{\"a\":1}"))
+        );
+        assert_eq!(before.len(), 9);
+        assert!(before.starts_with('s'));
+        // the same bytes under another file name, and an unreadable file
+        assert_ne!(
+            before,
+            style_revision_of("config/styles/wind.json", Some(b"{\"a\":1}"))
+        );
+        assert_ne!(
+            before,
+            style_revision_of("config/styles/temperature.json", None)
+        );
+
+        // On disk: two files, same dims, different contents -> different L1 and L2 keys.
+        let dir = std::env::temp_dir().join(format!("wx057-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (old, new) = (dir.join("old.json"), dir.join("new.json"));
+        std::fs::write(&old, b"{\"ramp\":\"blue\"}").unwrap();
+        std::fs::write(&new, b"{\"ramp\":\"red\"}").unwrap();
+        let suffix = format!("t0@r1f0m0.{TILE_GEOMETRY}");
+        let key = |file: &std::path::Path| {
+            tile_cache_keys(
+                "WebMercatorQuad",
+                "gfs_TMP",
+                "temperature",
+                3,
+                1,
+                2,
+                Some(&suffix),
+                file.to_str().unwrap(),
+                "",
+            )
+        };
+        let (a, b) = (key(&old), key(&new));
+        assert_ne!(a.l1, b.l1);
+        assert_ne!(a.l2.to_string(), b.l2.to_string());
+        assert_eq!(a.l1, key(&old).l1);
+        let revision = style_revision(old.to_str().unwrap());
+        assert!(
+            a.l1.ends_with(&format!(".{TILE_GEOMETRY}.{revision}")),
+            "{}",
+            a.l1
+        );
+        assert!(a.l2.to_string().contains(&revision));
+        // a tile without dimension suffix still carries the revision
+        let bare = tile_cache_keys(
+            "WebMercatorQuad",
+            "l",
+            "s",
+            0,
+            0,
+            0,
+            None,
+            old.to_str().unwrap(),
+            "",
+        );
+        assert!(bare.l1.ends_with(&revision));
+
+        // WX-057: the layer file's revision is part of the key as well
+        let with_config = |config_revision: &str| {
+            tile_cache_keys(
+                "WebMercatorQuad",
+                "gfs_TMP",
+                "temperature",
+                3,
+                1,
+                2,
+                Some("t3"),
+                old.to_str().unwrap(),
+                config_revision,
+            )
+        };
+        let (before, after) = (with_config("c00000001"), with_config("c00000002"));
+        assert_ne!(before.l1, after.l1);
+        assert_ne!(before.l2.to_string(), after.l2.to_string());
+        assert!(before.l1.ends_with(&format!("{revision}.c00000001")));
+        assert_eq!(before.l1, with_config("c00000001").l1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---- Dimension availability memo (WX-055) ----
+
+    fn availability(times: &[&str]) -> ParameterAvailability {
+        ParameterAvailability {
+            times: times.iter().map(|t| t.to_string()).collect(),
+            forecast_hours: vec![0, 3],
+            levels: vec!["2 m above ground".to_string()],
+            bbox: BoundingBox::new(-180.0, -90.0, 180.0, 90.0),
+        }
+    }
+
+    fn availability_memo(ttl: Duration, recheck: Duration) -> AvailabilityMemo {
+        AvailabilityMemo::with_timing(
+            ttl,
+            Duration::from_millis(50),
+            Duration::from_secs(60),
+            recheck,
+        )
+    }
+
+    type AvailabilityResult = Result<Option<ParameterAvailability>, String>;
+
+    fn counted(
+        calls: &Arc<AtomicUsize>,
+        answer: AvailabilityResult,
+    ) -> impl FnOnce() -> std::future::Ready<AvailabilityResult> {
+        let calls = calls.clone();
+        move || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            std::future::ready(answer)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_view_full_of_tiles_costs_one_availability_query() {
+        let memo = availability_memo(Duration::from_secs(60), Duration::from_secs(60));
+        let calls = Arc::new(AtomicUsize::new(0));
+        for _ in 0..40 {
+            let got = memo
+                .get(
+                    "gfs",
+                    "TMP",
+                    |a| a.forecast_hours.contains(&3),
+                    counted(&calls, Ok(Some(availability(&["t1"])))),
+                )
+                .await;
+            assert_eq!(got.unwrap().times, ["t1"]);
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        // another layer is another key
+        memo.get("gfs", "RH", |_| true, counted(&calls, Ok(None)))
+            .await;
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn a_value_newer_than_the_memo_is_rechecked_before_it_is_rejected() {
+        // recheck interval 0: every miss may ask again
+        let memo = availability_memo(Duration::from_secs(60), Duration::ZERO);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let has = |t: &'static str| move |a: &ParameterAvailability| a.times.iter().any(|x| x == t);
+
+        memo.get(
+            "mrms",
+            "REFL",
+            has("t1"),
+            counted(&calls, Ok(Some(availability(&["t1"])))),
+        )
+        .await;
+        // a scan that arrived after the memo was filled
+        let got = memo
+            .get(
+                "mrms",
+                "REFL",
+                has("t2"),
+                counted(&calls, Ok(Some(availability(&["t1", "t2"])))),
+            )
+            .await;
+        assert_eq!(got.unwrap().times, ["t1", "t2"]);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        // ... but bogus values do not buy a query per request
+        let memo = availability_memo(Duration::from_secs(60), Duration::from_secs(60));
+        let calls = Arc::new(AtomicUsize::new(0));
+        for _ in 0..20 {
+            let got = memo
+                .get(
+                    "mrms",
+                    "REFL",
+                    has("bogus"),
+                    counted(&calls, Ok(Some(availability(&["t1"])))),
+                )
+                .await;
+            assert_eq!(got.unwrap().times, ["t1"]);
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_slow_or_failing_catalog_does_not_hold_up_tile_requests() {
+        let memo = availability_memo(Duration::ZERO, Duration::ZERO);
+        let calls = Arc::new(AtomicUsize::new(0));
+        memo.get(
+            "gfs",
+            "TMP",
+            |_| true,
+            counted(&calls, Ok(Some(availability(&["t1"])))),
+        )
+        .await;
+
+        // ttl 0: the next request refreshes. The catalog hangs: cut off after
+        // the 50 ms lookup timeout, last good answer served.
+        let started = Instant::now();
+        let got = memo
+            .get(
+                "gfs",
+                "TMP",
+                |_| true,
+                || std::future::pending::<AvailabilityResult>(),
+            )
+            .await;
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(got.unwrap().times, ["t1"]);
+
+        // and during the failure back-off (60 s here) it is not asked again
+        let got = memo
+            .get(
+                "gfs",
+                "TMP",
+                |_| true,
+                counted(&calls, Err("down".to_string())),
+            )
+            .await;
+        assert_eq!(got.unwrap().times, ["t1"]);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // a layer never resolved and a failing catalog: nothing to validate with
+        let got = memo
+            .get(
+                "gfs",
+                "RH",
+                |_| true,
+                counted(&calls, Err("down".to_string())),
+            )
+            .await;
+        assert!(got.is_none());
+    }
+
     #[tokio::test]
     async fn a_never_resolved_key_falls_back_to_none_on_failure() {
         let memo = fast_memo(Duration::from_secs(60));
@@ -1240,9 +2107,17 @@ mod tests {
             }
         };
 
-        let version = resolve_with(&memo, "hrrr", "WIND_BARBS", Some(6), None, lookup(&asked))
-            .await
-            .expect("wind barbs must get a version from U/V");
+        let version = resolve_with(
+            &memo,
+            "hrrr",
+            "WIND_BARBS",
+            Some(6),
+            None,
+            None,
+            lookup(&asked),
+        )
+        .await
+        .expect("wind barbs must get a version from U/V");
         let mut queried = asked.lock().unwrap().clone();
         queried.sort();
         assert_eq!(queried, ["UGRD", "VGRD"]);
@@ -1254,8 +2129,26 @@ mod tests {
         // NBM and NDFD are drawn from speed/direction.
         asked.lock().unwrap().clear();
         let memo = fast_memo(Duration::from_secs(60));
-        resolve_with(&memo, "nbm_conus", "WIND_BARBS", None, None, lookup(&asked)).await;
-        resolve_with(&memo, "ndfd", "WIND_BARBS", None, None, lookup(&asked)).await;
+        resolve_with(
+            &memo,
+            "nbm_conus",
+            "WIND_BARBS",
+            None,
+            None,
+            None,
+            lookup(&asked),
+        )
+        .await;
+        resolve_with(
+            &memo,
+            "ndfd",
+            "WIND_BARBS",
+            None,
+            None,
+            None,
+            lookup(&asked),
+        )
+        .await;
         let mut queried = asked.lock().unwrap().clone();
         queried.sort();
         assert_eq!(queried, ["WDIR", "WDIR", "WIND", "WSPD"]);
@@ -1273,13 +2166,13 @@ mod tests {
             };
             std::future::ready(Ok(Some(entry(at(run), 6, 0))))
         };
-        let lagging = resolve_with(&memo, "hrrr", "WIND_BARBS", Some(6), None, lookup)
+        let lagging = resolve_with(&memo, "hrrr", "WIND_BARBS", Some(6), None, None, lookup)
             .await
             .unwrap();
 
         // V catches up: the key must change even though U did not.
         let caught_up = |_: &str| std::future::ready(Ok(Some(entry(at(1_700_021_600), 6, 0))));
-        let current = resolve_with(&memo, "hrrr", "WIND_BARBS", Some(6), None, caught_up)
+        let current = resolve_with(&memo, "hrrr", "WIND_BARBS", Some(6), None, None, caught_up)
             .await
             .unwrap();
         assert_ne!(lagging.token, current.token);
@@ -1301,8 +2194,8 @@ mod tests {
                 std::future::ready(Ok(Some(entry(at(1_700_000_000), 0, 0))))
             }
         };
-        resolve_with(&memo, "mrms", "REFL", None, Some("0"), &lookup).await;
-        resolve_with(&memo, "mrms", "REFL", None, Some("0"), &lookup).await;
+        resolve_with(&memo, "mrms", "REFL", None, Some("0"), None, &lookup).await;
+        resolve_with(&memo, "mrms", "REFL", None, Some("0"), None, &lookup).await;
         assert_eq!(*asked.lock().unwrap(), ["REFL"]);
     }
 

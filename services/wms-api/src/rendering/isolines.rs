@@ -16,7 +16,9 @@ use storage::Catalog;
 use tracing::info;
 
 use super::loaders::load_grid_data;
-use super::resampling::resample_grid_for_bbox;
+use super::resampling::{
+    is_direction_parameter, resample_grid_for_bbox, resample_scalar_or_direction,
+};
 use grid_processor::GridProcessorFactory;
 
 /// Render isolines (contour lines) for a single tile with optional level.
@@ -33,6 +35,7 @@ pub async fn render_isolines_tile_with_level(
     style_name: &str,
     forecast_hour: Option<u32>,
     observation_time: Option<chrono::DateTime<chrono::Utc>>,
+    run: Option<chrono::DateTime<chrono::Utc>>,
     level: Option<&str>,
     use_mercator: bool,
 ) -> Result<Vec<u8>, String> {
@@ -48,58 +51,67 @@ pub async fn render_isolines_tile_with_level(
 
     // Get dataset for this parameter, optionally at a specific level
     // For observation-style models (like NDFD), use observation_time; for forecast models, use forecast_hour
-    let entry = match (observation_time, forecast_hour, level) {
-        // Observation time with level (e.g., NDFD with level)
-        (Some(obs_time), _, Some(lev)) => catalog
-            .find_by_time_and_level(model, parameter, obs_time, lev)
-            .await
-            .map_err(|e| format!("Catalog query failed: {}", e))?
-            .ok_or_else(|| {
-                format!(
-                    "No data found for {}/{} at time {} level {}",
-                    model, parameter, obs_time, lev
-                )
-            })?,
-        // Observation time without level (e.g., NDFD surface parameters)
-        (Some(obs_time), _, None) => catalog
-            .find_by_time(model, parameter, obs_time)
-            .await
-            .map_err(|e| format!("Catalog query failed: {}", e))?
-            .ok_or_else(|| {
-                format!(
-                    "No data found for {}/{} at time {}",
-                    model, parameter, obs_time
-                )
-            })?,
-        // Forecast hour with level
-        (None, Some(hour), Some(lev)) => catalog
-            .find_by_forecast_hour_and_level(model, parameter, hour, lev)
-            .await
-            .map_err(|e| format!("Catalog query failed: {}", e))?
-            .ok_or_else(|| {
-                format!(
-                    "No data found for {}/{} at hour {} level {}",
-                    model, parameter, hour, lev
-                )
-            })?,
-        // Forecast hour without level
-        (None, Some(hour), None) => catalog
-            .find_by_forecast_hour(model, parameter, hour)
-            .await
-            .map_err(|e| format!("Catalog query failed: {}", e))?
-            .ok_or_else(|| format!("No data found for {}/{} at hour {}", model, parameter, hour))?,
-        // No time specified, with level - get latest
-        (None, None, Some(lev)) => catalog
-            .get_latest_run_earliest_forecast_at_level(model, parameter, lev)
-            .await
-            .map_err(|e| format!("Catalog query failed: {}", e))?
-            .ok_or_else(|| format!("No data found for {}/{} at level {}", model, parameter, lev))?,
-        // No time specified, no level - get latest
-        (None, None, None) => catalog
-            .get_latest_run_earliest_forecast(model, parameter)
-            .await
-            .map_err(|e| format!("Catalog query failed: {}", e))?
-            .ok_or_else(|| format!("No data found for {}/{}", model, parameter))?,
+    let entry = if let (None, Some(run)) = (observation_time, run) {
+        // The model run the request names (RUN dimension)
+        super::find_run_entry(catalog, model, parameter, run, forecast_hour, level).await?
+    } else {
+        match (observation_time, forecast_hour, level) {
+            // Observation time with level (e.g., NDFD with level)
+            (Some(obs_time), _, Some(lev)) => catalog
+                .find_by_time_and_level(model, parameter, obs_time, lev)
+                .await
+                .map_err(|e| format!("Catalog query failed: {}", e))?
+                .ok_or_else(|| {
+                    format!(
+                        "No data found for {}/{} at time {} level {}",
+                        model, parameter, obs_time, lev
+                    )
+                })?,
+            // Observation time without level (e.g., NDFD surface parameters)
+            (Some(obs_time), _, None) => catalog
+                .find_by_time(model, parameter, obs_time)
+                .await
+                .map_err(|e| format!("Catalog query failed: {}", e))?
+                .ok_or_else(|| {
+                    format!(
+                        "No data found for {}/{} at time {}",
+                        model, parameter, obs_time
+                    )
+                })?,
+            // Forecast hour with level
+            (None, Some(hour), Some(lev)) => catalog
+                .find_by_forecast_hour_and_level(model, parameter, hour, lev)
+                .await
+                .map_err(|e| format!("Catalog query failed: {}", e))?
+                .ok_or_else(|| {
+                    format!(
+                        "No data found for {}/{} at hour {} level {}",
+                        model, parameter, hour, lev
+                    )
+                })?,
+            // Forecast hour without level
+            (None, Some(hour), None) => catalog
+                .find_by_forecast_hour(model, parameter, hour)
+                .await
+                .map_err(|e| format!("Catalog query failed: {}", e))?
+                .ok_or_else(|| {
+                    format!("No data found for {}/{} at hour {}", model, parameter, hour)
+                })?,
+            // No time specified, with level - get latest
+            (None, None, Some(lev)) => catalog
+                .get_latest_run_earliest_forecast_at_level(model, parameter, lev)
+                .await
+                .map_err(|e| format!("Catalog query failed: {}", e))?
+                .ok_or_else(|| {
+                    format!("No data found for {}/{} at level {}", model, parameter, lev)
+                })?,
+            // No time specified, no level - get latest
+            (None, None, None) => catalog
+                .get_latest_run_earliest_forecast(model, parameter)
+                .await
+                .map_err(|e| format!("Catalog query failed: {}", e))?
+                .ok_or_else(|| format!("No data found for {}/{}", model, parameter))?,
+        }
     };
 
     // Load grid data from Zarr storage
@@ -166,19 +178,23 @@ pub async fn render_isolines_tile_with_level(
     );
 
     // Resample data to the render bbox
-    // Use Mercator projection when rendering for Web Mercator display
-    let resampled_data_raw = resample_grid_for_bbox(
-        &grid_data,
-        grid_width,
-        grid_height,
-        render_width,
-        render_height,
-        render_bbox,
-        data_bounds,
-        use_mercator,
-        model,
-        grid_uses_360,
-    );
+    // Use Mercator projection when rendering for Web Mercator display.
+    // A direction field is resampled on the circle (350 and 10 average to 0, not 180).
+    let resampled_data_raw =
+        resample_scalar_or_direction(&grid_data, is_direction_parameter(parameter), |field| {
+            resample_grid_for_bbox(
+                field,
+                grid_width,
+                grid_height,
+                render_width,
+                render_height,
+                render_bbox,
+                data_bounds,
+                use_mercator,
+                model,
+                grid_uses_360,
+            )
+        });
 
     // Apply transform to convert data to display units (e.g., Pa -> hPa, K -> C)
     // This ensures contour levels (defined in display units) match the data

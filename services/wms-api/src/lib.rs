@@ -12,12 +12,16 @@ pub mod layer_config;
 pub mod memory_pressure;
 pub mod metrics;
 pub mod model_config;
+pub mod public_url;
 pub mod rendering;
+pub mod routes;
 pub mod startup_validation;
 pub mod state;
 pub mod tile_version;
 pub mod validation;
 pub mod warming;
+pub mod wms_checks;
+pub mod wms_versions;
 
 // Re-export handlers module for backwards compatibility
 // The handlers module is now split into submodules:

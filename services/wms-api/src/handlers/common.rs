@@ -9,7 +9,9 @@ use serde::Deserialize;
 
 use crate::layer_config::LayerConfigRegistry;
 use crate::model_config::ModelDimensionRegistry;
+use crate::wms_checks::RequestError;
 use std::collections::HashMap;
+use wms_protocol::xml_escape;
 
 // ============================================================================
 // GetCapabilities layer filter (shared by WMS and WMTS)
@@ -114,10 +116,85 @@ pub(crate) struct CapabilitiesDoc {
 }
 
 // ============================================================================
+// Capabilities: layer availability
+// ============================================================================
+
+/// The catalog lookups a full capabilities document needs: per model, the
+/// parameter of every configured layer that is not a composite.
+pub fn capabilities_lookups(configs: &LayerConfigRegistry) -> Vec<(String, Vec<String>)> {
+    let mut lookups: Vec<(String, Vec<String>)> = configs
+        .models()
+        .into_iter()
+        .filter_map(|model_id| {
+            let model = configs.get_model(model_id)?;
+            let parameters = model
+                .layers
+                .iter()
+                .filter(|layer| !layer.composite)
+                .map(|layer| layer.parameter.clone())
+                .collect();
+            Some((model_id.to_string(), parameters))
+        })
+        .collect();
+    lookups.sort();
+    lookups
+}
+
+/// Availability of every configured layer that has data, keyed
+/// `<model>_<parameter>`, for the WMS and WMTS capabilities builders (plus
+/// `<model>_WDIR` where a wind-speed layer has data: wind barbs need it).
+///
+/// The layer-config lock is held only while the list of lookups is taken, not
+/// across the (one per layer) catalog queries: a configuration reload waiting
+/// for the write lock would otherwise block every tile request behind it for
+/// as long as a capabilities rebuild takes.
+pub async fn collect_capabilities_availability(
+    state: &crate::state::AppState,
+) -> HashMap<String, storage::ParameterAvailability> {
+    let lookups = {
+        let configs = state.layer_configs.read().await;
+        capabilities_lookups(&configs)
+    };
+    let mut availability = HashMap::new();
+    for (model_id, parameters) in lookups {
+        let mut has_wind_speed = false;
+        for parameter in parameters {
+            if let Ok(Some(found)) = state
+                .catalog
+                .get_parameter_availability(&model_id, &parameter)
+                .await
+            {
+                if parameter == "WSPD" || parameter == "WIND" {
+                    has_wind_speed = true;
+                }
+                availability.insert(format!("{}_{}", model_id, parameter), found);
+            }
+        }
+        // WDIR may not have a layer of its own but is needed for wind barbs
+        let wdir_key = format!("{}_WDIR", model_id);
+        if has_wind_speed && !availability.contains_key(&wdir_key) {
+            if let Ok(Some(found)) = state
+                .catalog
+                .get_parameter_availability(&model_id, "WDIR")
+                .await
+            {
+                availability.insert(wdir_key, found);
+            }
+        }
+    }
+    availability
+}
+
+// ============================================================================
 // Exception Helpers
 // ============================================================================
 
-/// Generate a WMS-formatted exception response per OGC WMS 1.3.0 spec
+/// Generate a WMS-formatted exception response per OGC WMS 1.3.0 spec.
+///
+/// `code` and `msg` are escaped here, in the one place every WMS exception goes
+/// through: the messages routinely quote request values (LAYERS, CRS, FORMAT,
+/// REQUEST, ...), and the body is `text/xml`, so unescaped text would both break
+/// the document and let a request inject live markup (e.g. an XHTML `<script>`).
 pub fn wms_exception(code: &str, msg: &str, status: StatusCode) -> Response {
     // OGC WMS 1.3.0 exception format with proper namespace declarations
     let xml = format!(
@@ -125,12 +202,21 @@ pub fn wms_exception(code: &str, msg: &str, status: StatusCode) -> Response {
 <ServiceExceptionReport version="1.3.0" xmlns="http://www.opengis.net/ogc" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://www.opengis.net/ogc http://schemas.opengis.net/wms/1.3.0/exceptions_1_3_0.xsd">
 <ServiceException code="{}">{}</ServiceException>
 </ServiceExceptionReport>"#,
-        code, msg
+        xml_escape(code),
+        xml_escape(msg)
     );
     Response::builder()
         .status(status)
         // WMS 1.3.0 spec requires text/xml for exceptions
         .header(header::CONTENT_TYPE, "text/xml")
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        // What the report says, for the WMS entry point: it re-issues the
+        // exception in the form the request asked for (WMS 1.1.1 report,
+        // EXCEPTIONS=INIMAGE / BLANK). See `wms_versions::ExceptionStyle`.
+        .extension(crate::wms_versions::WmsExceptionInfo {
+            code: code.to_string(),
+            message: msg.to_string(),
+        })
         .body(xml.into())
         .unwrap()
 }
@@ -150,7 +236,7 @@ pub fn wmts_exception_with_locator(
     status: StatusCode,
 ) -> Response {
     let locator_attr = locator
-        .map(|l| format!(r#" locator="{}""#, l))
+        .map(|l| format!(r#" locator="{}""#, xml_escape(l)))
         .unwrap_or_default();
     let xml = format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -159,13 +245,88 @@ pub fn wmts_exception_with_locator(
     <ows:ExceptionText>{}</ows:ExceptionText>
   </ows:Exception>
 </ows:ExceptionReport>"#,
-        code, locator_attr, msg
+        xml_escape(code),
+        locator_attr,
+        xml_escape(msg)
     );
     Response::builder()
         .status(status)
         .header(header::CONTENT_TYPE, "application/xml")
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
         .body(xml.into())
         .unwrap()
+}
+
+// ============================================================================
+// Request time limit
+// ============================================================================
+
+/// The answer to an OGC request that ran out of time: 503 with `Retry-After`,
+/// as the service's own exception document (`/wms` paths get a WMS
+/// ServiceExceptionReport, the tile routes an OWS ExceptionReport).
+pub fn request_timed_out(path: &str, limit: std::time::Duration) -> Response {
+    let message = format!(
+        "The request could not be completed within {} seconds. Try again shortly.",
+        limit.as_secs()
+    );
+    let mut response = if path.starts_with("/wms") {
+        wms_exception(
+            "NoApplicableCode",
+            &message,
+            StatusCode::SERVICE_UNAVAILABLE,
+        )
+    } else {
+        wmts_exception(
+            "NoApplicableCode",
+            &message,
+            StatusCode::SERVICE_UNAVAILABLE,
+        )
+    };
+    response
+        .headers_mut()
+        .insert(header::RETRY_AFTER, header::HeaderValue::from_static("2"));
+    response
+}
+
+/// Answer `request` within `limit`, or with [`request_timed_out`].
+///
+/// Nothing is polled but `request` until it is first pending, so a request
+/// answered straight from the in-memory tile cache does not even arm a timer.
+pub async fn with_request_timeout<F>(
+    path: &str,
+    limit: Option<std::time::Duration>,
+    request: F,
+) -> Response
+where
+    F: std::future::Future<Output = Response>,
+{
+    let Some(limit) = limit else {
+        return request.await;
+    };
+    match tokio::time::timeout(limit, request).await {
+        Ok(response) => response,
+        Err(_) => {
+            tracing::warn!(path = %path, limit_secs = limit.as_secs(), "OGC request timed out");
+            request_timed_out(path, limit)
+        }
+    }
+}
+
+/// Middleware for the WMS / WMTS / XYZ routes: the request time limit
+/// (`OGC_REQUEST_TIMEOUT_SECS`, see `rendering::pool`). A tile render that
+/// outlives its request keeps running and fills the caches, so the retry is a
+/// cache hit.
+pub async fn ogc_request_timeout(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let path = request.uri().path().to_string();
+    with_request_timeout(
+        &path,
+        crate::rendering::pool::request_timeout(),
+        next.run(request),
+    )
+    .await
 }
 
 // ============================================================================
@@ -243,12 +404,129 @@ impl DimensionParams {
                 if is_default_dimension_value(f) {
                     None // Use default forecast hour
                 } else {
-                    f.parse::<u32>().ok()
+                    parse_forecast_hours(f)
                 }
             });
 
             (forecast_hour, None, reference_time)
         }
+    }
+
+    /// Dimensions as GetFeatureInfo reads them for one layer.
+    ///
+    /// WMS 1.3.0 7.4.3.2 requires the map-request part of GetFeatureInfo to be
+    /// interpreted exactly as GetMap interprets it, so this is
+    /// [`parse_for_layer`](Self::parse_for_layer) — FORECAST / RUN for forecast
+    /// models, TIME for observation layers — with one addition kept for
+    /// backwards compatibility: on a forecast layer with no FORECAST parameter,
+    /// `TIME=<non-negative integer>` is read as the forecast hour. That is the
+    /// form GetFeatureInfo used to require and the bundled web client still
+    /// sends. An explicit FORECAST always wins.
+    pub fn parse_for_feature_info(
+        &self,
+        model: &str,
+        registry: &ModelDimensionRegistry,
+    ) -> (
+        Option<u32>,
+        Option<chrono::DateTime<chrono::Utc>>,
+        Option<chrono::DateTime<chrono::Utc>>,
+    ) {
+        let (mut forecast_hour, observation_time, reference_time) =
+            self.parse_for_layer(model, registry);
+        let forecast_given = self.forecast.as_deref().is_some_and(|f| !f.is_empty());
+        if !registry.is_observation(model) && !forecast_given {
+            if let Some(hour) = self.legacy_time_forecast_hour() {
+                forecast_hour = Some(hour);
+            }
+        }
+        (forecast_hour, observation_time, reference_time)
+    }
+
+    /// `TIME` when it is a bare forecast-hour integer (legacy GetFeatureInfo form).
+    pub fn legacy_time_forecast_hour(&self) -> Option<u32> {
+        let t = self.time.as_deref()?;
+        if !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit()) {
+            t.parse::<u32>().ok()
+        } else {
+            None
+        }
+    }
+
+    /// Strictly check the dimension values that apply to layers of `model`.
+    ///
+    /// [`parse_for_layer`](Self::parse_for_layer) maps anything it cannot read to
+    /// "not given", so `TIME=garbage` or `FORECAST=six` used to select the default
+    /// (newest) data with HTTP 200. WMS 1.3.0 C.4.3 / Table E.1 require
+    /// `InvalidDimensionValue` instead. Call this first; `parse_for_layer` then
+    /// only ever sees values it understands.
+    ///
+    /// Accepted:
+    /// - every dimension: absent, empty, `default`;
+    /// - observation layers, TIME: `current` / `latest`, or an ISO 8601 instant
+    ///   (`2026-12-01T06:30:00Z`, fractional seconds and UTC offsets allowed);
+    /// - forecast layers, FORECAST: a non-negative integer number of hours,
+    ///   optionally followed by ` hours` (the form the capabilities advertise as
+    ///   the default); RUN: `latest` or an ISO 8601 instant.
+    ///
+    /// Rejected: anything else, including the Annex C/D forms this server does not
+    /// implement (lists `a,b`, intervals `a/b[/p]`, reduced precision `2026-12-01`).
+    ///
+    /// Dimensions the layer does not have are ignored, as C.3.5 requires for
+    /// multi-layer requests (RUN / FORECAST on an observation layer, TIME on a
+    /// forecast layer; GetFeatureInfo's legacy `TIME=<integer>` on forecast layers
+    /// is handled by [`parse_for_feature_info`](Self::parse_for_feature_info)).
+    pub fn validate_for_layer(
+        &self,
+        model: &str,
+        registry: &ModelDimensionRegistry,
+    ) -> Result<(), RequestError> {
+        let invalid = |name: &str, value: &str, expected: &str| {
+            RequestError::new(
+                "InvalidDimensionValue",
+                format!(
+                    "{} value '{}' is not valid: expected {}",
+                    name, value, expected
+                ),
+            )
+        };
+        fn given(v: &Option<String>) -> Option<&str> {
+            v.as_deref()
+                .filter(|s| !s.is_empty() && !is_default_dimension_value(s))
+        }
+
+        if registry.is_observation(model) {
+            if let Some(t) = given(&self.time) {
+                let newest = t.eq_ignore_ascii_case("current") || t.eq_ignore_ascii_case("latest");
+                if !newest && parse_iso8601_timestamp(t).is_none() {
+                    return Err(invalid(
+                        "TIME",
+                        t,
+                        "one ISO 8601 instant such as 2026-12-01T06:30:00Z, or 'current' \
+                         (lists, intervals and reduced-precision times are not supported)",
+                    ));
+                }
+            }
+        } else {
+            if let Some(f) = given(&self.forecast) {
+                if parse_forecast_hours(f).is_none() {
+                    return Err(invalid(
+                        "FORECAST",
+                        f,
+                        "a non-negative whole number of hours such as 6",
+                    ));
+                }
+            }
+            if let Some(r) = given(&self.run) {
+                if !r.eq_ignore_ascii_case("latest") && parse_iso8601_timestamp(r).is_none() {
+                    return Err(invalid(
+                        "RUN",
+                        r,
+                        "one ISO 8601 instant such as 2026-12-01T06:00:00Z, or 'latest'",
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Get the effective elevation value, treating "default" as None.
@@ -268,6 +546,49 @@ impl DimensionParams {
 /// Per WMTS 1.0.0 spec, clients can send "default" to request the advertised default value.
 pub fn is_default_dimension_value(value: &str) -> bool {
     value.eq_ignore_ascii_case("default")
+}
+
+/// Parse a FORECAST value: a non-negative whole number of hours, optionally
+/// followed by ` hours` / ` hour` (the WMS capabilities advertise the default as
+/// e.g. `0 hours`, and a client may echo it back).
+pub fn parse_forecast_hours(value: &str) -> Option<u32> {
+    let v = value.trim();
+    let digits = v
+        .strip_suffix("hours")
+        .or_else(|| v.strip_suffix("hour"))
+        .map(str::trim_end)
+        .unwrap_or(v);
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse::<u32>().ok()
+}
+
+/// How far an explicit observation TIME may be from an advertised time and
+/// still be answered (with that advertised time). Same window as WMTS GetTile.
+pub const OBSERVATION_TIME_TOLERANCE_SECS: i64 = 120;
+
+/// Match an explicit observation TIME against the times a layer advertises.
+///
+/// Returns the advertised instant nearest to `requested` if it lies within
+/// `tolerance_secs`, else `None`. The catalog lookup (`find_by_time`) returns the
+/// nearest dataset however far away it is, so without this bound
+/// `TIME=2020-01-01T00:00:00Z` drew the oldest scan held and a time in the
+/// future drew the newest, both with HTTP 200. The small tolerance exists
+/// because advertised times are truncated to the minute and the capabilities a
+/// client read may be a couple of minutes stale.
+pub fn match_advertised_time(
+    requested: chrono::DateTime<chrono::Utc>,
+    advertised: &[String],
+    tolerance_secs: i64,
+) -> Option<chrono::DateTime<chrono::Utc>> {
+    advertised
+        .iter()
+        .filter_map(|t| parse_iso8601_timestamp(t))
+        .map(|t| ((requested - t).num_seconds().abs(), t))
+        .filter(|(delta, _)| *delta <= tolerance_secs)
+        .min_by_key(|(delta, _)| *delta)
+        .map(|(_, t)| t)
 }
 
 /// Parse an ISO8601 timestamp string
@@ -291,21 +612,67 @@ pub fn parse_iso8601_timestamp(s: &str) -> Option<chrono::DateTime<chrono::Utc>>
 
 /// Load styles from a JSON file and generate WMS-compatible XML for capabilities
 pub fn get_styles_xml_from_file(style_file: &str) -> String {
+    get_styles_xml_for_layer(style_file, None)
+}
+
+/// `<Abstract>` text of a style that is the configured default of some levels
+/// of `layer` (`level_styles`), e.g. "Default style for ELEVATION 850 mb".
+fn level_default_abstract(
+    layer: Option<&crate::layer_config::LayerConfig>,
+    style: &str,
+) -> Option<String> {
+    let levels = layer?.levels_with_default_style(style);
+    if levels.is_empty() {
+        return None;
+    }
+    Some(format!("Default style for ELEVATION {}", levels.join(", ")))
+}
+
+/// The styles of `style_file` as WMS capabilities XML for `layer`.
+///
+/// The first `<Style>` is the layer's default (WMS convention): the style the
+/// layer config names for the layer's default level (`level_styles`), else the
+/// one the style file marks `default`. A style that is the default of other
+/// levels says so in its `<Abstract>` - WMS has one style list per layer, not
+/// per ELEVATION value, so that is where a client can read which style a
+/// request without STYLES gets at each level.
+pub fn get_styles_xml_for_layer(
+    style_file: &str,
+    layer: Option<&crate::layer_config::LayerConfig>,
+) -> String {
     // Try to load and parse the style file
     if let Ok(content) = std::fs::read_to_string(style_file) {
         if let Ok(json) = serde_json::from_str::<serde_json::Value>(&content) {
             if let Some(styles) = json.get("styles").and_then(|s| s.as_object()) {
                 let mut xml_parts = Vec::new();
+                let style_xml = |name: &str, title: &str| {
+                    let abstract_xml = level_default_abstract(layer, name)
+                        .map(|text| format!("<Abstract>{}</Abstract>", xml_escape(&text)))
+                        .unwrap_or_default();
+                    format!(
+                        "<Style><Name>{}</Name><Title>{}</Title>{}</Style>",
+                        xml_escape(name),
+                        xml_escape(title),
+                        abstract_xml
+                    )
+                };
 
-                // Find the default style name (style with default: true, or first style)
-                let default_style_name = styles
-                    .iter()
-                    .find(|(_, def)| {
-                        def.get("default")
-                            .and_then(|d| d.as_bool())
-                            .unwrap_or(false)
-                    })
-                    .map(|(name, _)| name.clone());
+                // Find the default style name: the layer's per-level default for
+                // its default level, else the style with default: true
+                let default_style_name = layer
+                    .and_then(|l| l.default_style())
+                    .filter(|name| styles.contains_key(*name))
+                    .map(str::to_string)
+                    .or_else(|| {
+                        styles
+                            .iter()
+                            .find(|(_, def)| {
+                                def.get("default")
+                                    .and_then(|d| d.as_bool())
+                                    .unwrap_or(false)
+                            })
+                            .map(|(name, _)| name.clone())
+                    });
 
                 // Output default style first (WMS convention)
                 if let Some(ref default_name) = default_style_name {
@@ -314,10 +681,7 @@ pub fn get_styles_xml_from_file(style_file: &str) -> String {
                             .get("name")
                             .and_then(|n| n.as_str())
                             .unwrap_or(default_name);
-                        xml_parts.push(format!(
-                            "<Style><Name>{}</Name><Title>{}</Title></Style>",
-                            default_name, title
-                        ));
+                        xml_parts.push(style_xml(default_name, title));
                     }
                 }
 
@@ -334,10 +698,7 @@ pub fn get_styles_xml_from_file(style_file: &str) -> String {
                         .and_then(|n| n.as_str())
                         .unwrap_or(style_key);
 
-                    xml_parts.push(format!(
-                        "<Style><Name>{}</Name><Title>{}</Title></Style>",
-                        name, title
-                    ));
+                    xml_parts.push(style_xml(name, title));
                 }
 
                 if !xml_parts.is_empty() {
@@ -353,21 +714,39 @@ pub fn get_styles_xml_from_file(style_file: &str) -> String {
 
 /// Load styles from a JSON file and generate WMTS-compatible XML for capabilities
 pub fn get_wmts_styles_xml_from_file(style_file: &str) -> String {
+    get_wmts_styles_xml_for_layer(style_file, None)
+}
+
+/// The styles of `style_file` as WMTS capabilities XML for `layer`:
+/// `isDefault` marks the layer's default style, chosen as in
+/// [`get_styles_xml_for_layer`], and per-level defaults are named in
+/// `ows:Abstract`.
+pub fn get_wmts_styles_xml_for_layer(
+    style_file: &str,
+    layer: Option<&crate::layer_config::LayerConfig>,
+) -> String {
     // Try to load and parse the style file
     if let Ok(content) = std::fs::read_to_string(style_file) {
         if let Ok(json) = serde_json::from_str::<serde_json::Value>(&content) {
             if let Some(styles) = json.get("styles").and_then(|s| s.as_object()) {
                 let mut xml_parts = Vec::new();
 
-                // First, find the style marked as default (or use first if none marked)
-                let default_style_name = styles
-                    .iter()
-                    .find(|(_, def)| {
-                        def.get("default")
-                            .and_then(|d| d.as_bool())
-                            .unwrap_or(false)
+                // First, find the default style: the layer's per-level default
+                // for its default level, else the style marked as default (or
+                // the first if none is marked)
+                let default_style_name = layer
+                    .and_then(|l| l.default_style())
+                    .filter(|name| styles.contains_key(*name))
+                    .or_else(|| {
+                        styles
+                            .iter()
+                            .find(|(_, def)| {
+                                def.get("default")
+                                    .and_then(|d| d.as_bool())
+                                    .unwrap_or(false)
+                            })
+                            .map(|(name, _)| name.as_str())
                     })
-                    .map(|(name, _)| name.as_str())
                     .or_else(|| styles.keys().next().map(|s| s.as_str()));
 
                 for (style_key, style_def) in styles {
@@ -384,12 +763,18 @@ pub fn get_wmts_styles_xml_from_file(style_file: &str) -> String {
                     } else {
                         ""
                     };
+                    let abstract_xml = level_default_abstract(layer, style_key)
+                        .map(|text| format!("<ows:Abstract>{}</ows:Abstract>", xml_escape(&text)))
+                        .unwrap_or_default();
 
                     // Per WMTS schema (wmtsGetCapabilities_response.xsd), Style children order:
                     // ows:Title, ows:Abstract, ows:Keywords, ows:Identifier, LegendURL
                     xml_parts.push(format!(
-                        r#"<Style{}><ows:Title>{}</ows:Title><ows:Identifier>{}</ows:Identifier></Style>"#,
-                        default_attr, title, identifier
+                        r#"<Style{}><ows:Title>{}</ows:Title>{}<ows:Identifier>{}</ows:Identifier></Style>"#,
+                        default_attr,
+                        xml_escape(title),
+                        abstract_xml,
+                        xml_escape(identifier)
                     ));
                 }
 
@@ -598,20 +983,38 @@ pub fn write_chunk(out: &mut Vec<u8>, name: &[u8; 4], data: &[u8]) {
 // WMTS Dimension Query Parameters
 // ============================================================================
 
-/// Query parameters for WMTS RESTful tile requests (dimensions)
+/// Query parameters for WMTS RESTful tile requests (dimensions).
+///
+/// Each dimension is also accepted with the WMS `DIM_` prefix (`dim_run`,
+/// `DIM_FORECAST`, ...), so a URL built by the WMS rule works here too.
 #[derive(Debug, Deserialize, Default)]
 pub struct WmtsDimensionParams {
     /// TIME dimension - for observation layers (GOES, MRMS) - ISO8601 datetime
-    #[serde(rename = "time", alias = "TIME")]
+    #[serde(
+        rename = "time",
+        alias = "TIME",
+        alias = "dim_time",
+        alias = "DIM_TIME"
+    )]
     pub time: Option<String>,
     /// RUN dimension - for forecast models (GFS, HRRR) - ISO8601 model run time
-    #[serde(rename = "run", alias = "RUN")]
+    #[serde(rename = "run", alias = "RUN", alias = "dim_run", alias = "DIM_RUN")]
     pub run: Option<String>,
     /// FORECAST dimension - for forecast models - forecast hour offset from RUN
-    #[serde(rename = "forecast", alias = "FORECAST")]
+    #[serde(
+        rename = "forecast",
+        alias = "FORECAST",
+        alias = "dim_forecast",
+        alias = "DIM_FORECAST"
+    )]
     pub forecast: Option<String>,
     /// ELEVATION dimension - vertical level (e.g., "500 mb", "2 m above ground")
-    #[serde(rename = "elevation", alias = "ELEVATION")]
+    #[serde(
+        rename = "elevation",
+        alias = "ELEVATION",
+        alias = "dim_elevation",
+        alias = "DIM_ELEVATION"
+    )]
     pub elevation: Option<String>,
 }
 
@@ -622,6 +1025,52 @@ pub struct WmtsDimensionParams {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// WX-058: a request that exceeds the limit is a 503 exception document
+    /// with Retry-After; one that finishes in time is untouched.
+    #[tokio::test]
+    async fn a_request_over_the_time_limit_is_a_503_exception() {
+        use std::time::Duration;
+        let slow = async {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            wmts_exception("unreachable", "", StatusCode::OK)
+        };
+        for (path, marker) in [
+            (
+                "/wmts/rest/gfs_TMP/default/WebMercatorQuad/3/2/1.png",
+                "ows:ExceptionReport",
+            ),
+            ("/tiles/gfs_TMP/default/3/1/2.png", "ows:ExceptionReport"),
+            ("/wms", "ServiceExceptionReport"),
+        ] {
+            let resp = with_request_timeout(path, Some(Duration::from_millis(10)), async {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                wmts_exception("unreachable", "", StatusCode::OK)
+            })
+            .await;
+            assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE, "{path}");
+            assert_eq!(resp.headers().get(header::RETRY_AFTER).unwrap(), "2");
+            let body = axum::body::to_bytes(resp.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            let text = String::from_utf8_lossy(&body);
+            assert!(
+                text.contains(marker) && text.contains("NoApplicableCode"),
+                "{text}"
+            );
+        }
+        drop(slow);
+
+        let fast = async { wmts_exception("Fine", "", StatusCode::OK) };
+        let resp = with_request_timeout("/wmts", Some(Duration::from_secs(5)), fast).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        // no limit configured
+        let fast = async { wmts_exception("Fine", "", StatusCode::OK) };
+        assert_eq!(
+            with_request_timeout("/wmts", None, fast).await.status(),
+            StatusCode::OK
+        );
+    }
 
     #[test]
     fn test_mercator_to_wgs84_origin() {

@@ -87,7 +87,8 @@ export function wmtsRequest(pool, times) {
   // WMTS registers style ids separately from WMS style names — only
   // "default" is universally valid (WMS GetMap uses the richer names).
   const style = __ENV.WMTS_STYLE || "default";
-  let url = `${target().wms}/wmts/rest/${pick.layer}/${style}/WebMercatorQuad/${t.z}/${t.x}/${t.y}.png`;
+  // WMTS REST order is {TileMatrix}/{TileRow}/{TileCol}: z / y / x (the XYZ route is z/x/y).
+  let url = `${target().wms}/wmts/rest/${pick.layer}/${style}/WebMercatorQuad/${t.z}/${t.y}/${t.x}.png`;
 
   const variety = parseFloat(__ENV.TIME_VARIETY || "0");
   if (times && times.length > 0 && Math.random() < variety) {

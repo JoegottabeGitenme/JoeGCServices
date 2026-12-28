@@ -3,34 +3,11 @@
 //! Implements OGC WMS 1.3.0 GetFeatureInfo operation for querying
 //! data values at specific map points.
 //!
-// TODO ask claude about if this is duplicate, consider this to be the place to handle custom getFeatureInfo rendering
+//! Response types and pixel maths only: the request is parsed by the service
+//! (`services/wms-api` `handlers::wms`).
 
+use crate::xml::xml_escape;
 use serde::{Deserialize, Serialize};
-
-/// GetFeatureInfo request parameters
-#[derive(Debug, Clone, Deserialize)]
-pub struct GetFeatureInfoRequest {
-    /// Layers to display (same as GetMap)
-    pub layers: Vec<String>,
-    /// Layers to query for information
-    pub query_layers: Vec<String>,
-    /// Coordinate reference system
-    pub crs: String,
-    /// Bounding box [min_lon, min_lat, max_lon, max_lat]
-    pub bbox: [f64; 4],
-    /// Map width in pixels
-    pub width: u32,
-    /// Map height in pixels
-    pub height: u32,
-    /// Pixel column (X coordinate, 0-based from left)
-    pub i: u32,
-    /// Pixel row (Y coordinate, 0-based from top)
-    pub j: u32,
-    /// Response format
-    pub info_format: InfoFormat,
-    /// Maximum number of features to return
-    pub feature_count: Option<u32>,
-}
 
 /// Supported GetFeatureInfo response formats
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
@@ -137,20 +114,21 @@ impl FeatureInfoResponse {
         let mut html = String::from("<div class=\"feature-info\">\n");
 
         for feature in &self.features {
-            html.push_str(&format!("  <h4>{}</h4>\n", feature.layer_name));
+            html.push_str(&format!("  <h4>{}</h4>\n", xml_escape(&feature.layer_name)));
             html.push_str("  <table>\n");
             html.push_str(&format!(
                 "    <tr><td>Parameter:</td><td class=\"value\">{}</td></tr>\n",
-                feature.parameter
+                xml_escape(&feature.parameter)
             ));
             html.push_str(&format!(
                 "    <tr><td>Value:</td><td class=\"value\">{:.2} {}</td></tr>\n",
-                feature.value, feature.unit
+                feature.value,
+                xml_escape(&feature.unit)
             ));
             if let Some(ref level) = feature.level {
                 html.push_str(&format!(
                     "    <tr><td>Level:</td><td class=\"value\">{}</td></tr>\n",
-                    level
+                    xml_escape(level)
                 ));
             }
             html.push_str(&format!(
@@ -205,16 +183,16 @@ impl FeatureInfoResponse {
             xml.push_str("  <FeatureInfo>\n");
             xml.push_str(&format!(
                 "    <LayerName>{}</LayerName>\n",
-                feature.layer_name
+                xml_escape(&feature.layer_name)
             ));
             xml.push_str(&format!(
                 "    <Parameter>{}</Parameter>\n",
-                feature.parameter
+                xml_escape(&feature.parameter)
             ));
             xml.push_str(&format!("    <Value>{:.2}</Value>\n", feature.value));
-            xml.push_str(&format!("    <Unit>{}</Unit>\n", feature.unit));
+            xml.push_str(&format!("    <Unit>{}</Unit>\n", xml_escape(&feature.unit)));
             if let Some(ref level) = feature.level {
-                xml.push_str(&format!("    <Level>{}</Level>\n", level));
+                xml.push_str(&format!("    <Level>{}</Level>\n", xml_escape(level)));
             }
             xml.push_str(&format!(
                 "    <Location longitude=\"{:.3}\" latitude=\"{:.3}\"/>\n",
@@ -254,6 +232,33 @@ pub fn pixel_to_geographic(i: u32, j: u32, width: u32, height: u32, bbox: [f64; 
     let lat = max_lat - y_ratio * (max_lat - min_lat); // Y is inverted (top=max, bottom=min)
 
     (lon, lat)
+}
+
+/// Convert a map pixel to (longitude, latitude) for GetFeatureInfo.
+///
+/// `bbox` is `[min_x, min_y, max_x, max_y]` in the units of the map CRS with
+/// x = easting/longitude: degrees for a geographic CRS, metres when
+/// `web_mercator` is true (EPSG:3857).
+///
+/// The pixel centre is interpolated IN THE MAP CRS and only then unprojected.
+/// Mercator y is not linear in latitude, so converting the bbox corners to
+/// degrees first and interpolating between them names a different place than the
+/// one GetMap draws at (I, J) — by ~24 degrees on a whole-world map
+/// (WMS 1.3.0 7.4.3.7: I,J address a pixel of the map GetMap would return).
+pub fn pixel_to_lonlat(
+    i: u32,
+    j: u32,
+    width: u32,
+    height: u32,
+    bbox: [f64; 4],
+    web_mercator: bool,
+) -> (f64, f64) {
+    let (x, y) = pixel_to_geographic(i, j, width, height, bbox);
+    if web_mercator {
+        mercator_to_wgs84(x, y)
+    } else {
+        (x, y)
+    }
 }
 
 /// Convert Web Mercator (EPSG:3857) coordinates to WGS84 (EPSG:4326)

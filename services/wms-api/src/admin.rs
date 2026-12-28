@@ -920,16 +920,42 @@ async fn load_model_summary(model_id: &str) -> anyhow::Result<Option<ModelSummar
     Ok(Some(summary))
 }
 
+/// Path of `<models_dir>/<model_id>.yaml`, or `None` if `model_id` is not the
+/// plain name of a model file inside `models_dir`.
+///
+/// `model_id` comes from the URL (`/api/admin/config/models/:id`, percent-decoded
+/// by the router), so `..%2F..%2Fx` or an absolute `%2Fetc%2Fx` used to reach any
+/// readable `*.yaml` on the machine. Two independent guards:
+/// 1. the id must be a single file-name component made of `[A-Za-z0-9._-]`, not
+///    starting with a dot (no separators, no `..`, no NUL, no absolute paths);
+/// 2. the resolved file must exist and, after canonicalisation (symlinks
+///    followed), still lie inside the canonical `models_dir`.
+pub fn confined_model_config_path(
+    models_dir: &std::path::Path,
+    model_id: &str,
+) -> Option<std::path::PathBuf> {
+    let plain_name = !model_id.is_empty()
+        && model_id.len() <= 128
+        && !model_id.starts_with('.')
+        && model_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+    if !plain_name {
+        return None;
+    }
+    let dir = models_dir.canonicalize().ok()?;
+    let file = dir.join(format!("{}.yaml", model_id)).canonicalize().ok()?;
+    (file.starts_with(&dir) && file.is_file()).then_some(file)
+}
+
 /// Load raw YAML content for a model
 async fn load_model_yaml(model_id: &str) -> anyhow::Result<Option<String>> {
     use std::fs;
     use std::path::Path;
 
-    let config_path = Path::new("config/models").join(format!("{}.yaml", model_id));
-
-    if !config_path.exists() {
+    let Some(config_path) = confined_model_config_path(Path::new("config/models"), model_id) else {
         return Ok(None);
-    }
+    };
 
     let contents = fs::read_to_string(&config_path)?;
     Ok(Some(contents))
@@ -1199,11 +1225,45 @@ pub struct SyncStatusResponse {
     pub message: String,
 }
 
+/// Sync configuration of the admin endpoints: the environment's limits plus
+/// the models the retention configuration protects (static datasets, models
+/// whose retention config could not be read) - exactly what the ingester's
+/// hourly sync uses. `SyncTask::new_default` has the delete ceiling but no
+/// protected models, so an operator-triggered sync could delete a static
+/// dataset the scheduled one never touches (WX-132).
+pub fn admin_sync_config(config_dir: &str) -> retention::SyncConfig {
+    retention::SyncConfig::from_env()
+        .protecting(&retention::CleanupConfig::from_env_and_configs(config_dir))
+}
+
+fn admin_sync_task(state: &AppState) -> retention::SyncTask {
+    let config_dir = std::env::var("CONFIG_DIR").unwrap_or_else(|_| "/app/config".to_string());
+    retention::SyncTask::new(state.retention_context(), admin_sync_config(&config_dir))
+}
+
+/// What a sync pass refused or skipped, for the operator-facing message.
+fn sync_guard_summary(stats: &retention::SyncStats) -> String {
+    let mut summary = String::new();
+    if stats.protected_skipped > 0 {
+        summary.push_str(&format!(
+            "; {} orphan(s) of protected (static / held) models left alone",
+            stats.protected_skipped
+        ));
+    }
+    if !stats.refusals.is_empty() {
+        summary.push_str(&format!(
+            "; REFUSED TO DELETE: {}",
+            stats.refusals.join(" | ")
+        ));
+    }
+    summary
+}
+
 /// GET /api/admin/sync/status - Preview sync status (dry run)
 pub async fn sync_status_handler(Extension(state): Extension<Arc<AppState>>) -> impl IntoResponse {
     info!("Admin: Getting sync status (dry run)");
 
-    let sync_task = retention::SyncTask::new_default(state.retention_context());
+    let sync_task = admin_sync_task(&state);
 
     match sync_task.dry_run().await {
         Ok(stats) => {
@@ -1258,7 +1318,7 @@ pub struct SyncPreviewResponse {
 pub async fn sync_preview_handler(Extension(state): Extension<Arc<AppState>>) -> impl IntoResponse {
     info!("Admin: Getting sync preview (detailed orphan list)");
 
-    let sync_task = retention::SyncTask::new_default(state.retention_context());
+    let sync_task = admin_sync_task(&state);
 
     match sync_task.preview().await {
         Ok(preview) => Json(SyncPreviewResponse {
@@ -1283,13 +1343,15 @@ pub async fn sync_preview_handler(Extension(state): Extension<Arc<AppState>>) ->
 pub async fn sync_run_handler(Extension(state): Extension<Arc<AppState>>) -> impl IntoResponse {
     info!("Admin: Running sync to clean up orphans");
 
-    let sync_task = retention::SyncTask::new_default(state.retention_context());
+    let sync_task = admin_sync_task(&state);
 
     match sync_task.run().await {
         Ok(stats) => {
             let message = format!(
-                "Sync complete: deleted {} orphan DB records and {} orphan MinIO objects",
-                stats.orphan_db_deleted, stats.orphan_minio_deleted
+                "Sync complete: deleted {} orphan DB records and {} orphan MinIO objects{}",
+                stats.orphan_db_deleted,
+                stats.orphan_minio_deleted,
+                sync_guard_summary(&stats)
             );
 
             Json(SyncStatusResponse {
@@ -1828,4 +1890,119 @@ async fn load_ingestion_config() -> anyhow::Result<serde_json::Value> {
     let json: serde_json::Value = serde_json::from_str(&json_str)?;
 
     Ok(json)
+}
+
+#[cfg(test)]
+mod tests {
+    /// WX-132: the admin sync runs under the retention configuration's
+    /// protections, not the bare defaults.
+    #[test]
+    fn the_admin_sync_protects_what_the_scheduled_sync_protects() {
+        // No retention policy can be read from this directory: the scheduled
+        // sync then deletes nothing, and so must the admin-triggered one.
+        let unknown = super::admin_sync_config("/nonexistent-config-dir-wx132");
+        let bare = retention::SyncConfig::from_env();
+        assert!(bare.hold_all_reason.is_none() && bare.protected_models.is_empty());
+        assert!(
+            unknown.hold_all_reason.is_some(),
+            "no known policy must hold every deletion"
+        );
+
+        // With the repository's configuration it is the scheduled sync's config.
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../config");
+        let expected = retention::SyncConfig::from_env()
+            .protecting(&retention::CleanupConfig::from_env_and_configs(dir));
+        let got = super::admin_sync_config(dir);
+        assert_eq!(got.protected_models, expected.protected_models);
+        assert_eq!(got.hold_all_reason, expected.hold_all_reason);
+
+        // ... and no handler builds the unprotected task any more
+        let source = include_str!("admin.rs");
+        let code = &source[..source.rfind("#[cfg(test)]").unwrap()];
+        assert!(!code.contains("SyncTask::new_default("));
+
+        let stats = retention::SyncStats {
+            protected_skipped: 3,
+            refusals: vec!["bucket side: 90% orphans".to_string()],
+            ..Default::default()
+        };
+        let summary = super::sync_guard_summary(&stats);
+        assert!(summary.contains("3 orphan(s)") && summary.contains("REFUSED TO DELETE"));
+        assert_eq!(
+            super::sync_guard_summary(&retention::SyncStats::default()),
+            ""
+        );
+    }
+
+    use super::confined_model_config_path;
+    use std::path::{Path, PathBuf};
+
+    fn config_dir() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config")
+    }
+
+    /// WX-042 / F-STOR-12(4): `/api/admin/config/models/:id` reads only model files.
+    #[test]
+    fn model_config_path_accepts_real_model_ids() {
+        let models = config_dir().join("models");
+        for id in ["gfs", "hrrr", "nbm-conus", "goes18-fulldisk", "mrms-qpe"] {
+            let path = confined_model_config_path(&models, id)
+                .unwrap_or_else(|| panic!("{id} must resolve"));
+            assert_eq!(
+                path,
+                models.canonicalize().unwrap().join(format!("{id}.yaml"))
+            );
+        }
+        // a relative, non-canonical models dir (what the handler passes) works too
+        let odd = config_dir().join("models/../models");
+        assert!(confined_model_config_path(&odd, "gfs").is_some());
+        // unknown model
+        assert_eq!(confined_model_config_path(&models, "nosuchmodel"), None);
+    }
+
+    #[test]
+    fn model_config_path_rejects_traversal_and_absolute_paths() {
+        let models = config_dir().join("models");
+        // premise: these files exist, so a plain join() WOULD have read them
+        assert!(config_dir().join("layers/gfs.yaml").is_file());
+        assert!(models.join("../layers/gfs.yaml").is_file());
+        let absolute = config_dir()
+            .join("layers/gfs")
+            .canonicalize()
+            .unwrap_or_else(|_| config_dir().canonicalize().unwrap().join("layers/gfs"));
+        let absolute = absolute.to_string_lossy().into_owned();
+        assert!(Path::new("config/models")
+            .join(format!("{absolute}.yaml"))
+            .is_absolute());
+
+        for id in [
+            "../layers/gfs",
+            "..%2Flayers%2Fgfs",
+            "../../config/layers/gfs",
+            "./gfs",
+            "sub/../gfs",
+            "..",
+            ".",
+            "",
+            ".hidden",
+            "gfs\0",
+            "gfs/",
+            "\\..\\layers\\gfs",
+            "/etc/passwd",
+            absolute.as_str(),
+        ] {
+            assert_eq!(
+                confined_model_config_path(&models, id),
+                None,
+                "{id:?} must not resolve"
+            );
+        }
+        let long = "a".repeat(4096);
+        assert_eq!(confined_model_config_path(&models, &long), None);
+        // a models dir that does not exist resolves nothing (no panic)
+        assert_eq!(
+            confined_model_config_path(Path::new("/nonexistent/models"), "gfs"),
+            None
+        );
+    }
 }

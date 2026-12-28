@@ -2,20 +2,15 @@
 //!
 //! HTTP server implementing OGC WMS 1.1.1/1.3.0 and WMTS 1.0.0 specifications.
 
-use wms_api::{
-    admin, admin_guard, chunk_warming, handlers, memory_pressure, startup_validation, state,
-    warming,
-};
+use wms_api::{admin_guard, chunk_warming, memory_pressure, startup_validation, state, warming};
 
 use anyhow::Result;
-use axum::{
-    extract::Extension,
-    routing::{get, post},
-    Router,
-};
+use axum::extract::Extension;
 use clap::Parser;
 use std::{env, net::SocketAddr, sync::Arc};
-use tower_http::{compression::CompressionLayer, cors::CorsLayer, trace::TraceLayer};
+use tower_http::{
+    catch_panic::CatchPanicLayer, compression::CompressionLayer, cors::CorsLayer, trace::TraceLayer,
+};
 use tracing::{info, Level};
 use tracing_subscriber::FmtSubscriber;
 
@@ -162,8 +157,12 @@ async fn async_main(args: Args) -> Result<()> {
         }
     }
 
-    // Run cache warming if enabled (Phase 7.D)
-    {
+    // Cache warming (Phase 7.D) is only CONFIGURED here. It is started after
+    // the listener is bound (end of this function): warming renders hundreds
+    // of tiles (341 per layer and hour at max_zoom 4), and while it ran before
+    // `bind` the service answered nothing, /health included, so a slow warm-up
+    // looked like a dead container to the orchestrator's health check.
+    let startup_warmer = {
         let warming_config = warming::WarmingConfig {
             enabled: state.optimization_config.cache_warming_enabled,
             max_zoom: env::var("CACHE_WARMING_MAX_ZOOM")
@@ -210,13 +209,13 @@ async fn async_main(args: Args) -> Result<()> {
         };
 
         if warming_config.enabled {
-            info!("Cache warming enabled - starting background warming task");
-            let warmer = warming::CacheWarmer::new(state.clone(), warming_config);
-            warmer.warm_startup().await;
+            info!("Cache warming enabled - will start in the background once the listener is up");
+            Some(warming::CacheWarmer::new(state.clone(), warming_config))
         } else {
             info!("Cache warming disabled (set ENABLE_CACHE_WARMING=true to enable)");
+            None
         }
-    }
+    };
 
     // Run startup validation to verify data ingestion and warm caches
     {
@@ -286,6 +285,22 @@ async fn async_main(args: Args) -> Result<()> {
         info!("Chunk warming background task started");
     }
 
+    // Capabilities follow the catalog (WX-061): ingestion and retention run in
+    // the ingester, so nothing tells this process that data arrived or was
+    // purged. Poll a cheap summary and mark the cached documents stale when it
+    // changes.
+    match wms_api::capabilities_cache::watch_interval(
+        env::var("CAPABILITIES_WATCH_INTERVAL_SECS").ok().as_deref(),
+    ) {
+        Some(every) => {
+            tokio::spawn(wms_api::capabilities_cache::watch_catalog(
+                state.clone(),
+                every,
+            ));
+        }
+        None => info!("Capabilities catalog watch disabled (CAPABILITIES_WATCH_INTERVAL_SECS=0)"),
+    }
+
     // Start memory pressure monitor background task
     if state.optimization_config.memory_pressure_enabled {
         let monitor = memory_pressure::MemoryPressureMonitor::new(state.clone());
@@ -297,144 +312,41 @@ async fn async_main(args: Args) -> Result<()> {
         info!("Memory pressure monitoring disabled (set ENABLE_MEMORY_PRESSURE=true to enable)");
     }
 
+    // Limits of the render pool, logged once at startup (RENDER_MAX_CONCURRENCY,
+    // RENDER_MAX_QUEUE, OGC_REQUEST_TIMEOUT_SECS).
+    wms_api::rendering::pool::RenderPool::global();
+    info!(
+        request_timeout = ?wms_api::rendering::pool::request_timeout(),
+        "OGC request time limit"
+    );
+
+    // Two route tables on two listeners (WX-043): `routes::public_routes()` is
+    // the OGC services and the read-only API; everything that mutates state or
+    // belongs to the operator surface is `routes::admin_routes()`, bound to
+    // ADMIN_BIND_ADDR (loopback unless configured).
+    let admin_app = wms_api::routes::admin_routes()
+        .layer(Extension(state.clone()))
+        .layer(Extension(prometheus_handle.clone()))
+        .layer(CatchPanicLayer::new())
+        .layer(TraceLayer::new_for_http())
+        .layer(CompressionLayer::new())
+        // CSRF guard: inside CORS so preflights are answered first
+        .layer(axum::middleware::from_fn(admin_guard::require_admin_header))
+        .layer(admin_cors_layer());
+
     // Build router
-    let app = Router::new()
-        // WMS endpoints
-        .route("/wms", get(handlers::wms_handler))
-        .route("/wms/", get(handlers::wms_handler))
-        // WMTS endpoints (KVP)
-        .route("/wmts", get(handlers::wmts_kvp_handler))
-        .route("/wmts/", get(handlers::wmts_kvp_handler))
-        // WMTS RESTful endpoints
-        .route("/wmts/rest/*path", get(handlers::wmts_rest_handler))
-        // Simple tile endpoints (XYZ/TMS style for easy integration)
-        .route(
-            "/tiles/:layer/:style/:z/:x/:y",
-            get(handlers::xyz_tile_handler),
-        )
-        // Health check
-        .route("/health", get(handlers::health_handler))
-        .route("/ready", get(handlers::ready_handler))
-        // Metrics
-        .route("/metrics", get(handlers::metrics_handler))
-        // API endpoints
-        .route(
-            "/api/forecast-times/:model/:parameter",
-            get(handlers::forecast_times_handler),
-        )
-        .route("/api/parameters/:model", get(handlers::parameters_handler))
-        // Ingestion events API
-        .route(
-            "/api/ingestion/events",
-            get(handlers::ingestion_events_handler),
-        )
-        // Validation API
-        .route(
-            "/api/validation/status",
-            get(handlers::validation_status_handler),
-        )
-        .route(
-            "/api/validation/run",
-            post(handlers::validation_run_handler),
-        )
-        // Startup validation API (test renders + cache warming)
-        .route(
-            "/api/validation/startup",
-            get(handlers::startup_validation_run_handler),
-        )
-        // Storage stats API
-        .route("/api/storage/stats", get(handlers::storage_stats_handler))
-        // Container/pod resource stats API
-        .route(
-            "/api/container/stats",
-            get(handlers::container_stats_handler),
-        )
-        // Grid processor stats API (Zarr chunk cache and processing)
-        .route(
-            "/api/grid-processor/stats",
-            get(handlers::grid_processor_stats_handler),
-        )
-        // Tile request heatmap API (for geographic visualization)
-        .route("/api/tile-heatmap", get(handlers::tile_heatmap_handler))
-        .route(
-            "/api/tile-heatmap/clear",
-            post(handlers::tile_heatmap_clear_handler),
-        )
-        // Application metrics API
-        .route("/api/metrics", get(handlers::api_metrics_handler))
-        // Configuration API - shows optimization settings
-        .route("/api/config", get(handlers::config_handler))
-        // Cache API endpoints
-        .route("/api/cache/list", get(handlers::cache_list_handler))
-        .route("/api/cache/clear", post(handlers::cache_clear_handler))
-        // Config reload endpoints (hot reload)
-        .route("/api/config/reload", post(handlers::config_reload_handler))
-        .route(
-            "/api/config/reload/layers",
-            post(handlers::config_reload_layers_handler),
-        )
-        // API Documentation (Swagger UI)
-        .route("/api/docs", get(handlers::swagger_ui_handler))
-        .route(
-            "/api/docs/openapi.yaml",
-            get(handlers::openapi_yaml_handler),
-        )
-        .route(
-            "/api/docs/openapi.json",
-            get(handlers::openapi_json_handler),
-        )
-        // Admin dashboard
-        .route(
-            "/api/admin/ingestion/status",
-            get(admin::ingestion_status_handler),
-        )
-        .route(
-            "/api/admin/database/details",
-            get(admin::database_details_handler),
-        )
-        .route(
-            "/api/admin/database/datasets/:model/:parameter",
-            get(admin::database_datasets_handler),
-        )
-        .route("/api/admin/storage/tree", get(admin::storage_tree_handler))
-        .route(
-            "/api/admin/ingestion/log",
-            get(admin::ingestion_log_handler),
-        )
-        .route("/api/admin/config/models", get(admin::list_models_handler))
-        .route(
-            "/api/admin/config/models/:id",
-            get(admin::get_model_config_handler),
-        )
-        .route("/api/admin/config/full", get(admin::full_config_handler))
-        // Ingest endpoint (called by downloader service)
-        .route("/admin/ingest", post(admin::ingest_handler))
-        // Cleanup/retention endpoints
-        .route(
-            "/api/admin/cleanup/status",
-            get(admin::cleanup_status_handler),
-        )
-        .route("/api/admin/cleanup/run", post(admin::cleanup_run_handler))
-        // Database/storage sync endpoints
-        .route("/api/admin/sync/status", get(admin::sync_status_handler))
-        .route("/api/admin/sync/preview", get(admin::sync_preview_handler))
-        .route("/api/admin/sync/run", post(admin::sync_run_handler))
-        // Trail sync (OSM/Overpass) manual trigger
-        .route(
-            "/api/admin/trails/refresh",
-            post(admin::trails_refresh_handler),
-        )
-        // Ingestion tracking endpoint
-        .route(
-            "/api/admin/ingestion/active",
-            get(admin::ingestion_active_handler),
-        )
+    let app = wms_api::routes::public_routes()
         // Layer extensions
         .layer(Extension(state))
         .layer(Extension(prometheus_handle))
+        // A panic in a handler is a 500 response for that request (it used to
+        // drop the connection without one). Inside the trace / CORS layers so
+        // the 500 is logged and carries CORS headers.
+        .layer(CatchPanicLayer::new())
         .layer(TraceLayer::new_for_http())
         .layer(CompressionLayer::new())
-        // CSRF guard: inside CORS so preflights are answered first and 403s carry CORS headers
+        // CSRF guard: the public router has no state-changing route left, so
+        // this only turns a stray POST under /api/ into a 403.
         .layer(axum::middleware::from_fn(admin_guard::require_admin_header))
         .layer(CorsLayer::permissive());
 
@@ -444,7 +356,130 @@ async fn async_main(args: Args) -> Result<()> {
 
     // Start server
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    axum::serve(listener, app).await?;
+
+    // The admin listener. A bad or busy ADMIN_BIND_ADDR stops the service: it
+    // must never fall back to serving the admin routes somewhere else.
+    let admin_addr = wms_api::routes::admin_bind_addr(
+        env::var(wms_api::routes::ADMIN_BIND_ADDR_ENV)
+            .ok()
+            .as_deref(),
+    )
+    .map_err(|e| anyhow::anyhow!(e))?;
+    if admin_addr == addr {
+        return Err(anyhow::anyhow!(
+            "ADMIN_BIND_ADDR ({admin_addr}) must differ from the public listen address"
+        ));
+    }
+    let admin_listener = tokio::net::TcpListener::bind(admin_addr)
+        .await
+        .map_err(|e| anyhow::anyhow!("cannot bind the admin listener on {admin_addr}: {e}"))?;
+    if !admin_addr.ip().is_loopback() {
+        tracing::warn!(
+            address = %admin_addr,
+            "Admin listener is bound to a non-loopback address: it has no authentication of \
+             its own and must only be reachable from the internal network / authenticating proxy"
+        );
+    }
+    info!(address = %admin_addr, "Admin listener");
+
+    // The port is bound: connections (health checks first of all) are accepted
+    // from here on. Warm the tile caches in the background now, not before.
+    if let Some(warmer) = startup_warmer {
+        tokio::spawn(async move {
+            warmer.warm_startup().await;
+        });
+    }
+
+    // Either listener ending ends the process (the orchestrator restarts it).
+    tokio::select! {
+        served = axum::serve(listener, app) => served?,
+        served = axum::serve(admin_listener, admin_app) => served?,
+    }
 
     Ok(())
+}
+
+/// CORS of the admin listener: closed unless ADMIN_CORS_ORIGINS lists origins
+/// (local development, where the dashboard is served from another port). The
+/// public listener's permissive CORS would let any web page pass the preflight
+/// of the `X-Admin-Request` guard.
+fn admin_cors_layer() -> CorsLayer {
+    let origins = wms_api::routes::admin_cors_origins(
+        env::var(wms_api::routes::ADMIN_CORS_ORIGINS_ENV)
+            .ok()
+            .as_deref(),
+    );
+    if origins.is_empty() {
+        return CorsLayer::new();
+    }
+    CorsLayer::new()
+        .allow_origin(origins)
+        .allow_methods([axum::http::Method::GET, axum::http::Method::POST])
+        .allow_headers([
+            admin_guard::ADMIN_REQUEST_HEADER,
+            axum::http::header::CONTENT_TYPE,
+        ])
+}
+
+#[cfg(test)]
+mod tests {
+    /// WX-058: a handler panic is answered with 500 by the layer `main` puts
+    /// around the routes, and the next request is served normally.
+    #[tokio::test]
+    async fn a_handler_panic_is_a_500_response() {
+        use axum::{body::Body, http::Request, routing::get, Router};
+        use tower::ServiceExt;
+        use tower_http::catch_panic::CatchPanicLayer;
+
+        async fn boom() -> &'static str {
+            panic!("handler bug")
+        }
+        let app = Router::new()
+            .route("/boom", get(boom))
+            .route("/ok", get(|| async { "ok" }))
+            .layer(CatchPanicLayer::new());
+        let request = |path: &str| Request::builder().uri(path).body(Body::empty()).unwrap();
+        let response = app.clone().oneshot(request("/boom")).await.unwrap();
+        assert_eq!(response.status(), 500);
+        let response = app.oneshot(request("/ok")).await.unwrap();
+        assert_eq!(response.status(), 200);
+
+        // ... and `main` installs it, inside the trace layer
+        let source = include_str!("main.rs");
+        let code = &source[..source.find("#[cfg(test)]").unwrap()];
+        let panic_layer = code
+            .find(".layer(CatchPanicLayer::new())")
+            .expect("installed");
+        let trace_layer = code.find(".layer(TraceLayer::new_for_http())").unwrap();
+        assert!(panic_layer < trace_layer);
+        assert!(include_str!("routes.rs").contains("handlers::common::ogc_request_timeout"));
+        // both listeners
+        assert_eq!(code.matches(".layer(CatchPanicLayer::new())").count(), 2);
+    }
+
+    /// WX-054: startup cache warming must not hold up the listener. It is
+    /// spawned after `TcpListener::bind`, never awaited on the way there.
+    #[test]
+    fn cache_warming_starts_after_the_listener_is_bound() {
+        let source = include_str!("main.rs");
+        let code = &source[..source.find("#[cfg(test)]").unwrap()];
+        let bind = code.find("TcpListener::bind(addr)").expect("bind");
+        let serve = code.find("axum::serve(listener").expect("serve");
+        // WX-043: the admin routes are served from their own listener
+        assert!(code.contains("axum::serve(admin_listener, admin_app)"));
+        assert!(!code.contains(".route("), "routes live in routes.rs");
+        let warm_calls: Vec<usize> = code
+            .match_indices(".warm_startup()")
+            .map(|(at, _)| at)
+            .collect();
+        assert_eq!(warm_calls.len(), 1, "one place starts warming");
+        let warm = warm_calls[0];
+        assert!(
+            bind < warm && warm < serve,
+            "warming starts between bind and serve"
+        );
+        // ... inside a spawned task, so `serve` is reached immediately
+        let spawn = code[bind..warm].rfind("tokio::spawn(").expect("spawned");
+        assert!(!code[bind + spawn..warm].contains("});"));
+    }
 }

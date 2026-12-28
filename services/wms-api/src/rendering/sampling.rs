@@ -12,8 +12,10 @@ use projection::{Geostationary, LambertConformal, Mercator, PolarStereographic};
 use storage::Catalog;
 use tracing::info;
 
-use super::loaders::{load_grid_data, query_point_from_zarr};
-use super::resampling::bilinear_interpolate;
+use super::loaders::{
+    load_grid_data, query_point_from_zarr, query_point_from_zarr_sampled, PointSampling,
+};
+use super::resampling::{bilinear_interpolate, is_direction_parameter};
 use super::types::GoesProjectionParams;
 use crate::layer_config::LayerConfigRegistry;
 use crate::metrics::MetricsCollector;
@@ -39,6 +41,7 @@ use grid_processor::GridProcessorFactory;
 /// - `crs`: Coordinate reference system (e.g., "EPSG:4326", "EPSG:3857")
 /// - `forecast_hour`: Optional forecast hour for forecast models (e.g., GFS, HRRR)
 /// - `valid_time`: Optional valid time for observation data (e.g., GOES satellite)
+/// - `run`: Optional model run (RUN dimension); `None` is the newest run with the hour
 /// - `level`: Optional vertical level/elevation (e.g., "500 mb", "2 m above ground")
 ///
 /// # Returns
@@ -57,9 +60,10 @@ pub async fn query_point_value(
     crs: &str,
     forecast_hour: Option<u32>,
     valid_time: Option<chrono::DateTime<chrono::Utc>>,
+    run: Option<chrono::DateTime<chrono::Utc>>,
     level: Option<&str>,
 ) -> Result<Vec<wms_protocol::FeatureInfo>, String> {
-    use wms_protocol::{mercator_to_wgs84, pixel_to_geographic, FeatureInfo, Location};
+    use wms_protocol::{pixel_to_lonlat, FeatureInfo, Location};
 
     // Parse layer name (format: "model_parameter")
     let parts: Vec<&str> = layer.split('_').collect();
@@ -75,19 +79,12 @@ pub async fn query_point_value(
         parameter = lc.parameter.clone();
     }
 
-    // Convert pixel coordinates to geographic coordinates
-    // Note: bbox is already in [min_lon, min_lat, max_lon, max_lat] format
-    // (the handler has already converted from WMS 1.3.0 axis order if needed)
-    let (lon, lat) = if crs.contains("3857") {
-        // Web Mercator - convert bbox from meters to degrees
-        let [min_x, min_y, max_x, max_y] = bbox;
-        let (min_lon, min_lat) = mercator_to_wgs84(min_x, min_y);
-        let (max_lon, max_lat) = mercator_to_wgs84(max_x, max_y);
-        pixel_to_geographic(i, j, width, height, [min_lon, min_lat, max_lon, max_lat])
-    } else {
-        // EPSG:4326 - bbox is already [min_lon, min_lat, max_lon, max_lat]
-        pixel_to_geographic(i, j, width, height, bbox)
-    };
+    // Convert pixel coordinates to geographic coordinates.
+    // `bbox` is [min_x, min_y, max_x, max_y] in map-CRS units with x = lon/easting
+    // (the handler has already undone the WMS 1.3.0 EPSG:4326 axis order). For
+    // EPSG:3857 the pixel is located in metres and unprojected afterwards, which
+    // is where GetMap draws it; interpolating between corner latitudes is wrong.
+    let (lon, lat) = pixel_to_lonlat(i, j, width, height, bbox, crs.contains("3857"));
 
     info!(
         layer = layer,
@@ -108,6 +105,8 @@ pub async fn query_point_value(
             lon,
             lat,
             forecast_hour,
+            valid_time,
+            run,
             level,
         )
         .await;
@@ -128,6 +127,9 @@ pub async fn query_point_value(
             .await
             .map_err(|e| format!("Catalog query failed: {}", e))?
             .ok_or_else(|| format!("No data found for {}/{} at time {}", model, parameter, vt))?
+    } else if let Some(run) = run {
+        // The model run the request names (RUN dimension), as GetMap draws it
+        super::find_run_entry(catalog, model, &parameter, run, forecast_hour, level).await?
     } else {
         // Use forecast_hour for forecast models, or fall back to latest
         match (forecast_hour, level) {
@@ -199,7 +201,15 @@ pub async fn query_point_value(
         )?
     } else {
         // Use Zarr for efficient point query (reads only one chunk)
-        match query_point_from_zarr(grid_processor_factory, &entry, lon, lat).await? {
+        match query_point_from_zarr_sampled(
+            grid_processor_factory,
+            &entry,
+            lon,
+            lat,
+            point_sampling_for(&parameter),
+        )
+        .await?
+        {
             Some(v) => v,
             None => {
                 // Point outside grid or fill value - return no-data response
@@ -222,9 +232,13 @@ pub async fn query_point_value(
         }
     };
 
-    // Check for missing/no-data values (MRMS uses -99 and -999)
-    const MISSING_VALUE_THRESHOLD: f32 = -90.0;
-    if value <= MISSING_VALUE_THRESHOLD || value.is_nan() {
+    // Missing / no-data check. Only NaN means "no data": sentinel values (MRMS -99
+    // / -999 and the like) are converted to NaN at ingestion via each parameter's
+    // valid_range, and `query_point_from_zarr` already maps the Zarr fill value to
+    // `None`. A blanket `value <= -90` test here reported every legitimate large
+    // negative value (CIN of -150 J/kg, net long-wave or ground heat flux below
+    // -90 W/m2) as missing.
+    if is_missing_point_value(value) {
         // Return a "no data" response with NaN value
         // The JSON serialization will handle NaN appropriately
         return Ok(vec![FeatureInfo {
@@ -279,6 +293,106 @@ pub async fn query_point_value(
     }])
 }
 
+/// How GetFeatureInfo reads the value of `parameter` at a point.
+///
+/// A direction (WDIR, wave directions, ...) lives on a circle. The grid
+/// processor's point query blends the four surrounding cells as plain numbers,
+/// so between a 350 degree cell and a 10 degree cell it answered 180: the
+/// opposite of what the map, which interpolates directions as unit vectors
+/// (`resampling::resample_direction_with`), draws there. A direction is
+/// therefore read from the nearest cell, which is always a direction the
+/// field holds. Everything else stays bilinear.
+pub fn point_sampling_for(parameter: &str) -> PointSampling {
+    if is_direction_parameter(parameter) {
+        PointSampling::Nearest
+    } else {
+        PointSampling::Bilinear
+    }
+}
+
+/// True when a sampled grid value means "no data at this point".
+///
+/// Missing data reaches the sampler as NaN (see the call site); any finite
+/// value, however negative, is data.
+pub fn is_missing_point_value(value: f32) -> bool {
+    value.is_nan()
+}
+
+/// Catalog entry for one wind component (`UGRD` / `VGRD`).
+///
+/// Selection order matches the scalar path in [`query_point_value`]: an explicit
+/// valid time (observation-style TIME) first, then forecast hour / level, then
+/// the latest run's earliest forecast.
+async fn find_wind_component(
+    catalog: &Catalog,
+    model: &str,
+    component: &str,
+    forecast_hour: Option<u32>,
+    valid_time: Option<chrono::DateTime<chrono::Utc>>,
+    run: Option<chrono::DateTime<chrono::Utc>>,
+    level: Option<&str>,
+) -> Result<storage::CatalogEntry, String> {
+    if let (None, Some(run)) = (valid_time, run) {
+        return super::find_run_entry(catalog, model, component, run, forecast_hour, level).await;
+    }
+    let failed = |e| format!("Failed to get {}: {}", component, e);
+    if let Some(vt) = valid_time {
+        let found = match level {
+            Some(lev) => catalog
+                .find_by_time_and_level(model, component, vt, lev)
+                .await
+                .map_err(failed)?,
+            None => catalog
+                .find_by_time(model, component, vt)
+                .await
+                .map_err(failed)?,
+        };
+        return found.ok_or_else(|| {
+            format!(
+                "No data found: no {} data available at time {}",
+                component, vt
+            )
+        });
+    }
+    match (forecast_hour, level) {
+        (Some(hour), Some(lev)) => catalog
+            .find_by_forecast_hour_and_level(model, component, hour, lev)
+            .await
+            .map_err(failed)?
+            .ok_or_else(|| {
+                format!(
+                    "No data found: no {} data available for hour {} level {}",
+                    component, hour, lev
+                )
+            }),
+        (Some(hour), None) => catalog
+            .find_by_forecast_hour(model, component, hour)
+            .await
+            .map_err(failed)?
+            .ok_or_else(|| {
+                format!(
+                    "No data found: no {} data available for hour {}",
+                    component, hour
+                )
+            }),
+        (None, Some(lev)) => catalog
+            .get_latest_run_earliest_forecast_at_level(model, component, lev)
+            .await
+            .map_err(failed)?
+            .ok_or_else(|| {
+                format!(
+                    "No data found: no {} data available at level {}",
+                    component, lev
+                )
+            }),
+        (None, None) => catalog
+            .get_latest_run_earliest_forecast(model, component)
+            .await
+            .map_err(failed)?
+            .ok_or_else(|| format!("No data found: no {} data available", component)),
+    }
+}
+
 /// Query wind barbs value (combines UGRD and VGRD) using Zarr data
 pub async fn query_wind_barbs_value(
     catalog: &Catalog,
@@ -287,57 +401,33 @@ pub async fn query_wind_barbs_value(
     lon: f64,
     lat: f64,
     forecast_hour: Option<u32>,
+    valid_time: Option<chrono::DateTime<chrono::Utc>>,
+    run: Option<chrono::DateTime<chrono::Utc>>,
     level: Option<&str>,
 ) -> Result<Vec<wms_protocol::FeatureInfo>, String> {
     use wms_protocol::{FeatureInfo, Location};
 
-    // Load U component, optionally at a specific level
-    let u_entry = match (forecast_hour, level) {
-        (Some(hour), Some(lev)) => catalog
-            .find_by_forecast_hour_and_level(model, "UGRD", hour, lev)
-            .await
-            .map_err(|e| format!("Failed to get UGRD: {}", e))?
-            .ok_or_else(|| format!("No UGRD data available for hour {} level {}", hour, lev))?,
-        (Some(hour), None) => catalog
-            .find_by_forecast_hour(model, "UGRD", hour)
-            .await
-            .map_err(|e| format!("Failed to get UGRD: {}", e))?
-            .ok_or_else(|| format!("No UGRD data available for hour {}", hour))?,
-        (None, Some(lev)) => catalog
-            .get_latest_run_earliest_forecast_at_level(model, "UGRD", lev)
-            .await
-            .map_err(|e| format!("Failed to get UGRD: {}", e))?
-            .ok_or_else(|| format!("No UGRD data available at level {}", lev))?,
-        (None, None) => catalog
-            .get_latest_run_earliest_forecast(model, "UGRD")
-            .await
-            .map_err(|e| format!("Failed to get UGRD: {}", e))?
-            .ok_or_else(|| "No UGRD data available".to_string())?,
-    };
-
-    // Load V component, optionally at a specific level
-    let v_entry = match (forecast_hour, level) {
-        (Some(hour), Some(lev)) => catalog
-            .find_by_forecast_hour_and_level(model, "VGRD", hour, lev)
-            .await
-            .map_err(|e| format!("Failed to get VGRD: {}", e))?
-            .ok_or_else(|| format!("No VGRD data available for hour {} level {}", hour, lev))?,
-        (Some(hour), None) => catalog
-            .find_by_forecast_hour(model, "VGRD", hour)
-            .await
-            .map_err(|e| format!("Failed to get VGRD: {}", e))?
-            .ok_or_else(|| format!("No VGRD data available for hour {}", hour))?,
-        (None, Some(lev)) => catalog
-            .get_latest_run_earliest_forecast_at_level(model, "VGRD", lev)
-            .await
-            .map_err(|e| format!("Failed to get VGRD: {}", e))?
-            .ok_or_else(|| format!("No VGRD data available at level {}", lev))?,
-        (None, None) => catalog
-            .get_latest_run_earliest_forecast(model, "VGRD")
-            .await
-            .map_err(|e| format!("Failed to get VGRD: {}", e))?
-            .ok_or_else(|| "No VGRD data available".to_string())?,
-    };
+    // Load U and V components for the same time / level selection the map uses
+    let u_entry = find_wind_component(
+        catalog,
+        model,
+        "UGRD",
+        forecast_hour,
+        valid_time,
+        run,
+        level,
+    )
+    .await?;
+    let v_entry = find_wind_component(
+        catalog,
+        model,
+        "VGRD",
+        forecast_hour,
+        valid_time,
+        run,
+        level,
+    )
+    .await?;
 
     // Ensure both components have Zarr metadata
     if u_entry.zarr_metadata.is_none() {
@@ -844,6 +934,45 @@ fn get_parameter_display_name(parameter: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// WX-049: GetFeatureInfo must not blend direction cells as scalars.
+    #[test]
+    fn directions_are_read_from_the_nearest_cell_not_blended() {
+        for direction in ["WDIR", "wdir", "WVDIR", "SWDIR", "DIRPW", "DIRSW", "DIRC"] {
+            assert_eq!(
+                point_sampling_for(direction),
+                PointSampling::Nearest,
+                "{direction}"
+            );
+        }
+        for scalar in ["TMP", "WIND", "WSPD", "UGRD", "REFL", "HTSGW"] {
+            assert_eq!(
+                point_sampling_for(scalar),
+                PointSampling::Bilinear,
+                "{scalar}"
+            );
+        }
+        // what the scalar blend does to a northerly wind: 350 and 10 -> 180
+        let row = [350.0_f32, 10.0, 350.0, 10.0];
+        let blended = bilinear_interpolate(&row, 2, 2, 0.5, 0.5, false).unwrap();
+        assert!((blended - 180.0).abs() < 1e-3, "{blended}");
+    }
+
+    /// WX-037 / F-REND-08: only NaN is "no data"; large negative values are data.
+    #[test]
+    fn large_negative_values_are_data_not_missing() {
+        // CIN (J/kg), net long-wave / sensible / ground heat flux (W/m2), and the old
+        // MRMS sentinels, which never reach the sampler (NaN after ingestion).
+        for v in [
+            -90.0f32, -90.5, -150.0, -200.0, -500.0, -99.0, -999.0, 0.0, 42.0,
+        ] {
+            assert!(
+                !is_missing_point_value(v),
+                "{v} must be reported as a value"
+            );
+        }
+        assert!(is_missing_point_value(f32::NAN));
+    }
     use crate::layer_config::{UnitConfig, UnitConversion};
 
     // ==================== MRMS-family grid sampling ====================

@@ -13,6 +13,7 @@ Checks:
 
 import sys
 import os
+import json
 from pathlib import Path
 from typing import Any
 
@@ -93,6 +94,32 @@ def validate_layer(
         )
         if not has_default:
             warnings.append(f"Layer '{layer_id}': no default level specified")
+
+    # Check level_styles: keys are configured levels, values are styles of the style file
+    level_styles = layer.get("level_styles")
+    if level_styles is not None:
+        if not isinstance(level_styles, dict):
+            errors.append(f"Layer '{layer_id}': 'level_styles' must be a map of level -> style")
+        else:
+            level_values = {
+                lv.get("value") for lv in levels if isinstance(lv, dict)
+            }
+            style_names = None
+            if style_file and (style_dir / style_file).exists():
+                try:
+                    with open(style_dir / style_file) as f:
+                        style_names = set(json.load(f).get("styles", {}).keys())
+                except (OSError, ValueError):
+                    style_names = None
+            for level, style in level_styles.items():
+                if level not in level_values:
+                    errors.append(
+                        f"Layer '{layer_id}': level_styles key '{level}' is not one of the layer's levels"
+                    )
+                if style_names is not None and style not in style_names:
+                    errors.append(
+                        f"Layer '{layer_id}': level_styles['{level}'] = '{style}' is not a style of {style_file}"
+                    )
 
     # Check composite layers have requires field
     if layer.get("composite") and not layer.get("requires"):
