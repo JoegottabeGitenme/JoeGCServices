@@ -1671,6 +1671,8 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "wms-common",
+ "zarrs",
+ "zarrs_filesystem",
 ]
 
 [[package]]
