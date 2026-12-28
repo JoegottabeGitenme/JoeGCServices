@@ -5963,6 +5963,7 @@ dependencies = [
  "bitflags 2.10.0",
  "bytes",
  "futures-core",
+ "futures-util",
  "http 1.4.0",
  "http-body 1.0.1",
  "http-body-util",
