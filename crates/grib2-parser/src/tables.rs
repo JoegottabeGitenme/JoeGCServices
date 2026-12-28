@@ -48,6 +48,10 @@ pub struct Grib2Tables {
     parameters: HashMap<ParamKey, String>,
     /// level_type -> description pattern
     levels: HashMap<u8, LevelDescription>,
+    /// (level_type, level value) -> description of that one level. Looked up before
+    /// `levels`: a description that names a value ("2 m above ground") belongs to that value
+    /// only, never to every level of its type.
+    level_values: HashMap<(u8, u32), String>,
 }
 
 impl Grib2Tables {
@@ -76,6 +80,14 @@ impl Grib2Tables {
         self.levels.insert(level_type, description);
     }
 
+    /// Add the description of one specific level (type and value), e.g. (103, 10) ->
+    /// "10 m above ground". Takes precedence over the per-type description of
+    /// [`add_level`](Self::add_level).
+    pub fn add_level_value(&mut self, level_type: u8, level_value: u32, description: String) {
+        self.level_values
+            .insert((level_type, level_value), description);
+    }
+
     /// Look up parameter short name by GRIB2 codes.
     ///
     /// Returns "P{discipline}_{category}_{number}" if not found.
@@ -90,6 +102,10 @@ impl Grib2Tables {
     ///
     /// Returns "Level type {type} value {value}" if not found.
     pub fn get_level_description(&self, level_type: u8, level_value: u32) -> String {
+        // A description registered for exactly this level wins over the per-type one.
+        if let Some(desc) = self.level_values.get(&(level_type, level_value)) {
+            return desc.clone();
+        }
         match self.levels.get(&level_type) {
             Some(desc) => desc.format(level_value),
             None => format!("Level type {} value {}", level_type, level_value),
@@ -108,7 +124,7 @@ impl Grib2Tables {
 
     /// Check if the tables are empty
     pub fn is_empty(&self) -> bool {
-        self.parameters.is_empty() && self.levels.is_empty()
+        self.parameters.is_empty() && self.levels.is_empty() && self.level_values.is_empty()
     }
 }
 
@@ -179,6 +195,30 @@ mod tests {
         assert_eq!(tables.get_level_description(100, 850), "850 mb");
         assert_eq!(tables.get_level_description(103, 2), "2 m above ground");
         assert_eq!(tables.get_level_description(103, 10), "10 m above ground");
+    }
+
+    #[test]
+    fn a_description_of_one_level_value_does_not_label_the_whole_level_type() {
+        // WX-107: GFS configures 103/2 as the literal "2 m above ground" and 103/10 as
+        // "10 m above ground"; each must come back as its own text.
+        let mut tables = Grib2Tables::new();
+        tables.add_level_value(103, 2, "2 m above ground".to_string());
+        tables.add_level_value(103, 10, "10 m above ground".to_string());
+        assert_eq!(tables.get_level_description(103, 2), "2 m above ground");
+        assert_eq!(tables.get_level_description(103, 10), "10 m above ground");
+        // no per-type description: an unconfigured value is not given another level's name
+        assert_eq!(
+            tables.get_level_description(103, 80),
+            "Level type 103 value 80"
+        );
+        // the exact entry wins over the per-type template
+        tables.add_level(
+            103,
+            LevelDescription::Template("{value} m above ground".to_string()),
+        );
+        tables.add_level_value(103, 610, "0-2000 ft AGL".to_string());
+        assert_eq!(tables.get_level_description(103, 80), "80 m above ground");
+        assert_eq!(tables.get_level_description(103, 610), "0-2000 ft AGL");
     }
 
     #[test]

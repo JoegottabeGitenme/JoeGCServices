@@ -452,19 +452,26 @@ parameters:
         value: 25000
         display: "250 mb"
     units: gpm
-    valid_range: [0, 20000] # 0-20000 geopotential meters
+    valid_range: [-500, 20000] # geopotential metres; the 1000 mb surface is below sea level under a deep low (GFS uses -500 too)
 
   # ==========================================================================
   # Precipitation Parameters
   # ==========================================================================
 
   # Total Precipitation
+  #
+  # HRRR files carry two `APCP:surface` messages: the run total (0-N hours) and the last hour
+  # ((N-1)-N hours). `time_range` pins the run total, which is what this layer has always
+  # served (it used to be picked only because it comes first in the file).
   - name: APCP
-    description: "Total Precipitation"
+    description: "Precipitation accumulated since the start of the run (run total; raw NOAA values)"
     grib2:
       discipline: 0
       category: 1
       number: 8
+    time_range:
+      type: accumulation
+      window: run_total
     downsample: mean
     levels:
       - type: surface

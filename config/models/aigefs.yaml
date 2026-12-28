@@ -150,7 +150,7 @@ parameters:
       discipline: 0
       category: 1
       number: 8
-    downsample: sum
+    downsample: mean # was "sum", which is not a method: a depth (kg/m^2) is averaged over an area, never summed
     levels:
       - type: surface
         level_code: 1

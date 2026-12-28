@@ -410,12 +410,22 @@ impl CleanupTask {
             return;
         }
 
-        info!(
-            interval_secs = self.config.interval_secs,
-            "Starting cleanup background task"
-        );
+        // A zero period panics `tokio::time::interval` inside this spawned task: the cleanup
+        // would stop for good while the service stays up and healthy.
+        let interval_secs = if self.config.interval_secs == 0 {
+            let default = CleanupConfig::default().interval_secs;
+            warn!(
+                default,
+                "Cleanup interval of 0 seconds is not usable (CLEANUP_INTERVAL_SECS), using the default"
+            );
+            default
+        } else {
+            self.config.interval_secs
+        };
 
-        let mut interval = tokio::time::interval(Duration::from_secs(self.config.interval_secs));
+        info!(interval_secs, "Starting cleanup background task");
+
+        let mut interval = tokio::time::interval(Duration::from_secs(interval_secs));
 
         loop {
             tokio::select! {

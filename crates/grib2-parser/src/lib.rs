@@ -55,6 +55,7 @@ pub mod tables;
 pub mod unpacking;
 
 pub use ndfd::{strip_wmo_headers, NdfdReader};
+pub use sections::{FixedSurface, GridProjection, ProductKind, StatisticalRange};
 pub use tables::{Grib2Tables, LevelDescription};
 pub use unpacking::unpack_simple;
 
@@ -64,6 +65,17 @@ use thiserror::Error;
 
 /// Result type for GRIB2 parser operations.
 pub type Grib2Result<T> = Result<T, Grib2Error>;
+
+const NOT_A_GRIB_MESSAGE: &str = "bytes that are not a GRIB message";
+
+impl Grib2Error {
+    /// The error [`Grib2Reader::next_message`] gives for bytes after the last message that
+    /// hold no `GRIB` at all (a bulletin trailer, junk). No field is lost with them: a
+    /// truncated or damaged MESSAGE still starts with `GRIB` and is a different error.
+    pub fn is_trailing_non_grib(&self) -> bool {
+        matches!(self, Grib2Error::ParseError { reason, .. } if reason.ends_with(NOT_A_GRIB_MESSAGE))
+    }
+}
 
 /// Error types for GRIB2 parsing.
 #[derive(Error, Debug)]
@@ -169,87 +181,245 @@ impl Grib2Message {
     /// - Template 5.40/5.41: JPEG 2000 compression (if enabled)
     /// - Template 5.15: PNG compression (enabled by default)
     ///
-    /// The output is normalized to standard WE:SN order (west-to-east rows,
-    /// south-to-north columns), handling any scanning mode transformations.
+    /// The output is one value per grid point, row by row:
+    ///
+    /// - every row runs WEST TO EAST: alternating rows (scanning mode 0x10) are un-reversed
+    ///   and east-to-west scanning (0x80) is mirrored;
+    /// - the ROWS stay in the order of the file: south first when the scanning mode has +j
+    ///   (0x40), north first otherwise. The caller reads that flag
+    ///   (`grid_definition.scanning_mode & 0x40`) to know which.
+    ///
+    /// Column-major storage (0x20, "adjacent points in j direction are consecutive") is not
+    /// supported and is an error.
     pub fn unpack_data(&self) -> Grib2Result<Vec<f32>> {
         use std::io::Cursor;
 
-        // Use the grib crate to parse and decode the message
-        let cursor = Cursor::new(self.raw_data.as_ref());
-        let grib_file = grib::from_reader(cursor).map_err(|e| {
-            Grib2Error::UnpackingError(format!("Failed to parse with grib crate: {}", e))
-        })?;
+        if self.grid_definition.scanning_mode & 0x20 != 0 {
+            return Err(Grib2Error::UnpackingError(format!(
+                "Scanning mode {:#04x}: column-major storage is not supported",
+                self.grid_definition.scanning_mode
+            )));
+        }
+        // Nothing in the header may size an allocation before it has been checked against
+        // the grid and the message itself.
+        self.check_declared_sizes()?;
 
-        // Get the first (and should be only) submessage and decode immediately
-        if let Some((_index, submessage)) = grib_file.iter().next() {
-            // Create decoder and dispatch
-            let decoder = grib::Grib2SubmessageDecoder::from(submessage).map_err(|e| {
-                Grib2Error::UnpackingError(format!("Failed to create decoder: {}", e))
-            })?;
+        // The `grib` crate indexes Section 7 with counts, widths and lengths taken from
+        // Section 5 without checking them, and panics on template numbers it does not know.
+        // A damaged download must be an error for this one field, not the end of the task.
+        let decoded =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Grib2Result<Vec<f32>> {
+                let cursor = Cursor::new(self.raw_data.as_ref());
+                let grib_file = grib::from_reader(cursor).map_err(|e| {
+                    Grib2Error::UnpackingError(format!("Failed to parse with grib crate: {}", e))
+                })?;
+                let Some((_index, submessage)) = grib_file.iter().next() else {
+                    return Err(Grib2Error::UnpackingError(
+                        "No submessage found in GRIB data".to_string(),
+                    ));
+                };
+                let decoder = grib::Grib2SubmessageDecoder::from(submessage).map_err(|e| {
+                    Grib2Error::UnpackingError(format!("Failed to create decoder: {}", e))
+                })?;
+                let values = decoder
+                    .dispatch()
+                    .map_err(|e| {
+                        Grib2Error::UnpackingError(format!("Failed to decode values: {}", e))
+                    })?
+                    .collect();
+                Ok(values)
+            }));
+        let mut values = match decoded {
+            Ok(result) => result?,
+            Err(panic) => {
+                let what = panic
+                    .downcast_ref::<String>()
+                    .map(String::as_str)
+                    .or_else(|| panic.downcast_ref::<&str>().copied())
+                    .unwrap_or("unknown panic");
+                return Err(Grib2Error::UnpackingError(format!(
+                    "Corrupt data section (decoder panicked: {what})"
+                )));
+            }
+        };
 
-            let mut values: Vec<f32> = decoder
-                .dispatch()
-                .map_err(|e| Grib2Error::UnpackingError(format!("Failed to decode values: {}", e)))?
-                .collect();
-
-            // A bitmap (Section 6) is whole bytes, and the grib crate yields one value per bit,
-            // so when the grid's point count is not a multiple of 8 the padding bits come out as
-            // trailing NaNs: HRRR's simulated brightness temperature (1799 x 1059 = 1905141
-            // points, 3 bits of padding) decoded to 1905144 values and the ingester then refused
-            // it as a grid of the wrong size. Only trailing NaNs are dropped, never a real value.
+        {
+            // Sections 6 and 7 are whole octets, and the grib crate yields one value for
+            // everything it finds in them, so up to 7 surplus "values" are padding:
+            // - with a bitmap, one per padding bit, as trailing NaNs: HRRR's simulated
+            //   brightness temperature (1799 x 1059 = 1905141 points, 3 bits of padding)
+            //   decoded to 1905144 values;
+            // - without one, simple packing with fewer than 8 bits per value leaves room for
+            //   whole values in the last octet of Section 7; they decode to the reference
+            //   value, not NaN (35 points x 6 bits = 210 bits, padded to 216 = 36 values).
+            // Either way the ingester then refused the field as a grid of the wrong size.
+            // The grid has exactly Ni x Nj points; fewer than 8 extra are never data.
             let expected = self.grid_definition.num_points_longitude as usize
                 * self.grid_definition.num_points_latitude as usize;
             if expected > 0
                 && values.len() > expected
-                && values[expected..].iter().all(|v| v.is_nan())
+                && (values.len() - expected < 8 || values[expected..].iter().all(|v| v.is_nan()))
             {
                 values.truncate(expected);
             }
 
-            // Normalize scanning mode to standard WE:SN order
-            // The grib crate decodes values in storage order, which may be:
-            // - Boustrophedon (alternating row directions) - scanning mode bit 4 = 1
-            // - East-to-West (i decreasing) - scanning mode bit 1 = 1
-            // - North-to-South (j decreasing) - scanning mode bit 2 = 0
-            //
-            // Our convention: row 0 = southernmost, columns go west-to-east
+            // Make every row run west to east. The grib crate decodes in storage order:
+            // - 0x80: points scan in the -i direction (east to west);
+            // - 0x10: adjacent rows scan in opposite directions; row 0 has the direction
+            //   given by 0x80 and the odd rows are the reversed ones.
+            // A row is mirrored when exactly one of the two applies to it. The order of the
+            // ROWS (0x40: south to north) is left as stored; see the doc comment.
             let scanning_mode = self.grid_definition.scanning_mode;
             let width = self.grid_definition.num_points_longitude as usize;
-            let height = self.grid_definition.num_points_latitude as usize;
-
-            // Check for boustrophedon scanning (bit 4 = 0x10)
-            // In this mode, adjacent rows scan in opposite directions.
-            // According to GRIB2 spec, row 0 is in the primary direction (as specified
-            // by scanning mode bits 7 and 6), and subsequent rows alternate.
-            // So odd rows (1, 3, 5, ...) need to be reversed to normalize to consistent direction.
-            let is_boustrophedon = scanning_mode & 0x10 != 0;
-
-            if is_boustrophedon && width > 0 && height > 0 {
-                // Reverse odd rows (1, 3, 5, ...) to normalize to consistent direction
-                // Row 0 is primary direction, row 1 is reversed, row 2 is primary, etc.
-                for row in (1..height).step_by(2) {
-                    let start = row * width;
-                    let end = start + width;
-                    if end <= values.len() {
-                        values[start..end].reverse();
+            let east_to_west = scanning_mode & 0x80 != 0;
+            let alternating = scanning_mode & 0x10 != 0;
+            if width > 0 && (east_to_west || alternating) {
+                for (row, values) in values.chunks_exact_mut(width).enumerate() {
+                    if east_to_west != (alternating && row % 2 == 1) {
+                        values.reverse();
                     }
                 }
             }
 
-            return Ok(values);
+            Ok(values)
+        }
+    }
+
+    /// Largest grid this parser will decode (points). The largest grids in use are MRMS
+    /// (7000 x 3500 = 24.5 million) and the 0.01 degree global analyses (36000 x 18000 =
+    /// 648 million is NOT accepted: 2.6 GiB of f32).
+    pub const MAX_GRID_POINTS: u64 = 400_000_000;
+
+    /// Check every size the header declares against the grid and the message before anything
+    /// is allocated from it:
+    ///
+    /// - Section 3 "number of data points" equals Ni x Nj (when the template gives both) and
+    ///   is at most [`Self::MAX_GRID_POINTS`];
+    /// - Section 5 "number of data points" equals the grid's point count without a bitmap,
+    ///   and the number of bits set in the bitmap with one (the bitmap must cover the grid);
+    /// - simple packing: Section 7 holds at least N x bits-per-value bits;
+    /// - complex packing: the number of groups is not larger than N and fits Section 7.
+    ///
+    /// A single flipped bit in one of these fields used to ask for up to 17 GiB.
+    fn check_declared_sizes(&self) -> Grib2Result<()> {
+        let bad = |reason: String| Err(Grib2Error::UnpackingError(reason));
+        let raw: &[u8] = self.raw_data.as_ref();
+        let spans = sections::section_spans(raw)?;
+        let section = |n: u8| {
+            spans
+                .iter()
+                .find(|s| s.number == n)
+                .map(|s| &raw[s.offset..s.offset + s.length])
+        };
+        let be32 = |s: &[u8], at: usize| -> Option<u64> {
+            Some(u32::from_be_bytes(s.get(at..at + 4)?.try_into().ok()?) as u64)
+        };
+        let (Some(s3), Some(s5), Some(s7)) = (section(3), section(5), section(7)) else {
+            return bad("Message lacks section 3, 5 or 7".to_string());
+        };
+
+        let Some(grid_points) = be32(s3, 6) else {
+            return bad("Section 3 too short".to_string());
+        };
+        let ni_nj = self.grid_definition.num_points_longitude as u64
+            * self.grid_definition.num_points_latitude as u64;
+        // Ni or Nj is "missing" (all bits set) on quasi-regular grids; only then is the
+        // product not the point count
+        let regular = self.grid_definition.num_points_longitude != u32::MAX
+            && self.grid_definition.num_points_latitude != u32::MAX
+            && ni_nj > 0;
+        if regular && grid_points != ni_nj {
+            return bad(format!(
+                "Section 3 declares {grid_points} data points for a {} x {} grid",
+                self.grid_definition.num_points_longitude, self.grid_definition.num_points_latitude
+            ));
+        }
+        if grid_points > Self::MAX_GRID_POINTS {
+            return bad(format!(
+                "Grid of {grid_points} points exceeds the limit of {}",
+                Self::MAX_GRID_POINTS
+            ));
         }
 
-        Err(Grib2Error::UnpackingError(
-            "No submessage found in GRIB data".to_string(),
-        ))
+        let Some(packed_points) = be32(s5, 5) else {
+            return bad("Section 5 too short".to_string());
+        };
+        let bitmap_indicator = section(6).and_then(|s6| s6.get(5).copied()).unwrap_or(255);
+        let expected_packed = match bitmap_indicator {
+            255 => grid_points,
+            0 => {
+                let bits = &section(6).unwrap_or(&[])[6..];
+                if (bits.len() as u64) < grid_points.div_ceil(8) {
+                    return bad(format!(
+                        "Bitmap of {} octets does not cover {grid_points} grid points",
+                        bits.len()
+                    ));
+                }
+                let whole = (grid_points / 8) as usize;
+                let mut set: u64 = bits[..whole].iter().map(|b| b.count_ones() as u64).sum();
+                let rest = (grid_points % 8) as u32;
+                if rest > 0 {
+                    set += (bits[whole] >> (8 - rest)).count_ones() as u64;
+                }
+                set
+            }
+            // 254 (previously defined bitmap) and predefined bitmaps cannot be resolved
+            // here; the decoder rejects them
+            _ => packed_points.min(grid_points),
+        };
+        if packed_points != expected_packed {
+            return bad(format!(
+                "Section 5 declares {packed_points} packed values, the grid and bitmap give \
+                 {expected_packed}"
+            ));
+        }
+
+        let template = s5
+            .get(9..11)
+            .map(|b| u16::from_be_bytes([b[0], b[1]]))
+            .unwrap_or(u16::MAX);
+        let data_bits = (s7.len() as u64).saturating_sub(5) * 8;
+        match template {
+            0 => {
+                let bits = s5.get(19).copied().unwrap_or(0) as u64;
+                if packed_points * bits > data_bits {
+                    return bad(format!(
+                        "Section 7 holds {data_bits} bits, {packed_points} values of {bits} \
+                         bits need more"
+                    ));
+                }
+            }
+            2 | 3 => {
+                let Some(groups) = be32(s5, 31) else {
+                    return bad("Section 5 too short for complex packing".to_string());
+                };
+                // every group has at least one value, and its reference, width and length
+                // are in Section 7 (any of them may be 0 bits wide, but not all three for
+                // more groups than there are values)
+                if groups > packed_points.max(1) {
+                    return bad(format!(
+                        "Section 5 declares {groups} groups for {packed_points} values"
+                    ));
+                }
+            }
+            _ => {}
+        }
+        Ok(())
     }
 }
 
-/// GRIB2 file reader that iterates over messages.
+/// GRIB2 file reader that iterates over the fields of a file.
+///
+/// One [`Grib2Message`] is returned per FIELD. A GRIB2 message may repeat sections 2-7, 3-7
+/// or 4-7 and so carry several fields (NCEP ships U and V wind that way in many products);
+/// each of them comes back as its own `Grib2Message`, whose `raw_data` is a complete
+/// single-field message.
 pub struct Grib2Reader {
     data: Bytes,
     current_offset: usize,
     tables: Arc<Grib2Tables>,
+    /// Fields of a multi-field message not handed out yet.
+    pending: std::collections::VecDeque<Grib2Message>,
 }
 
 impl Grib2Reader {
@@ -263,6 +433,7 @@ impl Grib2Reader {
             data,
             current_offset: 0,
             tables,
+            pending: std::collections::VecDeque::new(),
         }
     }
 
@@ -278,18 +449,60 @@ impl Grib2Reader {
 
     /// Check if there's more data to read.
     pub fn has_more(&self) -> bool {
-        self.current_offset < self.data.len()
+        !self.pending.is_empty() || self.current_offset < self.data.len()
     }
 
-    /// Read and parse the next GRIB2 message.
+    /// Read and parse the next field (see the type's documentation for multi-field messages).
+    ///
+    /// `Ok(None)` is the end of the data. Bytes that are not part of a GRIB2 message
+    /// (padding, a WMO bulletin header) are passed over to the next `GRIB`, as wgrib2 does.
+    /// `Err` describes ONE unreadable stretch (a damaged or foreign message, trailing
+    /// garbage); the reader has already moved past it, so calling `next_message` again
+    /// continues with the next message and a loop over it always terminates.
     pub fn next_message(&mut self) -> Grib2Result<Option<Grib2Message>> {
+        if let Some(field) = self.pending.pop_front() {
+            return Ok(Some(field));
+        }
         // Check if we're at the end
         if self.current_offset >= self.data.len() {
             return Ok(None);
         }
 
-        let message_offset = self.current_offset;
-        let remaining = &self.data[self.current_offset..];
+        // Resynchronise: the next message starts at the next "GRIB"
+        let from = self.current_offset;
+        let rest = &self.data[from..];
+        let Some(skip) = rest.windows(4).position(|w| w == b"GRIB") else {
+            self.current_offset = self.data.len();
+            if rest.iter().all(|b| *b == 0) {
+                return Ok(None); // trailing zero padding
+            }
+            return Err(Grib2Error::ParseError {
+                offset: from,
+                reason: format!("{} {}", rest.len(), NOT_A_GRIB_MESSAGE),
+            });
+        };
+        let message_offset = from + skip;
+
+        match self.read_message_at(message_offset) {
+            Ok((mut fields, message_length)) => {
+                self.current_offset = message_offset + message_length;
+                let first = fields.remove(0);
+                self.pending.extend(fields);
+                Ok(Some(first))
+            }
+            Err(e) => {
+                // Step past this "GRIB" only (its declared length cannot be trusted) and
+                // look for the next one on the following call
+                self.current_offset = message_offset + 4;
+                Err(e)
+            }
+        }
+    }
+
+    /// Parse the message starting at `message_offset` into its fields (at least one), and
+    /// return them with the message's length.
+    fn read_message_at(&self, message_offset: usize) -> Grib2Result<(Vec<Grib2Message>, usize)> {
+        let remaining = &self.data[message_offset..];
 
         // Parse Section 0 (Indicator)
         if remaining.len() < 16 {
@@ -304,18 +517,51 @@ impl Grib2Reader {
                 reason: format!("Failed to parse indicator: {}", e),
             })?;
 
-        let message_length = indicator.message_length as usize;
-        if message_length < 16 {
+        let message_length = usize::try_from(indicator.message_length).unwrap_or(usize::MAX);
+        if message_length < 20 {
             return Err(Grib2Error::InvalidFormat(
                 "Message length too short".to_string(),
             ));
         }
 
-        if message_offset + message_length > self.data.len() {
+        if message_length > remaining.len() {
             return Err(Grib2Error::UnexpectedEnd);
         }
 
-        let message_data = &self.data[message_offset..message_offset + message_length];
+        let message_data = &remaining[..message_length];
+
+        // Verify end section
+        if &message_data[message_data.len() - 4..] != b"7777" {
+            return Err(Grib2Error::InvalidFormat(
+                "Message does not end with '7777'".to_string(),
+            ));
+        }
+
+        // One section 7 per field. (A message whose sections cannot be walked is left to the
+        // single-field path, which reports what is wrong with it.)
+        let data_sections = sections::section_spans(message_data)
+            .map(|spans| spans.iter().filter(|s| s.number == 7).count())
+            .unwrap_or(1);
+        if data_sections <= 1 {
+            let field = self.parse_field(message_data, message_offset)?;
+            return Ok((vec![field], message_length));
+        }
+
+        // Several fields in one message: rebuild each as a message of its own
+        let mut fields = Vec::with_capacity(data_sections);
+        for single in sections::split_fields(message_data)? {
+            fields.push(self.parse_field(&single, message_offset)?);
+        }
+        Ok((fields, message_length))
+    }
+
+    /// Parse a single-field message (sections 0, 1, [2], 3, 4, 5, [6], 7, 8).
+    fn parse_field(&self, message_data: &[u8], message_offset: usize) -> Grib2Result<Grib2Message> {
+        let indicator =
+            sections::parse_indicator(message_data).map_err(|e| Grib2Error::ParseError {
+                offset: message_offset,
+                reason: format!("Failed to parse indicator: {}", e),
+            })?;
 
         // Parse all sections - use the full message data for the parsers
         let identification =
@@ -330,12 +576,16 @@ impl Grib2Reader {
                 reason: format!("Failed to parse grid definition: {}", e),
             })?;
 
-        let product_definition =
-            sections::parse_product_definition(message_data, indicator.discipline, &self.tables)
-                .map_err(|e| Grib2Error::ParseError {
-                    offset: message_offset + 16,
-                    reason: format!("Failed to parse product definition: {}", e),
-                })?;
+        let product_definition = sections::parse_product_definition_at(
+            message_data,
+            indicator.discipline,
+            &self.tables,
+            Some(identification.reference_time),
+        )
+        .map_err(|e| Grib2Error::ParseError {
+            offset: message_offset + 16,
+            reason: format!("Failed to parse product definition: {}", e),
+        })?;
 
         let data_representation =
             sections::parse_data_representation(message_data).map_err(|e| {
@@ -353,14 +603,7 @@ impl Grib2Reader {
                 reason: format!("Failed to parse data section: {}", e),
             })?;
 
-        // Verify end section
-        if message_data.len() < 4 || &message_data[message_data.len() - 4..] != b"7777" {
-            return Err(Grib2Error::InvalidFormat(
-                "Message does not end with '7777'".to_string(),
-            ));
-        }
-
-        let message = Grib2Message {
+        Ok(Grib2Message {
             offset: message_offset,
             indicator,
             identification,
@@ -370,10 +613,7 @@ impl Grib2Reader {
             bitmap,
             data_section,
             raw_data: Bytes::copy_from_slice(message_data),
-        };
-
-        self.current_offset += message_length;
-        Ok(Some(message))
+        })
     }
 
     /// Create an iterator over all messages in the file.
@@ -507,6 +747,9 @@ mod tests {
                 latitude_increment_millidegrees: 250,
                 longitude_increment_millidegrees: 250,
                 scanning_mode: 0,
+                grid_template: 0,
+                resolution_and_component_flags: 0,
+                projection: None,
             },
             product_definition: sections::ProductDefinition {
                 parameter_category: 0,
@@ -517,6 +760,7 @@ mod tests {
                 level_description: "2 m above ground".to_string(),
                 forecast_hour: 6,
                 lead_minutes: 360,
+                ..Default::default()
             },
             data_representation: sections::DataRepresentation {
                 num_data_points: 1038240,
@@ -561,9 +805,36 @@ mod tests {
     #[test]
     fn test_next_message_too_short() {
         let tables = create_test_tables();
-        let data = Bytes::from(vec![0u8; 10]); // Less than 16 bytes
+        let data = Bytes::from(vec![1u8; 10]); // not GRIB
         let mut reader = Grib2Reader::new(data, tables);
         let result = reader.next_message();
         assert!(result.is_err());
+        // the unreadable bytes are reported once, then the data is at its end
+        assert!(!reader.has_more());
+        assert!(reader.next_message().unwrap().is_none());
+    }
+
+    #[test]
+    fn a_loop_over_garbage_terminates_and_reports_each_bad_stretch() {
+        let tables = create_test_tables();
+        // three things that look like the start of a message, none of them one
+        let mut data = b"GRIB\0\0\0\x02".to_vec();
+        data.extend_from_slice(b"junkGRIB\0\0\0\x01GRIBGRIB");
+        data.extend_from_slice(&[0u8; 5]);
+        let mut reader = Grib2Reader::new(Bytes::from(data), tables.clone());
+        let (mut errors, mut calls) = (0, 0);
+        while reader.has_more() {
+            calls += 1;
+            assert!(calls < 20, "the reader does not advance");
+            match reader.next_message() {
+                Ok(None) => break,
+                Ok(Some(_)) => panic!("there is no message in this data"),
+                Err(_) => errors += 1,
+            }
+        }
+        assert_eq!(errors, 4, "one error per 'GRIB' that is not a message");
+        // all-zero data is padding, not an error
+        let mut zeros = Grib2Reader::new(Bytes::from(vec![0u8; 64]), tables);
+        assert!(zeros.next_message().unwrap().is_none());
     }
 }

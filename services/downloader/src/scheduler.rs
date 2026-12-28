@@ -670,7 +670,16 @@ impl Scheduler {
             .cloned()
             .collect();
 
-        if enabled_models.is_empty() && self.observation_configs.is_empty() {
+        // Every kind of source counts: a deployment with only, say, GLM and NWS alerts enabled
+        // used to return here and run nothing.
+        let no_other_sources = self.observation_configs.is_empty()
+            && self.taf_configs.is_empty()
+            && self.ndbc_configs.is_empty()
+            && self.glm_configs.is_empty()
+            && self.dart_configs.is_empty()
+            && self.storm_events_configs.is_empty()
+            && self.nws_alerts_configs.is_empty();
+        if enabled_models.is_empty() && no_other_sources {
             warn!("No enabled models or observation sources to download");
             return Ok(());
         }

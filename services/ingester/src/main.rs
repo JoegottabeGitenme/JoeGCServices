@@ -225,6 +225,9 @@ async fn main() -> Result<()> {
 
         let config_dir = env::var("CONFIG_DIR").unwrap_or_else(|_| "/app/config".to_string());
         let cleanup_config = retention::CleanupConfig::from_env_and_configs(&config_dir);
+        // Sync must leave alone what retention never deletes (static and held models), so it
+        // is told about them before the cleanup task takes the config.
+        let sync_config = retention::SyncConfig::from_env().protecting(&cleanup_config);
 
         if cleanup_config.enabled {
             info!(
@@ -240,10 +243,11 @@ async fn main() -> Result<()> {
             info!("Data cleanup disabled (set ENABLE_CLEANUP=true to enable)");
         }
 
-        let sync_config = retention::SyncConfig::from_env();
         if sync_config.enabled {
             info!(
                 interval_secs = sync_config.interval_secs,
+                max_delete_fraction = sync_config.max_delete_fraction,
+                protected_models = ?sync_config.protected_models,
                 "Starting database sync background task"
             );
             let sync_task = retention::SyncTask::new(retention_ctx, sync_config);

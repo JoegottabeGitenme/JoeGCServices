@@ -155,6 +155,7 @@ parameters:
 
   # Precipitation
   - name: APCP01
+    idx_name: APCP # .idx / wgrib2 name; the window is in time_range
     description: "1-Hour Precipitation"
     grib2:
       discipline: 0
@@ -174,6 +175,7 @@ parameters:
     valid_range: [0, 300]
 
   - name: APCP06
+    idx_name: APCP # .idx / wgrib2 name; the window is in time_range
     description: "6-Hour Precipitation"
     grib2:
       discipline: 0
@@ -193,11 +195,13 @@ parameters:
     valid_range: [0, 500]
 
   - name: POP06
+    idx_name: APCP # NBM encodes PoP as APCP (0/1/8) with a probability template (4.9)
+    product_kind: { type: probability, above: 0.254 } # percent chance of > 0.254 mm (0.01 in)
     description: "6-Hour Probability of Precipitation"
     grib2:
       discipline: 0
       category: 1
-      number: 2
+      number: 8
     downsample: mean
     time_range:
       type: accumulation
@@ -280,9 +284,9 @@ parameters:
       number: 13
     downsample: min
     levels:
-      - type: cloud_base
-        level_code: 2
-        display: "cloud base"
+      - type: cloud_ceiling
+        level_code: 215
+        display: "cloud ceiling"
     units: m
     display_units: ft
     conversion: m_to_ft
@@ -296,9 +300,9 @@ parameters:
       number: 1
     downsample: mean
     levels:
-      - type: entire_atmosphere
-        level_code: 200
-        display: "entire atmosphere"
+      - type: surface
+        level_code: 1
+        display: "surface"
     units: "%"
     valid_range: [0, 100]
 

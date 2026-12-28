@@ -182,8 +182,12 @@ pub struct Dimensions {
 }
 
 /// Schedule configuration for downloads.
+///
+/// Unknown keys are an error (WX-126): `poll_interval_sec: 300`, `cycle_lookbak: 3` or
+/// `delay_hour: 4` used to load without complaint as 3600 s / 0 / 0.
 #[allow(dead_code)]
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ScheduleConfig {
     /// Schedule type: "forecast" (default) or "observation"
     #[serde(rename = "type", default = "default_schedule_type")]
@@ -215,6 +219,12 @@ pub struct ScheduleConfig {
     /// `forecast_hours`.
     #[serde(default)]
     pub extended_forecast_hours: Option<ForecastHoursConfig>,
+    /// A run counts as complete (becomes the default, is protected by retention) once
+    /// every scheduled forecast hour up to this one has data (WX-133). Read by
+    /// `storage::run_completeness`; the downloader itself does not use it. Absent: all
+    /// scheduled hours are required.
+    #[serde(default)]
+    pub complete_through_hour: Option<u32>,
     /// Hours after cycle time that data becomes available
     #[serde(default)]
     pub delay_hours: u32,
@@ -332,14 +342,27 @@ impl ForecastHoursConfig {
 
 /// Data retention settings.
 #[allow(dead_code)]
-#[derive(Debug, Clone, Deserialize, Default)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct RetentionConfig {
     #[serde(default = "default_retention_hours")]
     pub hours: u32,
 }
 
+/// One default whether `retention:` is omitted or written as `{}` (it used to be 0 for the
+/// former and 168 for the latter, WX-126).
+impl Default for RetentionConfig {
+    fn default() -> Self {
+        Self {
+            hours: default_retention_hours(),
+        }
+    }
+}
+
+/// The retention task's own default for a model without `retention.hours`
+/// (`crates/retention`): data older than this is deleted, so looking further back would
+/// only download what is removed again.
 fn default_retention_hours() -> u32 {
-    168 // 7 days
+    24
 }
 
 /// Parameter configuration (for reference, not used in downloader).
@@ -364,6 +387,17 @@ pub struct ParameterConfig {
     /// File identifier for HTTP sources (e.g., "temp" for ds.temp.bin in NDFD)
     #[serde(default)]
     pub file: Option<String>,
+    /// The parameter's short name in the `.idx` (wgrib2) inventory when it is not `name`
+    /// (`APCP06` is `APCP` there).
+    #[serde(default)]
+    pub idx_name: Option<String>,
+    /// Statistical window of the wanted message (`{type: accumulation, hours: 6}`); read by
+    /// the ingester and by `ParamFilter::for_parameter`, which validates it.
+    #[serde(default)]
+    pub time_range: Option<serde_yaml::Value>,
+    /// Probability / percentile / ensemble statistic wanted instead of the quantity itself.
+    #[serde(default)]
+    pub product_kind: Option<serde_yaml::Value>,
 }
 
 /// Level configuration for a parameter.
@@ -392,6 +426,12 @@ pub struct LevelConfig {
     /// ("0-0.1 m below ground") while HRRR uses point strings
     /// ("0.04-0.04 m below ground").
     pub idx_level: Option<String>,
+    /// Second fixed surface of a LAYER (`layer_to: { level_code, value }`), read by the
+    /// ingester (`ingestion::tables`): the entry then matches only messages over that
+    /// layer. The downloader matches the `.idx` level text, so such an entry also carries
+    /// an `idx_level` ("surface - 610 m above ground").
+    #[serde(default)]
+    pub layer_to: Option<serde_yaml::Value>,
 }
 
 /// Composite layer configuration.
@@ -428,6 +468,14 @@ impl ModelConfig {
         config
             .validate_schedule()
             .with_context(|| format!("Invalid schedule in {}", path.display()))?;
+
+        // An idx_name / time_range / product_kind that cannot be read must stop the load, not
+        // silently drop the parameter from every selective download
+        if config.source.use_index_file {
+            config
+                .build_idx_filters()
+                .with_context(|| format!("Invalid parameter selector in {}", path.display()))?;
+        }
 
         debug!(model = %config.model.id, path = %path.display(), "Loaded model config");
         Ok(config)
@@ -500,14 +548,50 @@ impl ModelConfig {
 
     /// Build parameter filters for selective download from .idx files.
     ///
-    /// Extracts parameter names and level strings from the configuration
-    /// and returns filters suitable for matching against .idx file entries.
+    /// One filter per configured (parameter, level), built with
+    /// [`ParamFilter::for_parameter`](crate::grib_index::ParamFilter::for_parameter) from the
+    /// keys the ingester identifies its message by: the `.idx` name is `idx_name` when given
+    /// (`APCP01` is `APCP` in the index), and `time_range` / `product_kind` pick the one
+    /// line the ingester will keep (a 6 h accumulation rather than the 1 h one, the
+    /// probability rather than the amount). A selector that cannot be read is an error.
+    pub fn build_idx_filters(&self) -> Result<Vec<crate::grib_index::ParamFilter>> {
+        self.level_filters()
+            .into_iter()
+            .map(|(pi, level)| {
+                let param = &self.parameters[pi];
+                crate::grib_index::ParamFilter::for_parameter(
+                    &param.name,
+                    param.idx_name.as_deref(),
+                    level,
+                    param.time_range.as_ref(),
+                    param.product_kind.as_ref(),
+                )
+            })
+            .collect()
+    }
+
+    /// `(configured parameter name, .idx level string)` of every selective-download filter.
+    /// The NAME here is the config's (`APCP06`), not the `.idx` one: see
+    /// [`Self::build_idx_filters`] for what is actually matched.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn build_param_filters(&self) -> Vec<(String, String)> {
+        let mut filters: Vec<(String, String)> = self
+            .level_filters()
+            .into_iter()
+            .map(|(pi, level)| (self.parameters[pi].name.clone(), level))
+            .collect();
+        filters.sort();
+        filters.dedup();
+        filters
+    }
+
+    /// `(index into self.parameters, .idx level string)` for every configured level.
+    fn level_filters(&self) -> Vec<(usize, String)> {
         use crate::grib_index::level_to_idx_string;
 
         let mut filters = Vec::new();
 
-        for param in &self.parameters {
+        for (pi, param) in self.parameters.iter().enumerate() {
             let param_name = &param.name;
 
             for level in &param.levels {
@@ -515,7 +599,7 @@ impl ModelConfig {
                 // used where the idx string can't be derived from the value
                 // (e.g. depth-below-ground layers, code 106)
                 if let Some(ref idx_level) = level.idx_level {
-                    filters.push((param_name.clone(), idx_level.clone()));
+                    filters.push((pi, idx_level.clone()));
                     continue;
                 }
 
@@ -562,7 +646,7 @@ impl ModelConfig {
                         if let Some(level_str) =
                             level_to_idx_string(level_code, Some(value_for_idx))
                         {
-                            filters.push((param_name.clone(), level_str));
+                            filters.push((pi, level_str));
                         } else if level_type_unknown {
                             // Already warned above
                         } else {
@@ -578,7 +662,7 @@ impl ModelConfig {
                 } else if let Some(value) = level.value {
                     // Single value
                     if let Some(level_str) = level_to_idx_string(level_code, Some(value)) {
-                        filters.push((param_name.clone(), level_str));
+                        filters.push((pi, level_str));
                     } else if !level_type_unknown {
                         warn!(
                             model = %self.model.id,
@@ -591,10 +675,10 @@ impl ModelConfig {
                 } else {
                     // No value (surface, entire_atmosphere, etc.)
                     if let Some(level_str) = level_to_idx_string(level_code, None) {
-                        filters.push((param_name.clone(), level_str));
+                        filters.push((pi, level_str));
                     } else if let Some(ref display) = level.display {
                         // Use display string directly if we can't derive it
-                        filters.push((param_name.clone(), display.clone()));
+                        filters.push((pi, display.clone()));
                     } else if !level_type_unknown {
                         warn!(
                             model = %self.model.id,
@@ -891,6 +975,86 @@ schedule:
 {schedule_extra}
 "#
         )
+    }
+
+    /// A file that fails to load is logged and SKIPPED by `load_model_configs`, i.e. the model
+    /// silently stops downloading. With unknown schedule keys now rejected and the parameter
+    /// selectors validated at load (WX-126, WX-110), every shipped config must still load.
+    #[test]
+    fn every_shipped_model_config_loads() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/models");
+        let mut loaded = 0;
+        for entry in std::fs::read_dir(dir).unwrap().flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("yaml") {
+                continue;
+            }
+            if let Err(e) = ModelConfig::load(&path) {
+                panic!("{} does not load: {e:#}", path.display());
+            }
+            loaded += 1;
+        }
+        assert!(loaded >= 25, "only {loaded} model configs found");
+    }
+
+    #[test]
+    fn selective_download_filters_carry_the_idx_name_window_and_product_kind() {
+        // WX-110: `APCP06` is `APCP` in the index, and only its 6 h accumulation is wanted
+        let parameters = "\
+parameters:
+  - name: APCP06
+    idx_name: APCP
+    time_range: { type: accumulation, hours: 6 }
+    levels: [ { type: surface, level_code: 1 } ]
+  - name: POP06
+    idx_name: APCP
+    time_range: { type: accumulation, hours: 6 }
+    product_kind: { type: probability, above: 0.254 }
+    levels: [ { type: surface, level_code: 1 } ]
+  - name: TMP
+    levels: [ { type: height_above_ground, level_code: 103, value: 2 } ]
+";
+        let yaml = model_yaml("") + parameters;
+        let m: ModelConfig = serde_yaml::from_str(&yaml).unwrap();
+        let filters = m.build_idx_filters().unwrap();
+        assert_eq!(filters.len(), 3);
+        let idx = crate::grib_index::GribIndex::parse(
+            "1:0:d=2026122600:APCP:surface:5-6 hour acc fcst:prob >0.254:prob fcst 255/255\n\
+             2:100:d=2026122600:APCP:surface:0-6 hour acc fcst:prob >0.254:prob fcst 255/255\n\
+             3:200:d=2026122600:APCP:surface:5-6 hour acc fcst:\n\
+             4:300:d=2026122600:APCP:surface:0-6 hour acc fcst:\n\
+             5:400:d=2026122600:TMP:2 m above ground:6 hour fcst:\n\
+             6:500:d=2026122600:TMP:2 m above ground:6 hour fcst:ens std dev\n",
+            Some(600),
+        )
+        .unwrap();
+        let picked = |i: usize| -> Vec<u32> {
+            idx.find_matching_entries(&filters[i..=i])
+                .iter()
+                .map(|e| e.message_number)
+                .collect()
+        };
+        assert_eq!(filters[0].parameter, "APCP");
+        assert_eq!(picked(0), [4], "APCP06: the 0-6 h amount");
+        assert_eq!(picked(1), [2], "POP06: the 0-6 h probability");
+        assert_eq!(picked(2), [5], "TMP: the field, not its spread");
+        // the names as configured are still what the tuple form reports
+        assert!(m
+            .build_param_filters()
+            .contains(&("APCP06".to_string(), "surface".to_string())));
+
+        // a selector that cannot be read is an error, not a silently unfiltered parameter
+        let bad = yaml.replace(
+            "type: accumulation, hours: 6 }\n    levels",
+            "type: sum }\n    levels",
+        );
+        assert_ne!(bad, yaml);
+        let m: ModelConfig = serde_yaml::from_str(&bad).unwrap();
+        let error = format!("{:#}", m.build_idx_filters().unwrap_err());
+        assert!(
+            error.contains("APCP06") && error.contains("time_range"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -1524,10 +1688,13 @@ retention:
         // matched by (parameter, level) text, so "10 mb" must not also take "0.1 mb" or "100 mb":
         // one filter, one message
         let index = GribIndex::parse(&idx, Some(493_963_081)).unwrap();
-        let pf: Vec<ParamFilter> = filters
-            .iter()
-            .map(|(p, l)| ParamFilter::new(p.clone(), l.clone()))
+        let pf: Vec<ParamFilter> = real_model("gfs")
+            .build_idx_filters()
+            .unwrap()
+            .into_iter()
+            .filter(|f| f.level.ends_with(" mb"))
             .collect();
+        assert_eq!(pf.len(), filters.len());
         assert_eq!(index.find_matching_entries(&pf).len(), filters.len());
     }
 
@@ -1625,11 +1792,7 @@ retention:
     fn hrrr_subh_selective_download_takes_all_four_time_steps_and_little_else() {
         use crate::grib_index::{GribIndex, ParamFilter};
         let m = real_model("hrrr-subh");
-        let filters: Vec<ParamFilter> = m
-            .build_param_filters()
-            .into_iter()
-            .map(|(p, l)| ParamFilter::new(p, l))
-            .collect();
+        let filters: Vec<ParamFilter> = m.build_idx_filters().unwrap();
         // the real file is 234,766,844 bytes (S3 Content-Length)
         let index = GribIndex::parse(&subhourly_idx(), Some(234_766_844)).unwrap();
         let ranges = index.get_byte_ranges(&filters);
@@ -1661,10 +1824,10 @@ retention:
         assert_eq!(idx.lines().filter(|l| l.contains(":SBT1")).count(), 16);
         let m = real_model("hrrr-subh");
         let sbt: Vec<ParamFilter> = m
-            .build_param_filters()
+            .build_idx_filters()
+            .unwrap()
             .into_iter()
-            .filter(|(p, _)| p == "SBT124")
-            .map(|(p, l)| ParamFilter::new(p, l))
+            .filter(|f| f.parameter == "SBT124")
             .collect();
         assert_eq!(sbt.len(), 1, "one filter: {sbt:?}");
         assert_eq!(sbt[0].level, "top of atmosphere");
@@ -1702,10 +1865,11 @@ retention:
         assert!(filters
             .iter()
             .any(|(p, l)| p == "SBT124" && l == "top of atmosphere"));
-        let sbt: Vec<ParamFilter> = filters
+        let sbt: Vec<ParamFilter> = real_model("hrrr")
+            .build_idx_filters()
+            .unwrap()
             .into_iter()
-            .filter(|(p, _)| p == "SBT124")
-            .map(|(p, l)| ParamFilter::new(p, l))
+            .filter(|f| f.parameter == "SBT124")
             .collect();
         let index = GribIndex::parse(&idx, None).unwrap();
         let entries = index.find_matching_entries(&sbt);

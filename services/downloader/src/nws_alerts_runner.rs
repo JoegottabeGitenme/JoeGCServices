@@ -444,6 +444,10 @@ pub fn load_nws_alerts_config(
     if mc.source.source_type != "nws_alerts" {
         return Ok(None);
     }
+    // `model.enabled: false` switches the source off, as it does for gridded models.
+    if !mc.model.enabled {
+        return Ok(None);
+    }
     Ok(Some(NwsAlertsConfig {
         id: mc.model.id,
         base_url: mc

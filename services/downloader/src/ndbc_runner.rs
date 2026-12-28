@@ -297,6 +297,10 @@ pub fn load_ndbc_config(
     if model_config.source.source_type != "ndbc_latest_obs" {
         return Ok(None);
     }
+    // `model.enabled: false` switches the source off, as it does for gridded models.
+    if !model_config.model.enabled {
+        return Ok(None);
+    }
 
     let latest_obs_url = model_config
         .source

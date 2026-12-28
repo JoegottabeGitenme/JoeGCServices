@@ -29,9 +29,13 @@ pub mod metadata;
 mod netcdf;
 pub mod tables;
 mod upload;
+pub mod wind;
 
 // Re-exports
 pub use error::{IngestionError, Result};
+pub use grib2::{
+    damage_error, plan_messages, statistical_window_json, MessagePlan, PlannedDataset, Unreadable,
+};
 pub use ingester::{IngestOptions, Ingester, IngestionResult};
 pub use metadata::{
     detect_file_type, extract_forecast_hour, extract_model_from_filename, extract_mrms_param,
@@ -40,5 +44,6 @@ pub use metadata::{
 };
 pub use tables::{
     build_filter_for_model, build_tables_for_model, build_tables_from_configs, IngestionFilter,
-    LevelFilter, ValidRange,
+    LevelFilter, Preference, ProductSelector, Selection, TimeRangeSelector, ValidRange,
+    WindowSelector,
 };

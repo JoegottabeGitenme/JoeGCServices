@@ -168,6 +168,7 @@ parameters:
   # ==========================================================================
 
   - name: APCP01
+    idx_name: APCP # .idx / wgrib2 name; the window is in time_range
     description: "1-Hour Precipitation"
     grib2:
       discipline: 0
@@ -187,6 +188,7 @@ parameters:
     valid_range: [0, 200]
 
   - name: APCP06
+    idx_name: APCP # .idx / wgrib2 name; the window is in time_range
     description: "6-Hour Precipitation"
     grib2:
       discipline: 0
@@ -206,11 +208,13 @@ parameters:
     valid_range: [0, 500]
 
   - name: POP06
+    idx_name: APCP # NBM encodes PoP as APCP (0/1/8) with a probability template (4.9)
+    product_kind: { type: probability, above: 0.254 } # percent chance of > 0.254 mm (0.01 in)
     description: "6-Hour Probability of Precipitation"
     grib2:
       discipline: 0
       category: 1
-      number: 2
+      number: 8
     downsample: mean
     time_range:
       type: accumulation
@@ -223,11 +227,13 @@ parameters:
     valid_range: [0, 100]
 
   - name: POP12
+    idx_name: APCP # NBM encodes PoP as APCP (0/1/8) with a probability template (4.9)
+    product_kind: { type: probability, above: 0.254 } # percent chance of > 0.254 mm (0.01 in)
     description: "12-Hour Probability of Precipitation"
     grib2:
       discipline: 0
       category: 1
-      number: 2
+      number: 8
     downsample: mean
     time_range:
       type: accumulation
@@ -317,9 +323,9 @@ parameters:
       number: 13
     downsample: min
     levels:
-      - type: cloud_base
-        level_code: 2
-        display: "cloud base"
+      - type: cloud_ceiling
+        level_code: 215
+        display: "cloud ceiling"
     units: m
     display_units: ft
     conversion: m_to_ft
@@ -333,9 +339,9 @@ parameters:
       number: 1
     downsample: mean
     levels:
-      - type: entire_atmosphere
-        level_code: 200
-        display: "entire atmosphere"
+      - type: surface
+        level_code: 1
+        display: "surface"
     units: "%"
     valid_range: [0, 100]
 
@@ -344,6 +350,7 @@ parameters:
   # ==========================================================================
 
   - name: ASNOW06
+    idx_name: ASNOW
     description: "6-Hour Snow Accumulation"
     grib2:
       discipline: 0
@@ -362,16 +369,77 @@ parameters:
     conversion: m_to_in
     valid_range: [0, 3]
 
-  - name: PSNOW06
-    description: "6-Hour Probability of Snow"
+  # Precipitation-type probabilities (they replace PSNOW06, which named GRIB2 code 0/1/37
+  # as a 6 h window; NBM publishes neither). PTYPE = 0/1/19 with probability template 4.5,
+  # probability type 2: prob >=1 <2 rain, >=3 <4 freezing rain, >=5 <7 snow, >=8 <9 ice
+  # pellets; instantaneous at the valid time, 0-100 %. Identity verified with wgrib2 on the
+  # real CONUS messages; the Alaska 2026-12-26 00Z f006 .idx lists the same four lines
+  # (the Alaska messages themselves were not decoded).
+  - name: PTYPE_SNOW
+    idx_name: PTYPE
+    description: "Probability of precipitation type at the valid time: snow"
     grib2:
       discipline: 0
       category: 1
-      number: 37
+      number: 19
     downsample: mean
     time_range:
-      type: accumulation
-      hours: 6
+      type: instantaneous
+    product_kind: { type: probability, at_least: 5, below: 7 }
+    levels:
+      - type: surface
+        level_code: 1
+        display: "surface"
+    units: "%"
+    valid_range: [0, 100]
+
+  - name: PTYPE_FZRA
+    idx_name: PTYPE
+    description: "Probability of precipitation type at the valid time: freezing rain"
+    grib2:
+      discipline: 0
+      category: 1
+      number: 19
+    downsample: mean
+    time_range:
+      type: instantaneous
+    product_kind: { type: probability, at_least: 3, below: 4 }
+    levels:
+      - type: surface
+        level_code: 1
+        display: "surface"
+    units: "%"
+    valid_range: [0, 100]
+
+  - name: PTYPE_RAIN
+    idx_name: PTYPE
+    description: "Probability of precipitation type at the valid time: rain"
+    grib2:
+      discipline: 0
+      category: 1
+      number: 19
+    downsample: mean
+    time_range:
+      type: instantaneous
+    product_kind: { type: probability, at_least: 1, below: 2 }
+    levels:
+      - type: surface
+        level_code: 1
+        display: "surface"
+    units: "%"
+    valid_range: [0, 100]
+
+  - name: PTYPE_ICEP
+    idx_name: PTYPE
+    description: "Probability of precipitation type at the valid time: ice pellets"
+    grib2:
+      discipline: 0
+      category: 1
+      number: 19
+    downsample: mean
+    time_range:
+      type: instantaneous
+    product_kind: { type: probability, at_least: 8, below: 9 }
     levels:
       - type: surface
         level_code: 1
@@ -380,11 +448,12 @@ parameters:
     valid_range: [0, 100]
 
   - name: FZRA06
+    idx_name: FICEAC # Flat Ice Accumulation (FRAM), NCEP local 0/1/228
     description: "6-Hour Ice Accumulation"
     grib2:
       discipline: 0
       category: 1
-      number: 66
+      number: 228
     downsample: mean
     time_range:
       type: accumulation
@@ -393,22 +462,23 @@ parameters:
       - type: surface
         level_code: 1
         display: "surface"
-    units: m
-    display_units: in
-    conversion: m_to_in
-    valid_range: [0, 0.5]
+    units: kg/m^2 # mm of flat ice; the real field peaks at 0.418 and its probability thresholds are 0.254 ... 25.4
+    display_units: mm
+    valid_range: [0, 200]
 
   - name: SNOLEV
+    idx_name: SNOWLVL # NCEP local 0/19/236 at "0 m above mean sea level" (verified on a real message)
     description: "Snow Level"
     grib2:
       discipline: 0
-      category: 1
-      number: 33
+      category: 19
+      number: 236
     downsample: mean
     levels:
-      - type: surface
-        level_code: 1
-        display: "surface"
+      - type: height_above_msl
+        level_code: 102
+        value: 0
+        display: "surface" # catalog level name (layers + EDR surface collection); the GRIB level is 0 m above MSL
     units: m
     display_units: ft
     conversion: m_to_ft

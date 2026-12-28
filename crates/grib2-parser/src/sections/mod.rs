@@ -81,22 +81,176 @@ pub struct GridDefinition {
     pub latitude_increment_millidegrees: u32,
     pub longitude_increment_millidegrees: u32,
     pub scanning_mode: u8,
+    /// Grid definition template number (octets 13-14, Code Table 3.1): 0 latitude/longitude,
+    /// 10 Mercator, 20 polar stereographic, 30 Lambert conformal, ...
+    pub grid_template: u16,
+    /// Resolution and component flags (Flag Table 3.3; octet 55 of template 3.0, octet 47 of
+    /// templates 3.10, 3.20 and 3.30). Bit 5 (mask 0x08) set means the U and V components of
+    /// vector quantities are relative to the GRID's x and y directions, not to east and
+    /// north (wgrib2: `winds(grid)`). 0 for a template this parser does not decode.
+    pub resolution_and_component_flags: u8,
+    /// Parameters of a projected grid (templates 3.20 and 3.30), exactly as the message
+    /// encodes them; `None` for every other template.
+    pub projection: Option<GridProjection>,
+}
+
+/// Projection parameters of a polar stereographic (3.20) or Lambert conformal (3.30) grid.
+/// Angles in degrees (longitudes as encoded, 0..360), lengths in metres.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum GridProjection {
+    PolarStereographic {
+        lat1_deg: f64,
+        lon1_deg: f64,
+        /// LaD: latitude where Dx and Dy are specified.
+        lad_deg: f64,
+        /// LoV: orientation of the grid.
+        lov_deg: f64,
+        dx_m: f64,
+        dy_m: f64,
+        /// Projection centre flag (bit 1 / mask 0x80 set = SOUTH pole on the plane).
+        projection_centre_flag: u8,
+    },
+    LambertConformal {
+        lat1_deg: f64,
+        lon1_deg: f64,
+        lad_deg: f64,
+        lov_deg: f64,
+        dx_m: f64,
+        dy_m: f64,
+        projection_centre_flag: u8,
+        latin1_deg: f64,
+        latin2_deg: f64,
+    },
+}
+
+impl GridDefinition {
+    /// U/V of vector quantities follow the grid's x/y axes rather than east/north
+    /// (Flag Table 3.3 bit 5).
+    pub fn uv_is_grid_relative(&self) -> bool {
+        self.resolution_and_component_flags & 0x08 != 0
+    }
+}
+
+/// What kind of product a field is, from its product definition template (Code Table 4.0).
+///
+/// A probability of exceeding 0.254 mm, the 10th percentile, the ensemble standard deviation
+/// and the forecast amount itself all carry the SAME discipline/category/number and level;
+/// only this tells them apart.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub enum ProductKind {
+    /// Analysis or forecast of the quantity itself (templates 4.0, 4.8 and their kin).
+    #[default]
+    Deterministic,
+    /// One member of an ensemble (templates 4.1, 4.11). `member_type` is Code Table 4.6
+    /// (0/1 control, 2 negatively and 3 positively perturbed).
+    EnsembleMember { member_type: u8, number: u8 },
+    /// A statistic over an ensemble (templates 4.2, 4.12). `derived_type` is Code Table 4.7:
+    /// 0 unweighted mean, 1 weighted mean, 2 standard deviation w.r.t. the cluster mean,
+    /// 3 normalised standard deviation, 4 spread, ...
+    DerivedEnsemble { derived_type: u8 },
+    /// A probability (templates 4.5, 4.9), usually in percent. `probability_type` is Code
+    /// Table 4.9: 0 below the lower limit, 1 above the upper limit, 2 between the limits,
+    /// 3 above the lower limit, 4 below the upper limit. A limit that is not given is NaN.
+    Probability {
+        probability_type: u8,
+        lower_limit: f64,
+        upper_limit: f64,
+    },
+    /// A percentile of the forecast distribution (templates 4.6, 4.10).
+    Percentile { percentile: u8 },
+    /// A template this parser does not classify.
+    Other { template: u16 },
+}
+
+impl ProductKind {
+    /// The quantity itself: neither a probability, a percentile, an ensemble statistic nor a
+    /// single ensemble member.
+    pub fn is_deterministic(&self) -> bool {
+        matches!(self, ProductKind::Deterministic)
+    }
+
+    /// An ensemble mean (Code Table 4.7 values 0 and 1): the same quantity and units as the
+    /// deterministic field.
+    pub fn is_ensemble_mean(&self) -> bool {
+        matches!(
+            self,
+            ProductKind::DerivedEnsemble {
+                derived_type: 0 | 1
+            }
+        )
+    }
+}
+
+/// The time range of a statistically processed field (templates 4.8 to 4.12): an
+/// accumulation, average, maximum or minimum over `start_minutes..end_minutes` after the
+/// reference time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StatisticalRange {
+    /// Code Table 4.10: 0 average, 1 accumulation, 2 maximum, 3 minimum, 4 difference, ...
+    pub process: u8,
+    /// Start of the overall interval, minutes after the reference time.
+    pub start_minutes: u32,
+    /// End of the overall interval, minutes after the reference time.
+    pub end_minutes: u32,
+    /// Number of time range specifications (octet 42 of 4.8); more than one for e.g. an
+    /// average of accumulations.
+    pub time_ranges: u8,
+}
+
+impl StatisticalRange {
+    /// Length of the interval in minutes.
+    pub fn length_minutes(&self) -> u32 {
+        self.end_minutes.saturating_sub(self.start_minutes)
+    }
+}
+
+/// A fixed surface of Section 4 (Code Table 4.5 type, scale factor, scaled value).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FixedSurface {
+    pub level_type: u8,
+    pub scale_factor: i8,
+    /// Scaled value as encoded.
+    pub raw_value: u32,
+    /// Physical value, `raw_value / 10^scale_factor`; NaN when missing.
+    pub value: f64,
 }
 
 /// Section 4: Product Definition Section
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ProductDefinition {
+    /// Product definition template number (octets 8-9, Code Table 4.0).
+    pub template: u16,
+    /// Deterministic, probability, percentile, ensemble member or ensemble statistic.
+    pub product: ProductKind,
+    /// Accumulation / average / max / min interval, `None` for an instantaneous field.
+    pub time_range: Option<StatisticalRange>,
     pub parameter_category: u8,
     pub parameter_number: u8,
     pub parameter_short_name: String,
     pub level_type: u8,
+    /// Scaled value of the first fixed surface AS ENCODED (octets 25-28), without the scale
+    /// factor applied. This integer is what model configs and level descriptions are keyed
+    /// by; it equals the physical value whenever the scale factor is 0 (pressure in Pa,
+    /// height in m). GFS/HRRR soil depths are encoded with scale factor 2, so 0.1 m is 10.
     pub level_value: u32,
+    /// Scale factor of the first fixed surface (octet 24).
+    pub level_scale_factor: i8,
+    /// Physical value of the first fixed surface: `level_value / 10^level_scale_factor`
+    /// (0.995 for sigma level (3, 995), 0.1 for a soil depth (2, 10)). NaN when missing.
+    pub level_value_scaled: f64,
+    /// Second fixed surface: `Some` for a LAYER between two surfaces, `None` for a level.
+    /// "3000-0 m above ground" and "3000 m above ground" differ only here.
+    pub second_level: Option<FixedSurface>,
     pub level_description: String,
     /// Whole hours of the forecast lead time (`lead_minutes / 60`).
     pub forecast_hour: u32,
     /// Forecast lead time in minutes, honouring the message's time unit (octet 18, Code
     /// Table 4.4). Sub-hourly products such as HRRR's `wrfsubhf` files are labelled in minutes
     /// (15, 30, 45, 60, 75 ...): reading that value as hours is wrong by a factor of 60.
+    ///
+    /// For a statistically processed field (`time_range` is `Some`) this is the END of the
+    /// interval, the time the field is valid at (wgrib2's verification time): 360 for
+    /// "0-6 hour acc" and for "5-6 hour acc". The start is `time_range.start_minutes`.
     pub lead_minutes: u32,
 }
 
@@ -311,9 +465,14 @@ pub fn parse_grid_definition(data: &[u8]) -> Result<GridDefinition, Grib2Error> 
             first_longitude_millidegrees: micro_to_milli(lo1),
             last_latitude_millidegrees: micro_to_milli(la2),
             last_longitude_millidegrees: micro_to_milli(lo2),
-            latitude_increment_millidegrees: micro_to_milli_u(di),
-            longitude_increment_millidegrees: micro_to_milli_u(dj),
+            // Di is the i-direction (along a parallel: longitude) increment, Dj the
+            // j-direction (along a meridian: latitude) one
+            latitude_increment_millidegrees: micro_to_milli_u(dj),
+            longitude_increment_millidegrees: micro_to_milli_u(di),
             scanning_mode,
+            grid_template,
+            resolution_and_component_flags: gd[40],
+            projection: None,
         })
     } else if grid_template == 10 {
         // Template 10: Mercator Projection
@@ -369,6 +528,9 @@ pub fn parse_grid_definition(data: &[u8]) -> Result<GridDefinition, Grib2Error> 
             latitude_increment_millidegrees: 0, // Dx/Dy are in meters for Mercator
             longitude_increment_millidegrees: 0,
             scanning_mode,
+            grid_template,
+            resolution_and_component_flags: gd[32],
+            projection: None,
         })
     } else if grid_template == 20 {
         // Template 20: Polar Stereographic Projection
@@ -421,6 +583,17 @@ pub fn parse_grid_definition(data: &[u8]) -> Result<GridDefinition, Grib2Error> 
             latitude_increment_millidegrees: 0, // Dx/Dy are in meters
             longitude_increment_millidegrees: 0,
             scanning_mode,
+            grid_template,
+            resolution_and_component_flags: gd[32],
+            projection: Some(GridProjection::PolarStereographic {
+                lat1_deg: la1 as f64 / 1e6,
+                lon1_deg: lo1 as f64 / 1e6,
+                lad_deg: decode_grib2_signed(&gd[33..37]) as f64 / 1e6,
+                lov_deg: decode_grib2_signed(&gd[37..41]) as f64 / 1e6,
+                dx_m: u32::from_be_bytes([gd[41], gd[42], gd[43], gd[44]]) as f64 / 1e3,
+                dy_m: u32::from_be_bytes([gd[45], gd[46], gd[47], gd[48]]) as f64 / 1e3,
+                projection_centre_flag: gd[49],
+            }),
         })
     } else if grid_template == 30 {
         // Template 30: Lambert Conformal
@@ -473,6 +646,21 @@ pub fn parse_grid_definition(data: &[u8]) -> Result<GridDefinition, Grib2Error> 
             latitude_increment_millidegrees: 0, // Dx/Dy are in meters, not degrees
             longitude_increment_millidegrees: 0,
             scanning_mode,
+            grid_template,
+            resolution_and_component_flags: gd[32],
+            // octets 48-51 LaD, 52-55 LoV, 56-59 Dx, 60-63 Dy (10^-3 m), 64 projection
+            // centre flag, 66-69 Latin1, 70-73 Latin2
+            projection: Some(GridProjection::LambertConformal {
+                lat1_deg: la1 as f64 / 1e6,
+                lon1_deg: lo1 as f64 / 1e6,
+                lad_deg: decode_grib2_signed(&gd[33..37]) as f64 / 1e6,
+                lov_deg: decode_grib2_signed(&gd[37..41]) as f64 / 1e6,
+                dx_m: u32::from_be_bytes([gd[41], gd[42], gd[43], gd[44]]) as f64 / 1e3,
+                dy_m: u32::from_be_bytes([gd[45], gd[46], gd[47], gd[48]]) as f64 / 1e3,
+                projection_centre_flag: gd[49],
+                latin1_deg: decode_grib2_signed(&gd[51..55]) as f64 / 1e6,
+                latin2_deg: decode_grib2_signed(&gd[55..59]) as f64 / 1e6,
+            }),
         })
     } else {
         // Fallback for other templates - just get dimensions
@@ -508,6 +696,9 @@ pub fn parse_grid_definition(data: &[u8]) -> Result<GridDefinition, Grib2Error> 
             latitude_increment_millidegrees: 0,
             longitude_increment_millidegrees: 0,
             scanning_mode,
+            grid_template,
+            resolution_and_component_flags: 0,
+            projection: None,
         })
     }
 }
@@ -518,8 +709,27 @@ pub fn parse_product_definition(
     discipline: u8,
     tables: &Grib2Tables,
 ) -> Result<ProductDefinition, Grib2Error> {
+    parse_product_definition_at(data, discipline, tables, None)
+}
+
+/// [`parse_product_definition`] with the message's reference time, which turns the absolute
+/// end of a statistical interval (octets 35-41 of template 4.8) into minutes of lead time.
+/// Without it the end is the start plus the length of the first time range.
+pub fn parse_product_definition_at(
+    data: &[u8],
+    discipline: u8,
+    tables: &Grib2Tables,
+    reference: Option<DateTime<Utc>>,
+) -> Result<ProductDefinition, Grib2Error> {
     let section_offset = find_section(data, 4)?;
-    let section_data = &data[section_offset..];
+    // `find_section` has checked that the declared length lies inside the message
+    let section_length = u32::from_be_bytes([
+        data[section_offset],
+        data[section_offset + 1],
+        data[section_offset + 2],
+        data[section_offset + 3],
+    ]) as usize;
+    let section_data = &data[section_offset..section_offset + section_length];
 
     if section_data.len() < 34 {
         return Err(Grib2Error::InvalidSection {
@@ -539,6 +749,46 @@ pub fn parse_product_definition(
 
     let parameter_category = section_data[9];
     let parameter_number = section_data[10];
+    let template = u16::from_be_bytes([section_data[7], section_data[8]]);
+
+    // Where the "horizontal level at a point in time" block (generating process ... second
+    // fixed surface) sits depends on the template: the chemical and aerosol templates put
+    // their constituent description before it. A template this parser has no layout for
+    // gets NO level and NO lead time rather than ones made of unrelated octets.
+    let Some((base_template, shift)) = horizontal_layout(template) else {
+        return Ok(ProductDefinition {
+            template,
+            product: ProductKind::Other { template },
+            time_range: None,
+            parameter_category,
+            parameter_number,
+            parameter_short_name: tables.get_parameter_name(
+                discipline,
+                parameter_category,
+                parameter_number,
+            ),
+            level_type: 255,
+            level_value: 0,
+            level_scale_factor: 0,
+            level_value_scaled: f64::NAN,
+            second_level: None,
+            level_description: format!("unknown (product template 4.{template})"),
+            forecast_hour: 0,
+            lead_minutes: 0,
+        });
+    };
+    // From here on octet numbers are those of template 4.0; `section_data` is re-based so
+    // that they hold for this template too.
+    let section_full = section_data;
+    let section_data = &section_full[shift.min(section_full.len())..];
+    let (product, time_range) = product_kind_and_time_range(section_data, base_template, reference);
+    // A constituent (4.40-4.49) is part of the field's identity and is not parsed: such a
+    // field is never "the" deterministic field of its parameter code.
+    let product = if shift > 0 {
+        ProductKind::Other { template }
+    } else {
+        product
+    };
 
     // For template 0 (analysis/forecast at horizontal level):
     // Byte 17: Indicator of unit of time range (Code Table 4.4: 0 minute, 1 hour, ...)
@@ -547,57 +797,206 @@ pub fn parse_product_definition(
     // Byte 23: Scale factor of first fixed surface
     // Byte 24-27: Scaled value of first fixed surface (4 bytes)
     let lead_minutes = if section_data.len() >= 22 {
-        lead_minutes(
-            section_data[17],
-            u32::from_be_bytes([
-                section_data[18],
-                section_data[19],
-                section_data[20],
-                section_data[21],
-            ]),
-        )
+        let unit = section_data[17];
+        let value = u32::from_be_bytes([
+            section_data[18],
+            section_data[19],
+            section_data[20],
+            section_data[21],
+        ]);
+        match lead_minutes_from(unit, value, reference) {
+            Some(minutes) => minutes,
+            // A lead time in a unit that cannot be turned into minutes (missing, reserved,
+            // or a calendar unit without a reference time) used to be read as hours. Zero
+            // is zero in any unit; anything else is an error, not a wrong valid time.
+            None if value == 0 => 0,
+            None => {
+                return Err(Grib2Error::InvalidSection {
+                    section: 4,
+                    reason: format!(
+                        "Forecast time {value} in unit {unit} (Code Table 4.4) cannot be \
+                         converted to minutes"
+                    ),
+                })
+            }
+        }
     } else {
         0
     };
+    // A statistically processed field (accumulation, average, maximum, minimum) is valid at
+    // the END of its interval; octets 19-22 hold the start. "0-6 hour acc" has lead 6 h.
+    let lead_minutes = time_range.map_or(lead_minutes, |r| r.end_minutes);
     let forecast_hour = lead_minutes / 60;
 
     let level_type = section_data.get(22).copied().unwrap_or(1);
-    let scale_factor = section_data.get(23).copied().unwrap_or(0) as i8;
-    let scaled_value = if section_data.len() >= 28 {
-        u32::from_be_bytes([
-            section_data[24],
-            section_data[25],
-            section_data[26],
-            section_data[27],
-        ])
-    } else {
-        0
-    };
+    let level_scale_byte = section_data.get(23).copied().unwrap_or(0);
+    let level_bytes: [u8; 4] = section_data
+        .get(24..28)
+        .and_then(|b| b.try_into().ok())
+        .unwrap_or([0; 4]);
+    // The scaled value AS ENCODED. Model configs name levels by this integer (GFS soil
+    // depths are scale 2 / value 10 = 0.1 m and configured as `value: 10`), so it stays the
+    // identity of the level; the physical value is `level_value_scaled`.
+    let level_value = u32::from_be_bytes(level_bytes);
+    let level_scale_factor = sign_magnitude_i8(level_scale_byte);
+    let level_value_scaled = scaled_value(level_scale_byte, level_bytes);
 
-    // Apply scale factor: actual_value = scaled_value / (10^scale_factor)
-    // For heights in meters, scale_factor is typically 0, so level_value = scaled_value
-    let level_value = if scale_factor == 0 {
-        scaled_value
-    } else {
-        // For non-zero scale factors, we'd need to compute 10^scale_factor
-        // For now, just use the scaled value as-is since most levels use scale_factor=0
-        scaled_value
-    };
+    // Second fixed surface (octets 29-34): present for a LAYER ("3000-0 m above ground",
+    // "0-0.1 m below ground", "surface - 610 m above ground"); type 255 = none.
+    let second_level = section_data.get(28..34).and_then(|b| {
+        (b[0] != 255).then(|| FixedSurface {
+            level_type: b[0],
+            scale_factor: sign_magnitude_i8(b[1]),
+            raw_value: u32::from_be_bytes([b[2], b[3], b[4], b[5]]),
+            value: scaled_value(b[1], [b[2], b[3], b[4], b[5]]),
+        })
+    });
 
     let parameter_short_name =
         tables.get_parameter_name(discipline, parameter_category, parameter_number);
     let level_description = tables.get_level_description(level_type, level_value);
 
     Ok(ProductDefinition {
+        template,
+        product,
+        time_range,
         parameter_category,
         parameter_number,
         parameter_short_name,
         level_type,
         level_value,
+        level_scale_factor,
+        level_value_scaled,
+        second_level,
         level_description,
         forecast_hour,
         lead_minutes,
     })
+}
+
+/// Layout of a product definition template: `(equivalent plain template, octets inserted
+/// before the generating-process block)`, or `None` for a template without that block or
+/// one this parser does not know.
+///
+/// Templates 4.0-4.15 share the layout of 4.0 up to the second fixed surface. 4.40-4.43 put
+/// the atmospheric chemical constituent type (2 octets) first; 4.45-4.47 the aerosol type
+/// and size interval (13 octets); 4.48 and 4.49 aerosol type, size and wavelength intervals
+/// (24 octets). What follows is laid out as in 4.0 / 4.1 / 4.8 / 4.11. (4.44 is left out:
+/// its forecast time is 2 octets in files written to the original specification.)
+fn horizontal_layout(template: u16) -> Option<(u16, usize)> {
+    match template {
+        0..=15 => Some((template, 0)),
+        40 => Some((0, 2)),
+        41 => Some((1, 2)),
+        42 => Some((8, 2)),
+        43 => Some((11, 2)),
+        45 => Some((1, 13)),
+        46 => Some((8, 13)),
+        47 => Some((11, 13)),
+        48 => Some((0, 24)),
+        49 => Some((1, 24)),
+        _ => None,
+    }
+}
+
+/// A GRIB2 one-octet sign-magnitude integer (scale factors).
+fn sign_magnitude_i8(byte: u8) -> i8 {
+    let magnitude = (byte & 0x7F) as i8;
+    if byte & 0x80 != 0 {
+        -magnitude
+    } else {
+        magnitude
+    }
+}
+
+/// A GRIB2 scaled value (1-octet scale factor, 4-octet value, both sign-magnitude): value /
+/// 10^factor. All bits set in either means "missing" and gives NaN.
+fn scaled_value(factor: u8, value: [u8; 4]) -> f64 {
+    if factor == 0xFF || value == [0xFF; 4] {
+        return f64::NAN;
+    }
+    let factor = if factor & 0x80 != 0 {
+        -((factor & 0x7F) as i32)
+    } else {
+        factor as i32
+    };
+    decode_grib2_signed(&value) as f64 / 10f64.powi(factor)
+}
+
+/// Product kind and statistical time range of a product definition section.
+///
+/// Templates 4.0 to 4.12 share their layout up to the second fixed surface (octet 34); what
+/// follows is the ensemble / probability / percentile block, then for 4.8 to 4.12 the end
+/// of the overall interval and the time range specifications.
+fn product_kind_and_time_range(
+    s: &[u8],
+    template: u16,
+    reference: Option<DateTime<Utc>>,
+) -> (ProductKind, Option<StatisticalRange>) {
+    const TAIL: usize = 34;
+    let at = |i: usize| s.get(i).copied();
+    let four = |i: usize| -> Option<[u8; 4]> { s.get(i..i + 4)?.try_into().ok() };
+
+    // (kind, offset of the statistical block if the template has one)
+    let (kind, stat) = match template {
+        0 => (Some(ProductKind::Deterministic), None),
+        8 => (Some(ProductKind::Deterministic), Some(TAIL)),
+        1 | 11 => (
+            at(TAIL)
+                .zip(at(TAIL + 1))
+                .map(|(member_type, number)| ProductKind::EnsembleMember {
+                    member_type,
+                    number,
+                }),
+            (template == 11).then_some(TAIL + 3),
+        ),
+        2 | 12 => (
+            at(TAIL).map(|derived_type| ProductKind::DerivedEnsemble { derived_type }),
+            (template == 12).then_some(TAIL + 2),
+        ),
+        5 | 9 => (
+            (|| {
+                Some(ProductKind::Probability {
+                    probability_type: at(TAIL + 2)?,
+                    lower_limit: scaled_value(at(TAIL + 3)?, four(TAIL + 4)?),
+                    upper_limit: scaled_value(at(TAIL + 8)?, four(TAIL + 9)?),
+                })
+            })(),
+            (template == 9).then_some(TAIL + 13),
+        ),
+        6 | 10 => (
+            at(TAIL).map(|percentile| ProductKind::Percentile { percentile }),
+            (template == 10).then_some(TAIL + 1),
+        ),
+        _ => (None, None),
+    };
+    let kind = kind.unwrap_or(ProductKind::Other { template });
+
+    // Statistical block: end time (7 octets), number of ranges (1), missing (4), then per
+    // range: process (1), type of increment (1), unit (1), length (4), unit (1), increment (4)
+    let time_range = stat.and_then(|o| {
+        let start_minutes = lead_minutes(at(17)?, u32::from_be_bytes(four(18)?));
+        let time_ranges = at(o + 7)?;
+        let process = at(o + 12)?;
+        let length = lead_minutes(at(o + 14)?, u32::from_be_bytes(four(o + 15)?));
+        let end_from_date = reference.and_then(|reference| {
+            let year = u16::from_be_bytes([at(o)?, at(o + 1)?]) as i32;
+            let end = NaiveDate::from_ymd_opt(year, at(o + 2)? as u32, at(o + 3)? as u32)?
+                .and_hms_opt(at(o + 4)? as u32, at(o + 5)? as u32, at(o + 6)? as u32)?;
+            let minutes = (end - reference.naive_utc()).num_minutes();
+            u32::try_from(minutes).ok()
+        });
+        let end_minutes = end_from_date
+            .filter(|end| *end >= start_minutes)
+            .unwrap_or_else(|| start_minutes.saturating_add(length));
+        Some(StatisticalRange {
+            process,
+            start_minutes,
+            end_minutes,
+            time_ranges,
+        })
+    });
+    (kind, time_range)
 }
 
 /// Length in minutes of one unit of GRIB2 Code Table 4.4 (indicator of unit of time range), or
@@ -615,10 +1014,39 @@ fn time_unit_minutes(unit: u8) -> Option<u32> {
     }
 }
 
+/// A forecast time of `value` units of `unit` (Code Table 4.4) in minutes after `reference`.
+///
+/// Fixed-length units (minute, hour, day, 3/6/12 hours, second) need no reference time.
+/// Calendar units (month 3, year 4, decade 5, normal 6, century 7) are added to the
+/// reference time on the calendar, as wgrib2 does: 1 month after 25 October is 25 November,
+/// 31 days later. `None` for those without a reference time, for an unknown unit, and when
+/// the result does not fit.
+pub fn lead_minutes_from(unit: u8, value: u32, reference: Option<DateTime<Utc>>) -> Option<u32> {
+    if unit == 13 {
+        return Some(value / 60);
+    }
+    if let Some(per_unit) = time_unit_minutes(unit) {
+        return value.checked_mul(per_unit);
+    }
+    let months_per_unit: u32 = match unit {
+        3 => 1,
+        4 => 12,
+        5 => 120,
+        6 => 360,
+        7 => 1200,
+        _ => return None,
+    };
+    let reference = reference?;
+    let valid =
+        reference.checked_add_months(chrono::Months::new(value.checked_mul(months_per_unit)?))?;
+    u32::try_from((valid - reference).num_minutes()).ok()
+}
+
 /// A forecast time given as `value` units of `unit` (Code Table 4.4), in minutes.
 ///
-/// A unit this parser does not know (months, years, ...) keeps the behaviour it had before the
-/// unit was read at all, which is to take the value as hours; saturating arithmetic stops a
+/// A unit this function cannot convert without a reference time (months, years, reserved
+/// codes) is taken as hours, which is what it always did; the message parser does not use it
+/// for the lead time any more (see [`lead_minutes_from`]). Saturating arithmetic stops a
 /// corrupt value overflowing.
 pub fn lead_minutes(unit: u8, value: u32) -> u32 {
     if unit == 13 {
@@ -677,13 +1105,23 @@ pub fn parse_data_representation(data: &[u8]) -> Result<DataRepresentation, Grib
     } else {
         0.0
     };
+    // E and D are sign-magnitude like every GRIB2 integer (regulation 92.1.5): the top bit
+    // is the sign. Read as two's complement, E = -2 (0x8002) became -32766.
+    let sign_magnitude_i16 = |hi: u8, lo: u8| -> i16 {
+        let magnitude = (u16::from_be_bytes([hi, lo]) & 0x7FFF) as i16;
+        if hi & 0x80 != 0 {
+            -magnitude
+        } else {
+            magnitude
+        }
+    };
     let binary_scale_factor = if template_data.len() >= 6 {
-        i16::from_be_bytes([template_data[4], template_data[5]])
+        sign_magnitude_i16(template_data[4], template_data[5])
     } else {
         0
     };
     let decimal_scale_factor = if template_data.len() >= 8 {
-        i16::from_be_bytes([template_data[6], template_data[7]])
+        sign_magnitude_i16(template_data[6], template_data[7])
     } else {
         0
     };
@@ -776,6 +1214,122 @@ pub fn parse_data_section(data: &[u8]) -> Result<DataSection, Grib2Error> {
 }
 
 // ===== Helper Functions =====
+
+/// One section of a message: its number, offset and length.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SectionSpan {
+    pub number: u8,
+    pub offset: usize,
+    pub length: usize,
+}
+
+/// The sections 1-7 of a message (`data` = `GRIB` ... `7777`), in file order. Every span lies
+/// inside the message; a section length that does not is an error.
+pub fn section_spans(data: &[u8]) -> Result<Vec<SectionSpan>, Grib2Error> {
+    let end = data.len().saturating_sub(4); // "7777"
+    let mut spans = Vec::new();
+    let mut offset = 16;
+    while offset < end {
+        let invalid = |reason: &str| Grib2Error::InvalidSection {
+            section: data.get(offset + 4).copied().unwrap_or(0),
+            reason: format!("{reason} at offset {offset}"),
+        };
+        if offset + 5 > end {
+            return Err(invalid("Section header cut short"));
+        }
+        let length = u32::from_be_bytes([
+            data[offset],
+            data[offset + 1],
+            data[offset + 2],
+            data[offset + 3],
+        ]) as usize;
+        if length < 5 || length > end - offset {
+            return Err(invalid("Invalid section length"));
+        }
+        let number = data[offset + 4];
+        if !(1..=7).contains(&number) {
+            return Err(invalid("Invalid section number"));
+        }
+        spans.push(SectionSpan {
+            number,
+            offset,
+            length,
+        });
+        offset += length;
+    }
+    Ok(spans)
+}
+
+/// Split a message holding several fields (repeated sections 2-7, 3-7 or 4-7) into one
+/// complete single-field message per field: section 0 (with the new length), section 1, and
+/// the sections 2, 3, 4, 5, 6 in force when each section 7 is reached.
+///
+/// A bitmap section with indicator 254 ("use the bitmap previously defined in this message")
+/// is replaced by that earlier bitmap, so each result stands alone.
+pub fn split_fields(data: &[u8]) -> Result<Vec<Vec<u8>>, Grib2Error> {
+    let spans = section_spans(data)?;
+    let bytes = |s: &SectionSpan| &data[s.offset..s.offset + s.length];
+    let mut current: [Option<SectionSpan>; 8] = [None; 8];
+    let mut last_real_bitmap: Option<SectionSpan> = None;
+    let mut fields = Vec::new();
+    for span in &spans {
+        match span.number {
+            // a new local-use / grid / product section replaces everything after it
+            2 => current[3..].fill(None),
+            3 => current[4..].fill(None),
+            4 => current[5..].fill(None),
+            6 => {
+                if span.length > 5 && data[span.offset + 5] == 254 {
+                    if last_real_bitmap.is_none() {
+                        return Err(Grib2Error::InvalidSection {
+                            section: 6,
+                            reason: "Bitmap indicator 254 without an earlier bitmap".to_string(),
+                        });
+                    }
+                    current[6] = last_real_bitmap;
+                    continue;
+                }
+                if span.length > 5 && data[span.offset + 5] == 0 {
+                    last_real_bitmap = Some(*span);
+                }
+            }
+            _ => {}
+        }
+        current[span.number as usize] = Some(*span);
+        if span.number != 7 {
+            continue;
+        }
+        let (Some(s1), Some(s3), Some(s4), Some(s5)) =
+            (current[1], current[3], current[4], current[5])
+        else {
+            return Err(Grib2Error::InvalidSection {
+                section: 7,
+                reason: "Data section without sections 1, 3, 4 and 5 before it".to_string(),
+            });
+        };
+        let mut out = Vec::with_capacity(20 + data.len() / 2);
+        out.extend_from_slice(&data[..16]);
+        for s in [
+            Some(s1),
+            current[2],
+            Some(s3),
+            Some(s4),
+            Some(s5),
+            current[6],
+        ]
+        .iter()
+        .flatten()
+        {
+            out.extend_from_slice(bytes(s));
+        }
+        out.extend_from_slice(bytes(span));
+        out.extend_from_slice(b"7777");
+        let total = out.len() as u64;
+        out[8..16].copy_from_slice(&total.to_be_bytes());
+        fields.push(out);
+    }
+    Ok(fields)
+}
 
 /// Find a section by number within a message
 fn find_section(data: &[u8], section_num: u8) -> Result<usize, Grib2Error> {
@@ -935,6 +1489,9 @@ mod tests {
             latitude_increment_millidegrees: 250,
             longitude_increment_millidegrees: 250,
             scanning_mode: 0,
+            grid_template: 0,
+            resolution_and_component_flags: 0,
+            projection: None,
         };
 
         assert_eq!(gd.num_points_latitude, 721);
@@ -980,6 +1537,7 @@ mod tests {
             level_description: "2 m above ground".to_string(),
             forecast_hour: 6,
             lead_minutes: 360,
+            ..Default::default()
         };
 
         assert_eq!(pd.parameter_short_name, "TMP");

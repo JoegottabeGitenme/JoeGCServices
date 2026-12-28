@@ -52,7 +52,7 @@ impl Grib2Builder {
             lo2: 240_000_000,          // 240.0°E = -120°W
             di: 1_000_000,             // 1.0° increment
             dj: 1_000_000,             // 1.0° increment
-            scanning_mode: 0b01000000, // +i, -j, i consecutive
+            scanning_mode: 0b00000000, // +i, -j (north to south, as La1 > La2), i consecutive
             param_category: 0,
             param_number: 0, // TMP
             level_type: 103, // m above ground
@@ -82,7 +82,7 @@ impl Grib2Builder {
             lo2: 249_995_000,          // 249.995°E = -110.005°W
             di: 10_000,                // 0.01° increment
             dj: 10_000,                // 0.01° increment
-            scanning_mode: 0b01000000, // +i, -j, i consecutive
+            scanning_mode: 0b00000000, // +i, -j (north to south, as La1 > La2), i consecutive
             param_category: 0,
             param_number: 16, // MergedReflectivityQC (REFL)
             level_type: 102,  // m above MSL
@@ -328,7 +328,13 @@ impl Grib2Builder {
         section.extend_from_slice(&0u16.to_be_bytes()); // Template 5.0
 
         section.extend_from_slice(&reference_value.to_be_bytes()); // Reference value
-        section.extend_from_slice(&binary_scale_factor.to_be_bytes()); // Binary scale factor
+                                                                   // Binary scale factor: sign-magnitude, like every GRIB2 integer (not two's complement)
+        let e_encoded: u16 = if binary_scale_factor < 0 {
+            0x8000 | binary_scale_factor.unsigned_abs()
+        } else {
+            binary_scale_factor as u16
+        };
+        section.extend_from_slice(&e_encoded.to_be_bytes());
         section.extend_from_slice(&0i16.to_be_bytes()); // Decimal scale factor
         section.push(bits_per_value);
         section.push(0); // Original field type (floating point)
