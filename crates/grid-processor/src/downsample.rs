@@ -23,8 +23,49 @@ pub enum DownsampleMethod {
     Mean,
     /// Maximum of 2x2 block - preserves peaks (reflectivity, precipitation)
     Max,
+    /// Minimum of 2x2 block - preserves troughs: visibility, ceiling, minimum temperature /
+    /// humidity, lifted index (a fog patch or a low ceiling must not be averaged away with its
+    /// clear neighbours)
+    Min,
     /// Top-left value of 2x2 block - fast, preserves exact values
     Nearest,
+    /// Circular mean of the 2x2 block, for directions in degrees (wind / wave direction): the
+    /// block's unit vectors are summed and the direction of the sum is kept, in `[0, 360)`.
+    /// The arithmetic mean of 350 and 10 is 180, the opposite of both.
+    Circular,
+}
+
+/// Parameters whose values are compass directions in degrees (`[0, 360)`, wrapping at north):
+/// wind direction, wave directions. A direction is not a quantity on a line: it must be
+/// interpolated and averaged on the circle (as unit vectors), never arithmetically, or two
+/// northerlies either side of north (350 and 10) become a southerly (180).
+///
+/// The names are the ones the configured models use (NBM / NDFD `WDIR`, GFS-Wave `WDIR`, `WVDIR`,
+/// `SWDIR`, `DIRPW`, plus the GRIB abbreviations `DIRSW`, `DIRC`) and any `*_DIRECTION` name;
+/// the same list as `wms-api`'s `rendering::resampling::is_direction_parameter`.
+pub fn is_direction_parameter(parameter: &str) -> bool {
+    let upper = parameter.to_ascii_uppercase();
+    ["WDIR", "WVDIR", "SWDIR", "DIRPW", "DIRSW", "DIRC"].contains(&upper.as_str())
+        || upper.ends_with("_DIRECTION")
+}
+
+/// Whether the overview (pyramid) levels of a dataset may be used to answer a request.
+/// `method` is the method the levels were built with, as the multiscale metadata records it
+/// (`MultiscaleMetadata::downsample_method`: "mean", "max", "nearest", "circular", ...).
+///
+/// - a categorical parameter: never (see [`is_categorical_parameter`]);
+/// - a direction: only levels built on the circle or by picking a cell. Grids ingested before
+///   directions had their own method hold arithmetic means in their levels (180 where the wind is
+///   northerly) and stay in storage until they expire;
+/// - anything else: yes.
+pub fn overviews_usable(parameter: &str, method: &str) -> bool {
+    if is_categorical_parameter(parameter) {
+        return false;
+    }
+    if is_direction_parameter(parameter) {
+        return method.eq_ignore_ascii_case("circular") || method.eq_ignore_ascii_case("nearest");
+    }
+    true
 }
 
 /// Parameters whose values are category CODES or on/off flags, not quantities: they must be read
@@ -70,9 +111,34 @@ impl DownsampleMethod {
             return DownsampleMethod::Max;
         }
 
+        // Directions in degrees are averaged on the circle
+        if is_direction_parameter(parameter) {
+            return DownsampleMethod::Circular;
+        }
+
         // Most weather data benefits from averaging
         // Temperature, humidity, pressure, wind components, etc.
         DownsampleMethod::Mean
+    }
+
+    /// The method a dataset's overview levels are really built with, given the method the
+    /// caller asked for (a model config's `downsample:` value, or [`Self::for_parameter`]).
+    ///
+    /// A direction parameter asked to be reduced arithmetically (`mean`, `max`, `min`: the model
+    /// configs say `mean` for `WDIR` / `WVDIR` / `DIRPW`) is reduced on the circle instead;
+    /// `nearest` and `circular` are kept, and so is every method of every other parameter.
+    /// [`crate::writer::ZarrWriter::write_multiscale`] applies this, so no ingestion path can
+    /// store arithmetic means of directions.
+    pub fn for_dataset(parameter: &str, requested: DownsampleMethod) -> Self {
+        if is_direction_parameter(parameter)
+            && !matches!(
+                requested,
+                DownsampleMethod::Nearest | DownsampleMethod::Circular
+            )
+        {
+            return DownsampleMethod::Circular;
+        }
+        requested
     }
 }
 
@@ -127,7 +193,9 @@ pub fn downsample_2x(
             let result = match method {
                 DownsampleMethod::Mean => mean_of_block(v00, v10, v01, v11),
                 DownsampleMethod::Max => max_of_block(v00, v10, v01, v11),
+                DownsampleMethod::Min => min_of_block(v00, v10, v01, v11),
                 DownsampleMethod::Nearest => v00, // Top-left value
+                DownsampleMethod::Circular => circular_mean(&[v00, v10, v01, v11]),
             };
 
             output[out_y * new_width + out_x] = result;
@@ -187,6 +255,57 @@ fn max_of_block(v00: f32, v10: f32, v01: f32, v11: f32) -> f32 {
     }
 }
 
+/// Calculate minimum of a 2x2 block, handling NaN values.
+///
+/// If all values are NaN, returns NaN.
+/// Otherwise, returns the minimum of valid (non-NaN) values.
+#[inline]
+fn min_of_block(v00: f32, v10: f32, v01: f32, v11: f32) -> f32 {
+    // f32::min returns the other operand when one is NaN, so NaN survives only if all four are
+    v00.min(v10).min(v01).min(v11)
+}
+
+/// Circular mean of directions in degrees, ignoring NaN: the direction of the sum of their unit
+/// vectors, in `[0, 360)`. NaN if none is valid. Where the vectors cancel (180 and 0: there is
+/// no mean direction) the first valid value is returned, so the answer is always a direction
+/// that occurs in the input rather than an arbitrary one.
+pub fn circular_mean(values: &[f32]) -> f32 {
+    circular_weighted_mean(values.iter().map(|v| (*v, 1.0)))
+}
+
+/// Weighted circular mean of directions in degrees: each `(direction, weight)` contributes a
+/// vector of length `weight`. NaN directions and non-positive weights are skipped. This is the
+/// interpolation of a direction between grid cells (weights = the bilinear weights) as well as
+/// the mean of a block (equal weights). See [`circular_mean`] for the degenerate cases.
+pub fn circular_weighted_mean(values: impl IntoIterator<Item = (f32, f64)>) -> f32 {
+    let (mut sin_sum, mut cos_sum) = (0.0f64, 0.0f64);
+    let mut first_valid = f32::NAN;
+    for (v, weight) in values {
+        if v.is_nan() || weight.is_nan() || weight <= 0.0 {
+            continue;
+        }
+        if first_valid.is_nan() {
+            first_valid = v;
+        }
+        let radians = (v as f64).to_radians();
+        sin_sum += weight * radians.sin();
+        cos_sum += weight * radians.cos();
+    }
+    if first_valid.is_nan() {
+        return f32::NAN;
+    }
+    if sin_sum.hypot(cos_sum) < 1e-9 {
+        return first_valid;
+    }
+    let degrees = sin_sum.atan2(cos_sum).to_degrees().rem_euclid(360.0) as f32;
+    // -1e-7 degrees folds to 359.9999999, which is 360.0 as an f32
+    if degrees >= 360.0 {
+        0.0
+    } else {
+        degrees
+    }
+}
+
 /// Result of pyramid generation for a single level.
 #[derive(Debug, Clone)]
 pub struct PyramidLevelData {
@@ -234,8 +353,11 @@ pub fn generate_pyramid(
         scale: 1,
     });
 
-    // Generate downsampled levels
-    let mut current_data = data.to_vec();
+    // Generate downsampled levels. Each level is made from the one before it, borrowed where it
+    // already lives: level 1 from the caller's native grid, level n+1 from level n in `levels`.
+    // Nothing is copied, so the extra memory is the levels themselves (under 1/3 of the native
+    // grid); a `data.to_vec()` here and a clone per level once made it 1.5 x native (2.9 GB for a
+    // full-disk GOES band-2 grid).
     let mut current_width = width;
     let mut current_height = height;
     let mut current_level = 0u32;
@@ -256,21 +378,24 @@ pub fn generate_pyramid(
         }
 
         // Downsample
+        let source: &[f32] = match levels.last() {
+            Some(previous) if previous.level > 0 => &previous.data,
+            _ => data,
+        };
         let (new_data, new_width, new_height) =
-            downsample_2x(&current_data, current_width, current_height, method);
+            downsample_2x(source, current_width, current_height, method);
 
         current_level += 1;
         current_scale *= 2;
 
         levels.push(PyramidLevelData {
-            data: new_data.clone(),
+            data: new_data,
             width: new_width,
             height: new_height,
             level: current_level,
             scale: current_scale,
         });
 
-        current_data = new_data;
         current_width = new_width;
         current_height = new_height;
     }
@@ -429,6 +554,75 @@ mod tests {
             DownsampleMethod::for_parameter("PRATE"),
             DownsampleMethod::Mean
         );
+    }
+
+    #[test]
+    fn min_keeps_the_lowest_valid_cell_and_has_the_configs_name() {
+        let n = f32::NAN;
+        let block = |v: [f32; 4]| downsample_2x(&v, 2, 2, DownsampleMethod::Min).0[0];
+        assert_eq!(block([10_000.0, 200.0, 8_000.0, 9_000.0]), 200.0); // a fog patch survives
+        assert_eq!(block([n, 3.0, n, 5.0]), 3.0);
+        assert_eq!(block([-2.0, n, n, n]), -2.0);
+        assert!(block([n; 4]).is_nan());
+        // the word the model configs use (`downsample: min`) names it
+        assert_eq!(
+            serde_json::from_value::<DownsampleMethod>(serde_json::json!("min")).unwrap(),
+            DownsampleMethod::Min
+        );
+        assert_eq!(format!("{:?}", DownsampleMethod::Min).to_lowercase(), "min");
+    }
+
+    #[test]
+    fn directions_are_averaged_on_the_circle() {
+        for name in ["WDIR", "wdir", "WVDIR", "SWDIR", "DIRPW", "wind_direction"] {
+            assert!(is_direction_parameter(name), "{name}");
+            assert_eq!(
+                DownsampleMethod::for_parameter(name),
+                DownsampleMethod::Circular
+            );
+            // a config that says mean / max cannot make it arithmetic; nearest is kept
+            assert_eq!(
+                DownsampleMethod::for_dataset(name, DownsampleMethod::Mean),
+                DownsampleMethod::Circular
+            );
+            assert_eq!(
+                DownsampleMethod::for_dataset(name, DownsampleMethod::Nearest),
+                DownsampleMethod::Nearest
+            );
+        }
+        for name in ["WIND", "GUST", "UGRD", "TMP", "DIRECT_RADIATION", "WDIR2"] {
+            assert!(!is_direction_parameter(name), "{name}");
+            assert_eq!(
+                DownsampleMethod::for_dataset(name, DownsampleMethod::Mean),
+                DownsampleMethod::Mean
+            );
+        }
+
+        let block = |v: [f32; 4]| downsample_2x(&v, 2, 2, DownsampleMethod::Circular).0[0];
+        let near = |got: f32, want: f32| {
+            let d = (got - want).abs();
+            assert!(d.min(360.0 - d) < 1e-3, "{got} vs {want}");
+            assert!((0.0..360.0).contains(&got), "{got} is not in [0, 360)");
+        };
+        near(block([350.0, 10.0, 350.0, 10.0]), 0.0);
+        near(block([355.0, 5.0, 15.0, 5.0]), 5.0);
+        near(block([90.0, 90.0, 90.0, 90.0]), 90.0);
+        near(block([170.0, 190.0, 170.0, 190.0]), 180.0);
+        // missing cells are left out; an all-missing block is missing
+        near(block([f32::NAN, 10.0, 350.0, f32::NAN]), 0.0);
+        assert!(block([f32::NAN; 4]).is_nan());
+        // opposite directions have no mean: one of them is kept
+        let opposed = block([0.0, 180.0, 0.0, 180.0]);
+        assert!(opposed == 0.0 || opposed == 180.0, "{opposed}");
+    }
+
+    #[test]
+    fn old_arithmetic_overviews_of_directions_are_not_usable() {
+        assert!(!overviews_usable("WDIR", "mean"));
+        assert!(overviews_usable("WDIR", "circular"));
+        assert!(overviews_usable("WDIR", "nearest"));
+        assert!(overviews_usable("TMP", "mean"));
+        assert!(!overviews_usable("PRECIP_FLAG", "nearest"));
     }
 
     #[test]

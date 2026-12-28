@@ -183,21 +183,7 @@ impl StormEventCatalog {
 
     /// Run the storm-events schema migration (idempotent).
     pub async fn migrate(&self) -> WmsResult<()> {
-        use crate::catalog::STORM_EVENTS_SCHEMA_SQL;
-
-        for statement in STORM_EVENTS_SCHEMA_SQL.split(';') {
-            let trimmed = statement.trim();
-            if !trimmed.is_empty() {
-                sqlx::query(trimmed)
-                    .execute(&self.pool)
-                    .await
-                    .map_err(|e| {
-                        WmsError::DatabaseError(format!("Storm events migration failed: {}", e))
-                    })?;
-            }
-        }
-
-        Ok(())
+        crate::catalog::migrate_storm_events_schema(&self.pool).await
     }
 
     /// Upsert a single storm event.
@@ -516,6 +502,9 @@ impl StormEventCatalog {
     /// County aggregate counts for an event type over a year range, joined to
     /// `tiger_counties` for name + (optionally simplified) boundary geometry.
     ///
+    /// One row per county comes back from the database (see [`county_counts_sql`]),
+    /// ordered by FIPS.
+    ///
     /// `bbox` and `state` are optional filters. `geometry_tolerance` controls
     /// `ST_SimplifyPreserveTopology`; pass `None` to omit geometry entirely.
     #[allow(clippy::too_many_arguments)]
@@ -531,35 +520,7 @@ impl StormEventCatalog {
         let (min_lon, min_lat, max_lon, max_lat) = bbox.unwrap_or((-180.0, -90.0, 180.0, 90.0));
         let has_bbox = bbox.is_some();
 
-        // Geometry expression: either simplified GeoJSON or NULL.
-        let geom_select = if geometry_tolerance.is_some() {
-            "ST_AsGeoJSON(ST_SimplifyPreserveTopology(c.geom, $8))"
-        } else {
-            "NULL::text"
-        };
-
-        let sql = format!(
-            r#"
-            SELECT
-                m.county_fips,
-                c.name AS county_name,
-                c.state_abbr,
-                m.event_type,
-                m.year,
-                m.count,
-                {geom} AS geometry_geojson
-            FROM mv_county_event_counts m
-            LEFT JOIN tiger_counties c ON c.geoid = m.county_fips
-            WHERE m.event_type = $1
-              AND ($2::int IS NULL OR m.year >= $2)
-              AND ($3::int IS NULL OR m.year <= $3)
-              AND ($4::text IS NULL OR c.state_abbr = $4)
-              AND (NOT $5 OR (c.geom IS NOT NULL AND
-                   ST_Intersects(c.geom, ST_MakeEnvelope($6, $7, $9, $10, 4326))))
-            ORDER BY m.county_fips, m.year
-            "#,
-            geom = geom_select,
-        );
+        let sql = county_counts_sql(geometry_tolerance.is_some());
 
         let rows = sqlx::query_as::<_, CountyCountRow>(&sql)
             .bind(event_type)
@@ -576,26 +537,8 @@ impl StormEventCatalog {
             .await
             .map_err(|e| WmsError::DatabaseError(format!("County counts query failed: {}", e)))?;
 
-        // Fold per-(county,year) rows into per-county aggregates.
-        let mut out: indexmap_lite::OrderedMap = indexmap_lite::OrderedMap::new();
-        for r in rows {
-            let entry = out.entry(r.county_fips.clone(), || CountyAggregate {
-                county_fips: r.county_fips.clone(),
-                name: r.county_name.clone(),
-                state: r.state_abbr.clone(),
-                event_type: r.event_type.clone(),
-                total: 0,
-                by_year: std::collections::BTreeMap::new(),
-                geometry_geojson: r.geometry_geojson.clone(),
-            });
-            entry.total += r.count;
-            *entry.by_year.entry(r.year.to_string()).or_insert(0) += r.count;
-            if entry.geometry_geojson.is_none() {
-                entry.geometry_geojson = r.geometry_geojson.clone();
-            }
-        }
-
-        Ok(out.into_values())
+        // One row per county already (the database aggregated the years).
+        Ok(rows.into_iter().map(CountyAggregate::from).collect())
     }
 
     /// Refresh the county-aggregate materialized view (monthly exposure).
@@ -674,16 +617,96 @@ impl From<StormEventRow> for StormEventFeature {
     }
 }
 
-/// Row type for county-aggregate queries.
+/// The query behind [`StormEventCatalog::get_county_counts`] (WX-142).
+///
+/// The database aggregates: `counts` folds `mv_county_event_counts` (unique on county,
+/// event type, year) to ONE row per county with the total and a `{"year": count}` object,
+/// and only then joins `tiger_counties`, so each county's name and geometry are read, and
+/// its boundary simplified, once. The result is bounded by the number of counties (about
+/// 3.2k) instead of counties x years, each row repeating the geometry.
+///
+/// Binds: `$1` event type, `$2`/`$3` first/last year (NULL: open), `$4` state (NULL: any),
+/// `$5` whether the bbox `$6, $7, $9, $10` applies, `$8` simplify tolerance (bound even
+/// when `with_geometry` is false, in which case the geometry column is NULL).
+///
+/// NOT RUN AGAINST POSTGRES/POSTGIS by the tests here (shape only).
+fn county_counts_sql(with_geometry: bool) -> String {
+    // Both forms are the ones the previous query used (`$8` is bound in either case).
+    let geom = if with_geometry {
+        "ST_AsGeoJSON(ST_SimplifyPreserveTopology(c.geom, $8))"
+    } else {
+        "NULL::text"
+    };
+    format!(
+        r#"
+            WITH counts AS (
+                SELECT
+                    m.county_fips,
+                    m.event_type,
+                    SUM(m.count)::bigint AS total,
+                    jsonb_object_agg(m.year::text, m.count) AS by_year
+                FROM mv_county_event_counts m
+                WHERE m.event_type = $1
+                  AND ($2::int IS NULL OR m.year >= $2)
+                  AND ($3::int IS NULL OR m.year <= $3)
+                GROUP BY m.county_fips, m.event_type
+            )
+            SELECT
+                a.county_fips,
+                c.name AS county_name,
+                c.state_abbr,
+                a.event_type,
+                a.total,
+                a.by_year,
+                {geom} AS geometry_geojson
+            FROM counts a
+            LEFT JOIN tiger_counties c ON c.geoid = a.county_fips
+            WHERE ($4::text IS NULL OR c.state_abbr = $4)
+              AND (NOT $5 OR (c.geom IS NOT NULL AND
+                   ST_Intersects(c.geom, ST_MakeEnvelope($6, $7, $9, $10, 4326))))
+            ORDER BY a.county_fips
+            "#
+    )
+}
+
+/// Row type for county-aggregate queries: one row per county.
 #[derive(sqlx::FromRow)]
 struct CountyCountRow {
     county_fips: String,
     county_name: Option<String>,
     state_abbr: Option<String>,
     event_type: String,
-    year: i32,
-    count: i64,
+    total: i64,
+    /// `{"2019": 3, "2020": 1}` as built by `jsonb_object_agg`.
+    by_year: serde_json::Value,
     geometry_geojson: Option<String>,
+}
+
+impl From<CountyCountRow> for CountyAggregate {
+    fn from(r: CountyCountRow) -> Self {
+        let by_year = match r.by_year {
+            serde_json::Value::Object(years) => years
+                .into_iter()
+                .filter_map(|(year, count)| {
+                    // counts are bigint; tolerate a numeric rendered as 3.0
+                    let count = count
+                        .as_i64()
+                        .or_else(|| count.as_f64().map(|c| c as i64))?;
+                    Some((year, count))
+                })
+                .collect(),
+            _ => std::collections::BTreeMap::new(),
+        };
+        CountyAggregate {
+            county_fips: r.county_fips,
+            name: r.county_name,
+            state: r.state_abbr,
+            event_type: r.event_type,
+            total: r.total,
+            by_year,
+            geometry_geojson: r.geometry_geojson,
+        }
+    }
 }
 
 /// Parse a year out of a datetime for aggregate filtering.
@@ -691,43 +714,147 @@ pub fn year_of(dt: DateTime<Utc>) -> i32 {
     dt.year()
 }
 
-/// Minimal insertion-ordered map so county aggregates keep a stable order
-/// without pulling in a new dependency.
-mod indexmap_lite {
-    use super::CountyAggregate;
-    use std::collections::HashMap;
+#[cfg(test)]
+mod county_counts_tests {
+    use super::*;
 
-    pub struct OrderedMap {
-        order: Vec<String>,
-        map: HashMap<String, CountyAggregate>,
+    /// Text between the first `open` and its matching `)`.
+    fn body_after<'a>(sql: &'a str, open: &str) -> &'a str {
+        let start = sql.find(open).expect(open) + open.len();
+        let mut depth = 1;
+        for (i, c) in sql[start..].char_indices() {
+            match c {
+                '(' => depth += 1,
+                ')' => depth -= 1,
+                _ => {}
+            }
+            if depth == 0 {
+                return &sql[start..start + i];
+            }
+        }
+        panic!("unbalanced: {sql}");
     }
 
-    impl OrderedMap {
-        pub fn new() -> Self {
-            Self {
-                order: Vec::new(),
-                map: HashMap::new(),
+    #[test]
+    fn the_database_aggregates_per_county_and_reads_each_geometry_once() {
+        // WX-142 (7a). SHAPE ONLY: this query has NOT been run against Postgres/PostGIS.
+        for with_geometry in [true, false] {
+            let sql = county_counts_sql(with_geometry);
+            assert_eq!(sql.matches('(').count(), sql.matches(')').count(), "{sql}");
+            assert!(!sql.contains('{') && !sql.contains('}'), "{sql}");
+
+            // the aggregation: per county, years folded in SQL, no geometry in sight
+            let cte = body_after(&sql, "WITH counts AS (");
+            assert!(cte.contains("GROUP BY m.county_fips, m.event_type"));
+            assert!(cte.contains("SUM(m.count)::bigint AS total"));
+            assert!(cte.contains("jsonb_object_agg(m.year::text, m.count) AS by_year"));
+            assert!(cte.contains("m.event_type = $1"));
+            assert!(cte.contains("($2::int IS NULL OR m.year >= $2)"));
+            assert!(cte.contains("($3::int IS NULL OR m.year <= $3)"));
+            assert!(!cte.contains("tiger_counties") && !cte.contains("geom"));
+
+            // the outer select: one row per aggregated county, joined to its county once
+            let outer = &sql[sql.find(cte).unwrap() + cte.len()..];
+            assert!(outer.contains("FROM counts a"));
+            assert_eq!(
+                outer
+                    .matches("JOIN tiger_counties c ON c.geoid = a.county_fips")
+                    .count(),
+                1
+            );
+            assert!(!outer.contains("m.year") && !outer.contains("mv_county_event_counts"));
+            assert!(!outer.contains("GROUP BY"));
+            assert!(outer.contains("ORDER BY a.county_fips"));
+            assert!(
+                !sql.contains("LIMIT"),
+                "bounded by aggregation, not truncated"
+            );
+            // the filters the handler relies on are still there
+            assert!(outer.contains("($4::text IS NULL OR c.state_abbr = $4)"));
+            assert!(outer.contains("ST_Intersects(c.geom, ST_MakeEnvelope($6, $7, $9, $10, 4326))"));
+            assert_eq!(
+                outer.contains("ST_SimplifyPreserveTopology(c.geom, $8)"),
+                with_geometry
+            );
+            assert_eq!(
+                sql.matches("ST_AsGeoJSON").count(),
+                usize::from(with_geometry)
+            );
+            // every bind is referenced ($8, the tolerance, only when geometry is wanted:
+            // as in the query this replaces)
+            for n in (1..=10).filter(|n| with_geometry || *n != 8) {
+                let placeholder = format!("${n}");
+                let used = sql.match_indices(&placeholder).any(|(i, _)| {
+                    !sql[i + placeholder.len()..].starts_with(|c: char| c.is_ascii_digit())
+                });
+                assert!(used, "{placeholder} unused in: {sql}");
+            }
+            // the columns the row type reads
+            for column in [
+                "a.county_fips",
+                "AS county_name",
+                "c.state_abbr",
+                "a.event_type",
+                "a.total",
+                "a.by_year",
+                "AS geometry_geojson",
+            ] {
+                assert!(outer.contains(column), "{column}");
             }
         }
+    }
 
-        pub fn entry(
-            &mut self,
-            key: String,
-            default: impl FnOnce() -> CountyAggregate,
-        ) -> &mut CountyAggregate {
-            if !self.map.contains_key(&key) {
-                self.order.push(key.clone());
-                self.map.insert(key.clone(), default());
-            }
-            self.map.get_mut(&key).unwrap()
-        }
+    #[test]
+    fn a_county_row_maps_to_the_aggregate_callers_expect() {
+        let row = CountyCountRow {
+            county_fips: "40109".to_string(),
+            county_name: Some("Oklahoma".to_string()),
+            state_abbr: Some("OK".to_string()),
+            event_type: "tornado".to_string(),
+            total: 6,
+            by_year: serde_json::json!({"2021": 2, "2019": 3, "2020": 1.0}),
+            geometry_geojson: Some(r#"{"type":"Polygon","coordinates":[]}"#.to_string()),
+        };
+        let county = CountyAggregate::from(row);
+        assert_eq!(county.total, 6);
+        assert_eq!(
+            county
+                .by_year
+                .iter()
+                .map(|(y, c)| (y.as_str(), *c))
+                .collect::<Vec<_>>(),
+            [("2019", 3), ("2020", 1), ("2021", 2)],
+            "years as strings, ascending"
+        );
+        // the JSON shape of the old per-row fold
+        let json = serde_json::to_value(&county).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "county_fips": "40109",
+                "name": "Oklahoma",
+                "state": "OK",
+                "event_type": "tornado",
+                "total": 6,
+                "by_year": {"2019": 3, "2020": 1, "2021": 2},
+                "geometry_geojson": "{\"type\":\"Polygon\",\"coordinates\":[]}"
+            })
+        );
 
-        pub fn into_values(mut self) -> Vec<CountyAggregate> {
-            self.order
-                .into_iter()
-                .filter_map(|k| self.map.remove(&k))
-                .collect()
-        }
+        // a county missing from tiger_counties, geometry not requested
+        let row = CountyCountRow {
+            county_fips: "02999".to_string(),
+            county_name: None,
+            state_abbr: None,
+            event_type: "hail".to_string(),
+            total: 1,
+            by_year: serde_json::json!({"2024": 1}),
+            geometry_geojson: None,
+        };
+        let json = serde_json::to_value(CountyAggregate::from(row)).unwrap();
+        assert!(json.get("geometry_geojson").is_none());
+        assert_eq!(json["name"], serde_json::Value::Null);
+        assert_eq!(json["by_year"]["2024"], 1);
     }
 }
 /// The upsert behind [`StormEventCatalog::upsert_event`] and the batch, on any executor (the pool

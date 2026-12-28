@@ -21,6 +21,48 @@ use crate::types::{
     AxisInfo, BoundingBox, MultiscaleMetadata, ProjectionType, PyramidLevel, RowOrigin,
 };
 
+/// Array attribute holding a token that is unique to one write of the array.
+///
+/// A dataset re-ingested to the same storage path (MRMS QPE Pass2 replacing Pass1, a corrected
+/// re-download) has the same model, run, parameter, level and shape as the one it replaces, so
+/// its `zarr.json` would be byte-identical and a reader could not tell the two apart. This
+/// attribute makes every write's metadata differ; readers key their chunk cache on it (see
+/// `crate::cache::dataset_version`).
+pub const WRITE_ID_ATTRIBUTE: &str = "write_id";
+
+/// Array attribute (`true`) by which a writer promises that the array's shard object is stored
+/// whatever the data, even when every cell is the fill value (zarrs otherwise stores nothing
+/// for an all-fill chunk). For such an array a missing shard object means the DATA is missing
+/// (a half-deleted or half-uploaded dataset), not that the grid is empty, and readers report
+/// `DataUnavailable` instead of an all-missing grid.
+pub const SHARD_ALWAYS_STORED_ATTRIBUTE: &str = "shard_always_stored";
+
+/// Codec options of the sharded writers: the shard is stored even when it is all fill value
+/// (see [`SHARD_ALWAYS_STORED_ATTRIBUTE`]). All-fill inner chunks are still left out of the
+/// shard by the sharding codec, so an empty grid costs one small object (the shard index).
+fn always_store_shard() -> zarrs::array::codec::CodecOptions {
+    let mut options = zarrs::array::codec::CodecOptions::default();
+    options.set_store_empty_chunks(true);
+    options
+}
+
+/// A token no other write of any array shares: wall-clock nanoseconds, process id and a
+/// per-process counter. For [`WRITE_ID_ATTRIBUTE`].
+pub fn new_write_id() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!(
+        "{:x}-{:x}-{:x}",
+        nanos,
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
 /// Helper for serde to skip NaN values.
 fn is_nan_f32(v: &f32) -> bool {
     v.is_nan()
@@ -163,11 +205,6 @@ impl ZarrWriter {
             forecast_hour,
         )?;
 
-        // Store metadata
-        array
-            .store_metadata()
-            .map_err(|e| GridProcessorError::StorageError(e.to_string()))?;
-
         // Write data
         let subset =
             ArraySubset::new_with_start_shape(vec![0, 0], vec![height as u64, width as u64])
@@ -175,6 +212,12 @@ impl ZarrWriter {
 
         array
             .store_array_subset_elements(&subset, data)
+            .map_err(|e| GridProcessorError::StorageError(e.to_string()))?;
+
+        // Store the metadata LAST: `zarr.json` (with its fresh `write_id`) is what readers take
+        // a dataset's version from, so it must only change once the data it describes is there.
+        array
+            .store_metadata()
             .map_err(|e| GridProcessorError::StorageError(e.to_string()))?;
 
         // Calculate bytes written (approximate)
@@ -238,6 +281,10 @@ impl ZarrWriter {
         attrs.insert(
             "bbox".to_string(),
             serde_json::json!([bbox.min_lon, bbox.min_lat, bbox.max_lon, bbox.max_lat]),
+        );
+        attrs.insert(
+            WRITE_ID_ATTRIBUTE.to_string(),
+            serde_json::json!(new_write_id()),
         );
 
         // Create chunk grid
@@ -359,6 +406,14 @@ impl ZarrWriter {
             "bbox".to_string(),
             serde_json::json!([bbox.min_lon, bbox.min_lat, bbox.max_lon, bbox.max_lat]),
         );
+        attrs.insert(
+            WRITE_ID_ATTRIBUTE.to_string(),
+            serde_json::json!(new_write_id()),
+        );
+        attrs.insert(
+            SHARD_ALWAYS_STORED_ATTRIBUTE.to_string(),
+            serde_json::json!(true),
+        );
 
         // Create chunk grid for shard
         let chunk_grid: zarrs::array::ChunkGrid = shard_shape
@@ -379,18 +434,19 @@ impl ZarrWriter {
             .build(store, path)
             .map_err(|e| GridProcessorError::StorageError(e.to_string()))?;
 
-        // Store metadata
-        array
-            .store_metadata()
-            .map_err(|e| GridProcessorError::StorageError(e.to_string()))?;
-
         // Write data
         let subset =
             ArraySubset::new_with_start_shape(vec![0, 0], vec![height as u64, width as u64])
                 .map_err(|e| GridProcessorError::StorageError(e.to_string()))?;
 
         array
-            .store_array_subset_elements(&subset, data)
+            .store_array_subset_elements_opt(&subset, data, &always_store_shard())
+            .map_err(|e| GridProcessorError::StorageError(e.to_string()))?;
+
+        // Store the metadata LAST: `zarr.json` (with its fresh `write_id`) is what readers take
+        // a dataset's version from, so it must only change once the data it describes is there.
+        array
+            .store_metadata()
             .map_err(|e| GridProcessorError::StorageError(e.to_string()))?;
 
         // Calculate bytes written
@@ -492,6 +548,11 @@ impl ZarrWriter {
     ) -> Result<MultiscaleWriteResult> {
         let store = Arc::new(storage);
         let chunk_size = self.config.zarr_chunk_size;
+
+        // A direction (WDIR, WVDIR, ...) is never reduced arithmetically, whatever was asked for
+        // (the model configs say `mean`): its levels are built on the circle, and the metadata
+        // records that, which is how readers tell them from the arithmetic levels of older grids.
+        let downsample_method = DownsampleMethod::for_dataset(parameter, downsample_method);
 
         // Calculate native resolution (the bbox spans first to last grid point)
         let native_resolution = (
@@ -699,6 +760,14 @@ impl ZarrWriter {
             serde_json::json!(pyramid_level),
         );
         attrs.insert("scale".to_string(), serde_json::json!(scale));
+        attrs.insert(
+            WRITE_ID_ATTRIBUTE.to_string(),
+            serde_json::json!(new_write_id()),
+        );
+        attrs.insert(
+            SHARD_ALWAYS_STORED_ATTRIBUTE.to_string(),
+            serde_json::json!(true),
+        );
 
         // Create chunk grid for shard
         let chunk_grid: zarrs::array::ChunkGrid = shard_shape
@@ -719,18 +788,19 @@ impl ZarrWriter {
             .build(storage, path)
             .map_err(|e| GridProcessorError::StorageError(e.to_string()))?;
 
-        // Store metadata
-        array
-            .store_metadata()
-            .map_err(|e| GridProcessorError::StorageError(e.to_string()))?;
-
         // Write data
         let subset =
             ArraySubset::new_with_start_shape(vec![0, 0], vec![height as u64, width as u64])
                 .map_err(|e| GridProcessorError::StorageError(e.to_string()))?;
 
         array
-            .store_array_subset_elements(&subset, data)
+            .store_array_subset_elements_opt(&subset, data, &always_store_shard())
+            .map_err(|e| GridProcessorError::StorageError(e.to_string()))?;
+
+        // Store the metadata LAST: `zarr.json` (with its fresh `write_id`) is what readers take
+        // a dataset's version from, so it must only change once the data it describes is there.
+        array
+            .store_metadata()
             .map_err(|e| GridProcessorError::StorageError(e.to_string()))?;
 
         // Calculate bytes written

@@ -337,7 +337,15 @@ async fn every_cell_of_a_level_holds_the_level_0_field_at_the_place_the_read_giv
                 let mut worst = 0.0f64;
                 for row in 0..region.height {
                     for col in 0..region.width {
+                        // On the grid that goes all the way round, a region next to the 0/360
+                        // seam carries wrap columns (WX-060): the columns in front of 0 degrees
+                        // are the grid's last ones, at the same meridians less 360.
                         let lon = region.bbox.min_lon + col as f64 * region.resolution.0;
+                        let lon = if layout.name == "gfs-like" {
+                            lon.rem_euclid(360.0)
+                        } else {
+                            lon
+                        };
                         let lat = region.bbox.max_lat - row as f64 * region.resolution.1;
                         let got = region.data[row * region.width + col] as f64;
                         worst = worst.max((got - field(lon, lat)).abs());

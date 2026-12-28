@@ -292,6 +292,27 @@ impl Default for BoundingBox {
 }
 
 /// Grid data for a specific region.
+///
+/// # Where the cells are (`bbox` convention)
+///
+/// A region's `bbox` is NOT the outline of its cells, and which of two conventions it follows
+/// depends on where the region came from:
+///
+/// - **Read from a lat/lon grid** ([`crate::GridProcessor::read_region`], and so
+///   `GridDataService::read_region` / `read_area` on GFS, MRMS, ...): *grid-point registered*.
+///   `bbox.min_lon` is the longitude of column 0 and the first row's latitude is `bbox.max_lat`
+///   (north-up grids; `bbox.min_lat` for a south-up one), i.e. cell `(i, j)` is AT
+///   `(min_lon + i * res_x, max_lat - j * res_y)`: see [`Self::lon_of`]. The bbox is nevertheless
+///   `width * res_x` wide and `height * res_y` high, one spacing more than first point to last
+///   point, so `bbox.max_lon` is one spacing east of the last column and `bbox.min_lat` one
+///   spacing south of the last row. Do not add half a cell to label a cell. On a grid that goes
+///   all the way round, a region near the 0/360 seam carries wrap columns and its bbox reaches
+///   past the grid's own longitude range (above 360 or below 0 on a 0-360 grid).
+/// - **Resampled onto a box** ([`crate::NativeWindow::resample`], the EDR / WMS reprojection
+///   of a projected grid): *cell-edge registered*. The bbox is the outline of the pixels and
+///   pixel `(i, j)` is centred at `(min_lon + (i + 0.5) * res_x, max_lat - (j + 0.5) * res_y)`.
+///
+/// The struct does not record which one it is; the producer's documentation does.
 #[derive(Debug, Clone)]
 pub struct GridRegion {
     /// The grid values (row-major order, top-to-bottom).
@@ -300,7 +321,7 @@ pub struct GridRegion {
     pub width: usize,
     /// Height of the region in grid points.
     pub height: usize,
-    /// Geographic bounds of this region.
+    /// Geographic bounds of this region; see the type's documentation for what they bound.
     pub bbox: BoundingBox,
     /// Resolution in degrees per grid point (lon, lat).
     pub resolution: (f64, f64),
@@ -332,16 +353,31 @@ impl GridRegion {
         self.data.get(row * self.width + col).copied()
     }
 
-    /// Get the value at a geographic coordinate using nearest neighbor.
+    /// Longitude of column `col` of a GRID-POINT registered region (one read from a lat/lon
+    /// grid; see the type's documentation): `bbox.min_lon + col * res_x`.
+    pub fn lon_of(&self, col: usize) -> f64 {
+        self.bbox.min_lon + col as f64 * self.resolution.0
+    }
+
+    /// Latitude of row `row` of a GRID-POINT registered region whose first row is its
+    /// northernmost (every lat/lon grid this crate reads north-up): `bbox.max_lat - row * res_y`.
+    pub fn lat_of_north_up(&self, row: usize) -> f64 {
+        self.bbox.max_lat - row as f64 * self.resolution.1
+    }
+
+    /// The value of the grid point nearest to a geographic coordinate, for a GRID-POINT
+    /// registered, north-up region (see the type's documentation). `None` more than half a
+    /// spacing outside the region's points.
+    ///
+    /// (This used to take the `floor` of the offset, the cell-edge reading of the bbox, and so
+    /// answered with the point to the west / north of the nearest one for half of each cell.)
     pub fn get_at_coords(&self, lon: f64, lat: f64) -> Option<f32> {
-        if !self.bbox.contains(lon, lat) {
+        let col = ((lon - self.bbox.min_lon) / self.resolution.0).round();
+        let row = ((self.bbox.max_lat - lat) / self.resolution.1).round();
+        if col.is_nan() || row.is_nan() || col < 0.0 || row < 0.0 {
             return None;
         }
-
-        let col = ((lon - self.bbox.min_lon) / self.resolution.0).floor() as usize;
-        let row = ((self.bbox.max_lat - lat) / self.resolution.1).floor() as usize;
-
-        self.get(col, row)
+        self.get(col as usize, row as usize)
     }
 
     /// Get the total number of grid points.
@@ -508,13 +544,18 @@ impl GridMetadata {
         (chunks_x, chunks_y)
     }
 
-    /// Convert a grid cell index to geographic coordinates (center of cell).
+    /// Geographic coordinates of grid point `(col, row)` of a lat/lon grid.
+    ///
+    /// The bbox runs from the first grid point to the last (see [`Self::resolution`]), so point
+    /// `col` is at `min_lon + col * res_x`. (This used to add half a spacing, the cell-edge
+    /// reading of the bbox, which no reader of this crate uses.) Not meaningful for a projected
+    /// grid, whose points are not on a lat/lon lattice.
     pub fn cell_to_coords(&self, col: usize, row: usize) -> (f64, f64) {
         let (res_x, res_y) = self.resolution();
-        let lon = self.bbox.min_lon + (col as f64 + 0.5) * res_x;
+        let lon = self.bbox.min_lon + col as f64 * res_x;
         let lat = match self.row_origin {
-            RowOrigin::North => self.bbox.max_lat - (row as f64 + 0.5) * res_y,
-            RowOrigin::South => self.bbox.min_lat + (row as f64 + 0.5) * res_y,
+            RowOrigin::North => self.bbox.max_lat - row as f64 * res_y,
+            RowOrigin::South => self.bbox.min_lat + row as f64 * res_y,
         };
         (lon, lat)
     }
@@ -773,6 +814,45 @@ mod tests {
         let level_1 = ms.levels[1].clone();
         ms.levels.retain(|l| l.level != 0);
         assert_eq!(ms.level_bbox(&level_1), None);
+    }
+
+    #[test]
+    fn region_and_grid_helpers_use_the_grid_point_convention() {
+        // a 3 x 2 region read from a 1-degree lat/lon grid: points at lon 10, 11, 12; lat 50, 49
+        let region = GridRegion::new(
+            vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+            3,
+            2,
+            BoundingBox::new(10.0, 48.0, 13.0, 50.0),
+            (1.0, 1.0),
+        );
+        assert_eq!((region.lon_of(0), region.lon_of(2)), (10.0, 12.0));
+        assert_eq!(region.lat_of_north_up(1), 49.0);
+        assert_eq!(region.get_at_coords(10.0, 50.0), Some(1.0));
+        // nearest point, not the one to the west / north
+        assert_eq!(region.get_at_coords(10.6, 50.0), Some(2.0));
+        assert_eq!(region.get_at_coords(11.4, 49.4), Some(5.0));
+        assert_eq!(region.get_at_coords(9.4, 50.0), None);
+        assert_eq!(region.get_at_coords(12.6, 50.0), None);
+        assert_eq!(region.get_at_coords(f64::NAN, 50.0), None);
+
+        let grid = GridMetadata {
+            model: "gfs".to_string(),
+            parameter: "TMP".to_string(),
+            level: "surface".to_string(),
+            units: "K".to_string(),
+            reference_time: Utc::now(),
+            forecast_hour: 0,
+            bbox: BoundingBox::new(0.0, -90.0, 359.75, 90.0),
+            shape: (1440, 721),
+            chunk_shape: (512, 512),
+            num_chunks: (3, 2),
+            fill_value: f32::NAN,
+            row_origin: RowOrigin::North,
+            projection: ProjectionType::Geographic,
+        };
+        assert_eq!(grid.cell_to_coords(0, 0), (0.0, 90.0));
+        assert_eq!(grid.cell_to_coords(1439, 720), (359.75, -90.0));
     }
 
     #[test]

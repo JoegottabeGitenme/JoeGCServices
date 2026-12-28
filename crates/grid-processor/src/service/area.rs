@@ -115,6 +115,7 @@ impl GridDataService {
             &normalize_path(&entry.storage_path),
             &metadata,
             parse_multiscale_metadata(zarr_json),
+            crate::processor::catalog_revision(zarr_json).as_deref(),
             self.factory.chunk_cache(),
             self.factory.config().clone(),
             bbox,
@@ -181,6 +182,7 @@ pub(crate) async fn read_area_from<S>(
     zarr_path: &str,
     metadata: &GridMetadata,
     multiscale: Option<MultiscaleMetadata>,
+    revision: Option<&str>,
     chunk_cache: Arc<RwLock<ChunkCache>>,
     config: GridProcessorConfig,
     bbox: &BoundingBox,
@@ -191,17 +193,24 @@ where
 {
     // A parameter of codes or flags is never answered from an overview level: those hold the
     // codes of other cells, or (for grids ingested before the flags were categorical) fractions.
-    let overview_size = options
-        .output_size
-        .filter(|_| !is_categorical_parameter(&metadata.parameter));
+    // Nor is a direction from levels built by arithmetic mean (grids ingested before directions
+    // were reduced on the circle).
+    let overview_size = options.output_size.filter(|_| {
+        !is_categorical_parameter(&metadata.parameter)
+            && multiscale.as_ref().is_some_and(|m| {
+                crate::downsample::overviews_usable(&metadata.parameter, &m.downsample_method)
+            })
+    });
     // A dataset with only its native level has nothing to choose from
     let multiscale = multiscale.filter(|m| m.num_levels() > 1);
 
+    let native_path = append_level_path(zarr_path, 0);
     let native_level = || {
-        ZarrGridProcessor::with_metadata(
+        ZarrGridProcessor::with_catalog_metadata(
             store.clone(),
-            &append_level_path(zarr_path, 0),
+            &native_path,
             metadata.clone(),
+            revision,
             chunk_cache.clone(),
             config.clone(),
         )
@@ -229,37 +238,52 @@ where
                 return Ok(empty());
             }
 
-            let level = match (&multiscale, overview_size) {
+            let mut level = match (&multiscale, overview_size) {
                 (Some(ms), Some(size)) => footprint.coarsest_level_for(&ms.levels, size),
                 _ => 0,
             };
-            let (processor, scale) = match (level, multiscale) {
-                (level, Some(ms)) if level > 0 => {
-                    let scale = ms.get_level(level).map_or(1.0, |l| l.scale);
-                    let levels = MultiscaleGridProcessorFactory::new(
-                        store.clone(),
-                        zarr_path,
-                        ms,
-                        chunk_cache.clone(),
-                        config.clone(),
-                    )
-                    .with_dataset_metadata(metadata.clone());
-                    (levels.processor_for_level(level)?, scale)
+            // The level chosen, or the next finer one that has its data in the store (a level
+            // half-deleted by retention or half-uploaded by a re-ingest is `DataUnavailable`);
+            // level 0's own error if none has.
+            loop {
+                let opened = match (level, &multiscale) {
+                    (level, Some(ms)) if level > 0 => {
+                        let scale = ms.get_level(level).map_or(1.0, |l| l.scale);
+                        MultiscaleGridProcessorFactory::new(
+                            store.clone(),
+                            zarr_path,
+                            ms.clone(),
+                            chunk_cache.clone(),
+                            config.clone(),
+                        )
+                        .with_dataset_metadata(metadata.clone())
+                        .with_revision(revision.map(str::to_string))
+                        .open_level(level)
+                        .await
+                        .map(|processor| (processor, scale))
+                    }
+                    _ => native_level().await.map(|processor| (processor, 1.0)),
+                };
+                let read = match opened {
+                    Ok((processor, scale)) => processor.read_native_window(&footprint, scale).await,
+                    Err(e) => Err(e),
+                };
+                match read {
+                    Err(e) if e.is_data_unavailable() && level > 0 => {
+                        crate::processor::note_level_fallback(zarr_path, level, &e);
+                        level -= 1;
+                    }
+                    Err(e) => return Err(e),
+                    Ok(Some(window)) => return Ok((AreaData::Window(window), level)),
+                    Ok(None) => return Ok(empty()),
                 }
-                _ => (native_level()?, 1.0),
-            };
-            return Ok(
-                match processor.read_native_window(&footprint, scale).await? {
-                    Some(window) => (AreaData::Window(window), level),
-                    None => empty(),
-                },
-            );
+            }
         }
     }
 
     // Everything else at native resolution: a lat/lon grid for the box, a projected grid whole.
     Ok((
-        AreaData::Region(native_level()?.read_region(bbox).await?),
+        AreaData::Region(native_level().await?.read_region(bbox).await?),
         0,
     ))
 }
@@ -302,6 +326,7 @@ mod tests {
                 "/grid.zarr",
                 &self.metadata,
                 Some(self.multiscale.clone()),
+                None,
                 Arc::new(RwLock::new(ChunkCache::new(256 << 20))),
                 GridProcessorConfig::default(),
                 bbox,

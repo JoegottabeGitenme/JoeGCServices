@@ -13,6 +13,7 @@ pub mod linear_features;
 pub mod nws_alerts;
 pub mod object_store;
 pub mod observations;
+pub mod run_completeness;
 pub mod segment_conditions;
 pub mod stations_bootstrap;
 pub mod storm_events;

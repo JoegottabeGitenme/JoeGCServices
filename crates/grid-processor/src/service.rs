@@ -43,7 +43,8 @@ use crate::error::{GridProcessorError, Result};
 use crate::factory::GridProcessorFactory;
 use crate::minio_storage::{MinioConfig, MinioStorage};
 use crate::processor::{
-    parse_multiscale_metadata, GridProcessor, MultiscaleGridProcessorFactory, ZarrGridProcessor,
+    catalog_revision, parse_multiscale_metadata, GridProcessor, MultiscaleGridProcessorFactory,
+    ZarrGridProcessor,
 };
 use crate::query::{DatasetQuery, PointValue, TimeSpecification};
 use crate::types::{BoundingBox, CacheStats, GridMetadata, GridRegion};
@@ -180,7 +181,14 @@ impl GridDataService {
 
         // Read the region
         if let (Some(ms_meta), Some(out_size)) = (multiscale_meta, output_size) {
-            if ms_meta.num_levels() > 1 {
+            // Overview levels that hold something else than the parameter's values (codes of
+            // other cells, arithmetic means of directions) are never read.
+            if ms_meta.num_levels() > 1
+                && crate::downsample::overviews_usable(
+                    &zarr_meta.parameter,
+                    &ms_meta.downsample_method,
+                )
+            {
                 // Use pyramid-aware loading
                 let ms_factory = MultiscaleGridProcessorFactory::new(
                     store,
@@ -188,7 +196,8 @@ impl GridDataService {
                     ms_meta,
                     self.factory.chunk_cache(),
                     self.factory.config().clone(),
-                );
+                )
+                .with_revision(catalog_revision(zarr_json));
 
                 let (region, _level) = ms_factory.read_region_for_output(bbox, out_size).await?;
                 return Ok(region);
@@ -198,13 +207,15 @@ impl GridDataService {
         // Standard loading (native resolution)
         let level_path = append_level_path(&zarr_path, 0);
         let grid_metadata = GridMetadata::from(&zarr_meta);
-        let processor = ZarrGridProcessor::with_metadata(
+        let processor = ZarrGridProcessor::with_catalog_metadata(
             store,
             &level_path,
             grid_metadata,
+            catalog_revision(zarr_json).as_deref(),
             self.factory.chunk_cache(),
             self.factory.config().clone(),
-        )?;
+        )
+        .await?;
         processor.read_region(bbox).await
     }
 
@@ -821,8 +832,17 @@ async fn point_from_entry(
     let level_path = append_level_path(&zarr_path, 0);
 
     let grid_metadata = GridMetadata::from(&zarr_meta);
-    let processor =
-        ZarrGridProcessor::with_metadata(store, &level_path, grid_metadata, chunk_cache, config)?;
+    // Built from the remembered metadata document when this revision of the dataset was opened
+    // before: a point answered from cached chunks then costs no store round trip at all.
+    let processor = ZarrGridProcessor::with_catalog_metadata(
+        store,
+        &level_path,
+        grid_metadata,
+        catalog_revision(zarr_json).as_deref(),
+        chunk_cache,
+        config,
+    )
+    .await?;
 
     // Query the point. Category codes are read from the nearest cell: interpolating between two
     // codes produces a code that does not exist.

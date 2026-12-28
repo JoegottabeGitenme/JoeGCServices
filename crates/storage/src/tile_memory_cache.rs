@@ -5,9 +5,14 @@
 //!
 //! ## Memory-Based Eviction
 //!
-//! The cache uses memory-based eviction rather than entry count. When the
-//! cache exceeds its configured memory limit, it evicts ~5% of entries
-//! (by memory) in a batch to make room for new tiles.
+//! The cache uses memory-based eviction rather than entry count. When a new
+//! tile would take the cache over its configured memory limit, it evicts ~5%
+//! of the limit at a time, least recently used first, until the tile fits. The
+//! accounted size therefore never exceeds the limit.
+//!
+//! What is accounted is the tile payload only. The key, the entry header and
+//! the LRU/hash-map nodes (a few hundred bytes per entry) are not, so with many
+//! very small tiles real memory use is a multiple of `size_bytes`.
 //!
 //! ## Metrics
 //!
@@ -26,12 +31,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::RwLock;
-use tracing::info;
+use tracing::{debug, info};
 
 /// In-memory LRU cache for rendered tiles.
 ///
 /// Design considerations:
-/// - RwLock for concurrent reads (common case: cache hits)
+/// - One lock for the whole cache. A hit is a write too (it moves the entry to
+///   the front of the LRU order), so reads take the write lock and do not run
+///   concurrently; the critical section is a hash lookup and a `Bytes` clone.
 /// - Memory-based eviction when size exceeds limit
 /// - Batch eviction (5% at a time) for efficiency during bursts
 /// - TTL enforcement on read (lazy expiration)
@@ -185,29 +192,39 @@ impl TileMemoryCache {
 
     /// Store tile in cache.
     ///
-    /// If the cache would exceed its memory limit, a batch eviction is triggered
-    /// first, removing ~5% of entries (by memory) to make room.
+    /// The cache never holds more than its memory limit: least recently used entries are
+    /// evicted, in batches of ~5% of the limit, until the new tile fits. A tile larger than the
+    /// whole limit is not cached at all.
     pub async fn set(&self, key: &str, data: Bytes, ttl: Option<Duration>) {
         let tile_size = data.len() as u64;
 
         let mut cache = self.cache.write().await;
 
-        // Check if we need to evict before inserting (done inside lock to avoid race)
-        let current_bytes = self.stats.size_bytes.load(Ordering::Relaxed);
-        if current_bytes + tile_size > self.max_bytes {
-            self.evict_batch_locked(&mut cache);
-        }
-
-        // Check if we're replacing an existing entry
-        if let Some(existing) = cache.peek(key) {
-            let existing_size = existing.data.len() as u64;
+        // Take out the entry being replaced first, so that it is neither counted twice in the
+        // check below nor left behind (stale) when the new tile turns out not to fit.
+        if let Some(existing) = cache.pop(key) {
             self.stats
                 .size_bytes
-                .fetch_sub(existing_size, Ordering::Relaxed);
-            // entry_count stays the same since we're replacing
-        } else {
-            // New entry
-            self.stats.entry_count.fetch_add(1, Ordering::Relaxed);
+                .fetch_sub(existing.data.len() as u64, Ordering::Relaxed);
+            self.stats.entry_count.fetch_sub(1, Ordering::Relaxed);
+        }
+
+        if tile_size > self.max_bytes {
+            // Emptying the cache for it would still leave the cache over its limit.
+            debug!(
+                tile_bytes = tile_size,
+                max_bytes = self.max_bytes,
+                "Tile is larger than the whole L1 cache; not cached"
+            );
+            return;
+        }
+
+        // Evict until the tile fits (done inside the lock to avoid a race). One batch frees ~5%
+        // of the limit, which is less than a large tile needs, hence the loop.
+        while self.stats.size_bytes.load(Ordering::Relaxed) + tile_size > self.max_bytes
+            && !cache.is_empty()
+        {
+            self.evict_batch_locked(&mut cache);
         }
 
         // Insert new tile
@@ -219,7 +236,8 @@ impl TileMemoryCache {
 
         cache.put(key.to_string(), cached_tile);
 
-        // Update size metric
+        // Update metrics
+        self.stats.entry_count.fetch_add(1, Ordering::Relaxed);
         self.stats
             .size_bytes
             .fetch_add(tile_size, Ordering::Relaxed);
@@ -392,6 +410,70 @@ impl TileMemoryCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_tile_larger_than_one_eviction_batch_still_leaves_the_cache_within_budget() {
+        let cache = TileMemoryCache::new(1, 60); // 1 MiB, one batch frees ~52 KiB
+        for i in 0..1000 {
+            cache
+                .set(&format!("small{i}"), Bytes::from(vec![0u8; 1024]), None)
+                .await;
+        }
+        cache
+            .set("big", Bytes::from(vec![1u8; 300 * 1024]), None)
+            .await;
+
+        assert!(cache.size_bytes() <= cache.max_bytes());
+        assert_eq!(cache.get("big").await.map(|b| b.len()), Some(300 * 1024));
+        // Least recently used went first, the newest small tiles are still there.
+        assert!(cache.get("small0").await.is_none());
+        assert!(cache.get("small999").await.is_some());
+        // The accounting still matches what is held.
+        let held = cache.len().await as u64;
+        assert_eq!(cache.size_bytes(), 300 * 1024 + (held - 1) * 1024);
+    }
+
+    #[tokio::test]
+    async fn a_tile_larger_than_the_whole_cache_is_not_cached_and_evicts_nothing() {
+        let cache = TileMemoryCache::new(1, 60);
+        cache.set("a", Bytes::from(vec![0u8; 1000]), None).await;
+        cache.set("b", Bytes::from(vec![0u8; 1000]), None).await;
+
+        cache
+            .set("huge", Bytes::from(vec![0u8; 2 * 1024 * 1024]), None)
+            .await;
+        assert!(cache.get("huge").await.is_none());
+        assert_eq!(cache.len().await, 2);
+        assert_eq!(cache.size_bytes(), 2000);
+
+        // Replacing an entry with one that cannot be cached must not leave the old tile behind.
+        cache
+            .set("a", Bytes::from(vec![0u8; 2 * 1024 * 1024]), None)
+            .await;
+        assert!(cache.get("a").await.is_none());
+        assert_eq!(cache.len().await, 1);
+        assert_eq!(cache.size_bytes(), 1000);
+    }
+
+    #[tokio::test]
+    async fn replacing_an_entry_at_the_limit_keeps_the_count_and_the_budget() {
+        let cache = TileMemoryCache::new(1, 60);
+        // Exactly full: 4 x 256 KiB.
+        for key in ["a", "b", "c", "d"] {
+            cache
+                .set(key, Bytes::from(vec![0u8; 256 * 1024]), None)
+                .await;
+        }
+        assert_eq!(cache.size_bytes(), cache.max_bytes());
+
+        // Same size again: fits without evicting anything.
+        cache
+            .set("a", Bytes::from(vec![1u8; 256 * 1024]), None)
+            .await;
+        assert_eq!(cache.len().await, 4);
+        assert_eq!(cache.size_bytes(), cache.max_bytes());
+        assert_eq!(cache.stats().evictions.load(Ordering::Relaxed), 0);
+    }
 
     #[tokio::test]
     async fn test_cache_basic_operations() {

@@ -3,7 +3,13 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::{postgres::PgPoolOptions, FromRow, PgPool};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use uuid::Uuid;
+
+use crate::run_completeness::RunExpectation;
 
 use wms_common::{BoundingBox, LayerId, WmsError, WmsResult};
 
@@ -16,6 +22,167 @@ use wms_common::{BoundingBox, LayerId, WmsError, WmsResult};
 #[derive(Clone)]
 pub struct Catalog {
     pool: PgPool,
+    /// `register_dataset` calls that returned an error, shared by all clones (see
+    /// `register_failure_count`).
+    register_failures: Arc<AtomicU64>,
+    /// Forecast hours each model schedules per run, from the model configs (WX-133).
+    run_expectations: Arc<HashMap<String, RunExpectation>>,
+    /// model -> (when looked up, the run defaults are answered from); see `default_run`.
+    default_runs: Arc<DefaultRunCache>,
+}
+
+type DefaultRunCache = Mutex<HashMap<String, (Instant, Option<DateTime<Utc>>)>>;
+
+/// How long a model's default run is remembered before the catalog is asked again.
+const DEFAULT_RUN_TTL: Duration = Duration::from_secs(15);
+
+/// Runs of a model with their dataset and distinct-forecast-hour counts, newest first.
+/// `$2` is the model's `schedule.complete_through_hour` (NULL: count every hour); hours
+/// beyond it are not counted, because completeness is judged up to it only.
+const RUNS_WITH_HOUR_COUNTS_SQL: &str = "SELECT reference_time, COUNT(*) AS datasets, \
+     COUNT(DISTINCT forecast_hour) \
+         FILTER (WHERE $2::int IS NULL OR forecast_hour <= $2::int) AS hours \
+     FROM datasets \
+     WHERE model = $1 AND status = 'available' \
+     GROUP BY reference_time \
+     ORDER BY reference_time DESC";
+
+/// The same for the `$3` newest runs only (the default-run lookup, which runs often).
+const NEWEST_RUNS_WITH_HOUR_COUNTS_SQL: &str = "SELECT reference_time, COUNT(*) AS datasets, \
+     COUNT(DISTINCT forecast_hour) \
+         FILTER (WHERE $2::int IS NULL OR forecast_hour <= $2::int) AS hours \
+     FROM datasets \
+     WHERE model = $1 AND status = 'available' \
+       AND reference_time IN ( \
+           SELECT DISTINCT reference_time FROM datasets \
+           WHERE model = $1 AND status = 'available' \
+           ORDER BY reference_time DESC LIMIT $3) \
+     GROUP BY reference_time \
+     ORDER BY reference_time DESC";
+
+/// Key of the ingest time (epoch seconds) inside a dataset's `zarr_metadata`.
+pub const INGESTED_AT_KEY: &str = "ingested_at";
+
+/// `zarr_metadata` as it is stored: the caller's, with the ingest time added (objects only).
+fn stamp_ingest_revision(
+    zarr_metadata: Option<&serde_json::Value>,
+    ingested_at: DateTime<Utc>,
+) -> Option<serde_json::Value> {
+    let mut stamped = zarr_metadata?.clone();
+    if let serde_json::Value::Object(map) = &mut stamped {
+        map.insert(
+            INGESTED_AT_KEY.to_string(),
+            serde_json::Value::from(ingested_at.timestamp()),
+        );
+    }
+    Some(stamped)
+}
+
+/// What `mark_model_expired` would mark: same predicate, counted instead of updated.
+const PREVIEW_MODEL_EXPIRATION_SQL: &str =
+    "SELECT COUNT(*), COALESCE(SUM(file_size), 0)::bigint FROM datasets \
+     WHERE model = $1 AND reference_time < $2 AND status = 'available'";
+
+/// (rows stored at path `$1`, how many of them are not `expired`).
+const PATH_EXPIRY_STATE_SQL: &str = "SELECT COUNT(*), \
+     COALESCE(SUM(CASE WHEN status = 'expired' THEN 0 ELSE 1 END), 0)::bigint \
+     FROM datasets WHERE storage_path = $1";
+
+/// A path may be purged only while it has rows and all of them are `expired`.
+fn path_is_still_expired(rows: i64, not_expired: i64) -> bool {
+    rows > 0 && not_expired == 0
+}
+
+/// Columns of [`DatasetRow`], for `SELECT`s over `datasets d`.
+const DATASET_COLUMNS_D: &str = "d.model, d.parameter, d.level, d.reference_time, \
+     d.forecast_hour, d.forecast_minute, \
+     d.bbox_min_x, d.bbox_min_y, d.bbox_max_x, d.bbox_max_y, \
+     d.storage_path, d.file_size, d.zarr_metadata";
+
+/// "Latest run, earliest step" (the default tile). `$3` is the default run (NULL: newest run
+/// of the parameter); `level_clause` is empty or ` AND level = $4`. Ties are broken by step
+/// and then level, so the answer does not depend on the order Postgres finds the rows in.
+fn latest_run_earliest_forecast_sql(with_level: bool) -> String {
+    format!(
+        "SELECT model, parameter, level, reference_time, forecast_hour, forecast_minute, \
+         bbox_min_x, bbox_min_y, bbox_max_x, bbox_max_y, \
+         storage_path, file_size, zarr_metadata FROM datasets \
+         WHERE model = $1 AND parameter = $2 AND status = 'available' \
+           AND ($3::timestamptz IS NULL OR reference_time <= $3){} \
+         ORDER BY reference_time DESC, forecast_hour ASC, forecast_minute ASC, \
+                  level ASC, ingested_at DESC LIMIT 1",
+        if with_level { " AND level = $4" } else { "" }
+    )
+}
+
+/// The `latest_run` CTE of the nearest-valid-time queries: the run (`ref_time`) they read.
+/// `$3` is the default run (NULL: no bound), `$4` the wanted valid time, `level` an optional
+/// ` AND level = $n`.
+///
+/// Normally the newest run of the parameter not after `$3`. With `reach_target` (models
+/// with `schedule.complete_through_hour`, whose default run may still lack its tail) the
+/// newest such run that has a step at or after `$4`, and only when no run reaches `$4` the
+/// newest one: `run_completeness::choose_run_for_valid_time` is the same rule in Rust.
+fn latest_run_cte_sql(level: &str, reach_target: bool) -> String {
+    let newest = |extra: &str| {
+        format!(
+            "SELECT MAX(reference_time) FROM datasets \
+             WHERE model = $1 AND parameter = $2 AND status = 'available' \
+               AND ($3::timestamptz IS NULL OR reference_time <= $3){level}{extra}"
+        )
+    };
+    if reach_target {
+        format!(
+            "latest_run AS ( SELECT COALESCE(({}), ({})) AS ref_time )",
+            newest(" AND valid_time >= $4"),
+            newest("")
+        )
+    } else {
+        format!("latest_run AS ( SELECT ({}) AS ref_time )", newest(""))
+    }
+}
+
+/// "Step of the default run whose valid time is nearest `$4`", one row. `$3` as above;
+/// with a level it is `$5`. `valid_time` includes the minute of sub-hourly steps.
+/// `reach_target`: see [`latest_run_cte_sql`].
+fn forecast_closest_to_time_sql(with_level: bool, reach_target: bool) -> String {
+    let level = if with_level { " AND level = $5" } else { "" };
+    let d_level = if with_level { " AND d.level = $5" } else { "" };
+    let latest_run = latest_run_cte_sql(level, reach_target);
+    format!(
+        "WITH {latest_run} \
+         SELECT {DATASET_COLUMNS_D} \
+         FROM datasets d, latest_run lr \
+         WHERE d.model = $1 AND d.parameter = $2 AND d.status = 'available' \
+           AND d.reference_time = lr.ref_time{d_level} \
+         ORDER BY ABS(EXTRACT(EPOCH FROM (d.valid_time - $4))) ASC, \
+                  d.valid_time ASC, d.level ASC \
+         LIMIT 1"
+    )
+}
+
+/// Every level of the step of the default run whose valid time is nearest `$4`.
+/// `reach_target`: see [`latest_run_cte_sql`].
+fn all_levels_forecast_at_time_sql(reach_target: bool) -> String {
+    let latest_run = latest_run_cte_sql("", reach_target);
+    format!(
+        "WITH {latest_run}, \
+         best_forecast AS ( \
+             SELECT d.forecast_hour, d.forecast_minute \
+             FROM datasets d, latest_run lr \
+             WHERE d.model = $1 AND d.parameter = $2 AND d.status = 'available' \
+               AND d.reference_time = lr.ref_time \
+             ORDER BY ABS(EXTRACT(EPOCH FROM (d.valid_time - $4))) ASC, d.valid_time ASC \
+             LIMIT 1 \
+         ) \
+         SELECT {DATASET_COLUMNS_D} \
+         FROM datasets d, latest_run lr, best_forecast bf \
+         WHERE d.model = $1 AND d.parameter = $2 AND d.status = 'available' \
+           AND d.reference_time = lr.ref_time \
+           AND d.forecast_hour = bf.forecast_hour \
+           AND d.forecast_minute = bf.forecast_minute \
+         ORDER BY d.level"
+    )
 }
 
 impl Catalog {
@@ -35,23 +202,122 @@ impl Catalog {
             .await
             .map_err(|e| WmsError::DatabaseError(format!("Connection failed: {}", e)))?;
 
-        Ok(Self { pool })
+        let run_expectations = match crate::run_completeness::models_dir_from_env() {
+            Some(dir) => crate::run_completeness::load_run_expectations(&dir),
+            None => HashMap::new(),
+        };
+        tracing::info!(
+            models = run_expectations.len(),
+            "Catalog: forecast models whose default run must be complete"
+        );
+
+        Ok(Self {
+            pool,
+            register_failures: Arc::new(AtomicU64::new(0)),
+            run_expectations: Arc::new(run_expectations),
+            default_runs: Arc::new(Mutex::new(HashMap::new())),
+        })
+    }
+
+    /// Replace the per-model run expectations (loaded from the model configs at connect).
+    pub fn with_run_expectations(mut self, expectations: HashMap<String, RunExpectation>) -> Self {
+        self.run_expectations = Arc::new(expectations);
+        self.default_runs = Arc::new(Mutex::new(HashMap::new()));
+        self
+    }
+
+    /// The forecast hours `model` schedules per run, when its config says.
+    pub fn run_expectation(&self, model: &str) -> Option<&RunExpectation> {
+        self.run_expectations.get(model)
+    }
+
+    /// `schedule.complete_through_hour` of `model`, when its config sets one.
+    fn complete_through_hour(&self, model: &str) -> Option<i32> {
+        self.run_expectations
+            .get(model)
+            .and_then(|e| e.complete_through_hour())
+            .map(|h| h as i32)
+    }
+
+    /// Every run of a model: (reference_time, datasets, distinct forecast hours), newest
+    /// first. The hour count is what run completeness is judged by: for a model with
+    /// `schedule.complete_through_hour` it counts the hours up to that hour only.
+    pub async fn get_model_runs_with_hour_counts(
+        &self,
+        model: &str,
+    ) -> WmsResult<Vec<(DateTime<Utc>, i64, i64)>> {
+        sqlx::query_as::<_, (DateTime<Utc>, i64, i64)>(RUNS_WITH_HOUR_COUNTS_SQL)
+            .bind(model)
+            .bind(self.complete_through_hour(model))
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| WmsError::DatabaseError(format!("Query failed: {}", e)))
+    }
+
+    /// The run that requests naming no time are answered from: the newest COMPLETE run of
+    /// the model (see [`crate::run_completeness`]). `None` when the model has no run
+    /// expectation (or no data, or the lookup failed): callers then use the newest run of
+    /// the parameter, as before. Remembered for [`DEFAULT_RUN_TTL`].
+    pub async fn default_run(&self, model: &str) -> Option<DateTime<Utc>> {
+        let expectation = self.run_expectations.get(model)?;
+        if let Ok(cache) = self.default_runs.lock() {
+            if let Some((at, run)) = cache.get(model) {
+                if at.elapsed() < DEFAULT_RUN_TTL {
+                    return *run;
+                }
+            }
+        }
+        let runs = sqlx::query_as::<_, (DateTime<Utc>, i64, i64)>(NEWEST_RUNS_WITH_HOUR_COUNTS_SQL)
+            .bind(model)
+            .bind(self.complete_through_hour(model))
+            .bind(crate::run_completeness::DEFAULT_RUN_LOOKBACK as i64)
+            .fetch_all(&self.pool)
+            .await;
+        let run = match runs {
+            Ok(runs) => {
+                let runs: Vec<(DateTime<Utc>, i64)> = runs
+                    .into_iter()
+                    .map(|(run, _, hours)| (run, hours))
+                    .collect();
+                crate::run_completeness::choose_default_run(&runs, Some(expectation))
+            }
+            Err(e) => {
+                tracing::warn!(model = %model, error = %e, "Default-run lookup failed; using the newest run");
+                None
+            }
+        };
+        if let Ok(mut cache) = self.default_runs.lock() {
+            cache.insert(model.to_string(), (Instant::now(), run));
+        }
+        run
+    }
+
+    /// Number of `register_dataset` calls that have failed on this catalog (all clones).
+    ///
+    /// Ingestion logs and skips a dataset it could not register, so a caller compares this
+    /// counter before and after an ingest to tell a catalog outage from a file that held
+    /// nothing wanted.
+    pub fn register_failure_count(&self) -> u64 {
+        self.register_failures.load(Ordering::Relaxed)
     }
 
     /// Run database migrations for gridded datasets.
+    ///
+    /// Runs at every wms-api and ingester start, so on a schema that is already current it must
+    /// not ask for a lock on `datasets` at all: an `ALTER TABLE ... IF [NOT] EXISTS` waits for
+    /// `ACCESS EXCLUSIVE` before it looks whether there is anything to do, and every reader and
+    /// writer of the table then queues behind that waiting request (the 2026-10-26 incident).
+    /// Columns, indexes and the old constraint are therefore looked up in the system catalogs
+    /// first, and DDL that is really needed runs under a short `lock_timeout` and is tried again,
+    /// so a blocked migration fails the start instead of stalling the table.
     pub async fn migrate(&self) -> WmsResult<()> {
-        // Split SQL statements and execute them individually
-        for statement in SCHEMA_SQL.split(';') {
-            let trimmed = statement.trim();
-            if !trimmed.is_empty() {
-                sqlx::query(trimmed)
-                    .execute(&self.pool)
-                    .await
-                    .map_err(|e| WmsError::DatabaseError(format!("Migration failed: {}", e)))?;
-            }
-        }
-
-        Ok(())
+        const WHAT: &str = "Datasets";
+        apply_schema(&self.pool, SCHEMA_SQL, WHAT).await?;
+        // Order matters on a database from before sub-hourly products: the column, then the
+        // unique key that includes it, and only then the old key goes.
+        add_missing_columns(&self.pool, "datasets", &DATASETS_ADDED_COLUMNS, WHAT).await?;
+        apply_schema(&self.pool, DATASETS_INDEXES_SQL, WHAT).await?;
+        drop_constraint_if_present(&self.pool, "datasets", DATASETS_OLD_UNIQUE_KEY, WHAT).await
     }
 
     /// Run database migrations for point observations (requires PostGIS).
@@ -80,19 +346,7 @@ impl Catalog {
     /// `mv_county_event_counts` materialized view. Call this after
     /// `migrate_observations()` (which enables PostGIS).
     pub async fn migrate_storm_events(&self) -> WmsResult<()> {
-        for statement in STORM_EVENTS_SCHEMA_SQL.split(';') {
-            let trimmed = statement.trim();
-            if !trimmed.is_empty() {
-                sqlx::query(trimmed)
-                    .execute(&self.pool)
-                    .await
-                    .map_err(|e| {
-                        WmsError::DatabaseError(format!("Storm events migration failed: {}", e))
-                    })?;
-            }
-        }
-
-        Ok(())
+        migrate_storm_events_schema(&self.pool).await
     }
 
     /// Run database migrations for linear features (trails/tracks; requires PostGIS).
@@ -145,22 +399,15 @@ impl Catalog {
     /// Written to by `services/trail-physics` (Python), not by any Rust
     /// service. Call this after `migrate_linear_features()`.
     pub async fn migrate_segment_conditions(&self) -> WmsResult<()> {
-        for statement in SEGMENT_CONDITIONS_SCHEMA_SQL.split(';') {
-            let trimmed = statement.trim();
-            if !trimmed.is_empty() {
-                sqlx::query(trimmed)
-                    .execute(&self.pool)
-                    .await
-                    .map_err(|e| {
-                        WmsError::DatabaseError(format!(
-                            "Segment conditions migration failed: {}",
-                            e
-                        ))
-                    })?;
-            }
-        }
-
-        Ok(())
+        const WHAT: &str = "Segment conditions";
+        apply_schema(&self.pool, SEGMENT_CONDITIONS_SCHEMA_SQL, WHAT).await?;
+        add_missing_columns(
+            &self.pool,
+            "segment_conditions",
+            &SEGMENT_CONDITIONS_ADDED_COLUMNS,
+            WHAT,
+        )
+        .await
     }
 
     /// Run database migrations for `trail_physics_progress` -- the durable
@@ -238,58 +485,13 @@ impl Catalog {
     /// and the `ALTER` runs only for one that is missing, under a `lock_timeout` short enough that
     /// the queue behind it never builds up, and is tried again.
     async fn add_nws_alerts_columns(&self) -> WmsResult<()> {
-        let failed =
-            |e: sqlx::Error| WmsError::DatabaseError(format!("NWS alerts migration failed: {}", e));
-        let names: Vec<&str> = NWS_ALERTS_ADDED_COLUMNS.iter().map(|(n, _)| *n).collect();
-        let present: Vec<String> = sqlx::query_scalar(
-            "SELECT attname::text FROM pg_attribute \
-             WHERE attrelid = to_regclass('nws_alerts') AND attname = ANY($1) AND NOT attisdropped",
+        add_missing_columns(
+            &self.pool,
+            "nws_alerts",
+            &NWS_ALERTS_ADDED_COLUMNS,
+            "NWS alerts",
         )
-        .bind(&names)
-        .fetch_all(&self.pool)
         .await
-        .map_err(failed)?;
-        for (name, sql_type) in NWS_ALERTS_ADDED_COLUMNS {
-            if present.iter().any(|p| p == name) {
-                continue;
-            }
-            for attempt in 1.. {
-                let mut tx = self.pool.begin().await.map_err(failed)?;
-                let added = async {
-                    sqlx::query(&format!(
-                        "SET LOCAL lock_timeout = {NWS_ALERTS_ALTER_LOCK_TIMEOUT_MS}"
-                    ))
-                    .execute(&mut *tx)
-                    .await?;
-                    sqlx::query(&format!(
-                        "ALTER TABLE nws_alerts ADD COLUMN IF NOT EXISTS {name} {sql_type}"
-                    ))
-                    .execute(&mut *tx)
-                    .await
-                };
-                match added.await {
-                    Ok(_) => {
-                        tx.commit().await.map_err(failed)?;
-                        break;
-                    }
-                    // 55P03: the lock was not granted in time; whoever holds it will let go
-                    Err(sqlx::Error::Database(d))
-                        if d.code().as_deref() == Some("55P03")
-                            && attempt < NWS_ALERTS_ALTER_ATTEMPTS =>
-                    {
-                        tracing::warn!(
-                            column = name,
-                            attempt,
-                            "NWS alerts migration: nws_alerts is locked; trying again"
-                        );
-                        drop(tx);
-                        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-                    }
-                    Err(e) => return Err(failed(e)),
-                }
-            }
-        }
-        Ok(())
     }
 
     /// Get a reference to the underlying connection pool.
@@ -307,6 +509,10 @@ impl Catalog {
     /// Register a new ingested dataset.
     pub async fn register_dataset(&self, entry: &CatalogEntry) -> WmsResult<Uuid> {
         let id = Uuid::new_v4();
+        // One instant for the column and for the copy inside zarr_metadata, which is what
+        // readers of a `CatalogEntry` see (`CatalogEntry::ingest_revision`, WX-141)
+        let ingested_at = Utc::now();
+        let zarr_metadata = stamp_ingest_revision(entry.zarr_metadata.as_ref(), ingested_at);
 
         sqlx::query(
             r#"
@@ -345,13 +551,16 @@ impl Catalog {
         .bind(entry.bbox.max_y)
         .bind(&entry.storage_path)
         .bind(entry.file_size as i64)
-        .bind(Utc::now())
+        .bind(ingested_at)
         .bind("available")
-        .bind(&entry.zarr_metadata)
+        .bind(&zarr_metadata)
         .bind(entry.forecast_minute as i16)
         .execute(&self.pool)
         .await
-        .map_err(|e| WmsError::DatabaseError(format!("Insert failed: {}", e)))?;
+        .map_err(|e| {
+            self.register_failures.fetch_add(1, Ordering::Relaxed);
+            WmsError::DatabaseError(format!("Insert failed: {}", e))
+        })?;
 
         Ok(id)
     }
@@ -488,7 +697,7 @@ impl Catalog {
              bbox_min_x, bbox_min_y, bbox_max_x, bbox_max_y, \
              storage_path, file_size, zarr_metadata FROM datasets \
              WHERE model = $1 AND parameter = $2 AND status = 'available' \
-             ORDER BY valid_time DESC LIMIT 1",
+             ORDER BY valid_time DESC, reference_time DESC, level ASC, ingested_at DESC LIMIT 1",
         )
         .bind(model)
         .bind(parameter)
@@ -512,7 +721,7 @@ impl Catalog {
              storage_path, file_size, zarr_metadata FROM datasets \
              WHERE model = $1 AND parameter = $2 AND status = 'available' \
              ORDER BY ABS(EXTRACT(EPOCH FROM (valid_time - $3))) ASC, \
-                      reference_time DESC, ingested_at DESC LIMIT 1",
+                      reference_time DESC, level ASC, ingested_at DESC LIMIT 1",
         )
         .bind(model)
         .bind(parameter)
@@ -639,7 +848,7 @@ impl Catalog {
              storage_path, file_size, zarr_metadata FROM datasets \
              WHERE model = $1 AND parameter = $2 AND level = $4 AND status = 'available' \
              ORDER BY ABS(EXTRACT(EPOCH FROM (valid_time - $3))) ASC, \
-                      reference_time DESC, ingested_at DESC LIMIT 1",
+                      reference_time DESC, level ASC, ingested_at DESC LIMIT 1",
         )
         .bind(model)
         .bind(parameter)
@@ -664,7 +873,7 @@ impl Catalog {
              bbox_min_x, bbox_min_y, bbox_max_x, bbox_max_y, \
              storage_path, file_size, zarr_metadata FROM datasets \
              WHERE model = $1 AND parameter = $2 AND forecast_hour = $3 AND forecast_minute = 0 AND status = 'available' \
-             ORDER BY reference_time DESC LIMIT 1",
+             ORDER BY reference_time DESC, level ASC, ingested_at DESC LIMIT 1",
         )
         .bind(model)
         .bind(parameter)
@@ -912,6 +1121,20 @@ impl Catalog {
         Ok(result.rows_affected())
     }
 
+    /// Whether every dataset row stored at `path` is still marked `expired` (WX-137).
+    ///
+    /// `false` as soon as one row of the path is `available` again (a re-ingest upserted it)
+    /// and also when the path has no row left. Retention asks this immediately before it
+    /// deletes the path's objects.
+    pub async fn is_path_still_expired(&self, path: &str) -> WmsResult<bool> {
+        let (rows, not_expired) = sqlx::query_as::<_, (i64, i64)>(PATH_EXPIRY_STATE_SQL)
+            .bind(path)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(|e| WmsError::DatabaseError(format!("Query failed: {}", e)))?;
+        Ok(path_is_still_expired(rows, not_expired))
+    }
+
     /// Get count of expired datasets.
     pub async fn count_expired(&self) -> WmsResult<i64> {
         let count =
@@ -925,20 +1148,23 @@ impl Catalog {
 
     /// Preview what datasets would be expired for a specific model based on retention.
     /// Returns count and total size of datasets that would be purged.
+    ///
+    /// Filters on `reference_time`, exactly like the real expiry
+    /// ([`Catalog::mark_model_expired`]); it used to filter on `valid_time`, which counted
+    /// the early hours of runs that are not expiring and missed the late hours of runs that
+    /// are (WX-142). The runs retention protects (`keep_latest_runs`, newest complete run)
+    /// are NOT subtracted here, so the preview is an upper bound.
     pub async fn preview_model_expiration(
         &self,
         model: &str,
         older_than: DateTime<Utc>,
     ) -> WmsResult<PurgePreview> {
-        let row = sqlx::query_as::<_, (i64, Option<i64>)>(
-            "SELECT COUNT(*), COALESCE(SUM(file_size), 0) FROM datasets \
-             WHERE model = $1 AND valid_time < $2 AND status = 'available'",
-        )
-        .bind(model)
-        .bind(older_than)
-        .fetch_one(&self.pool)
-        .await
-        .map_err(|e| WmsError::DatabaseError(format!("Query failed: {}", e)))?;
+        let row = sqlx::query_as::<_, (i64, Option<i64>)>(PREVIEW_MODEL_EXPIRATION_SQL)
+            .bind(model)
+            .bind(older_than)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(|e| WmsError::DatabaseError(format!("Query failed: {}", e)))?;
 
         Ok(PurgePreview {
             dataset_count: row.0 as u64,
@@ -1058,7 +1284,7 @@ impl Catalog {
              bbox_min_x, bbox_min_y, bbox_max_x, bbox_max_y, \
              storage_path, file_size, zarr_metadata FROM datasets \
              WHERE model = $1 AND parameter = $2 AND level = $3 AND status = 'available' \
-             ORDER BY valid_time DESC LIMIT 1",
+             ORDER BY valid_time DESC, reference_time DESC, level ASC, ingested_at DESC LIMIT 1",
         )
         .bind(model)
         .bind(parameter)
@@ -1072,23 +1298,23 @@ impl Catalog {
 
     /// Get dataset from latest run with earliest forecast hour.
     /// This is the preferred default: most recent model run, but showing analysis/F00.
+    ///
+    /// "Latest run" is the newest COMPLETE run of the model when its config schedules
+    /// forecast hours (see [`crate::run_completeness`]): a run that is still arriving does
+    /// not become the default until its last hour is in.
     pub async fn get_latest_run_earliest_forecast(
         &self,
         model: &str,
         parameter: &str,
     ) -> WmsResult<Option<CatalogEntry>> {
-        let row = sqlx::query_as::<_, DatasetRow>(
-            "SELECT model, parameter, level, reference_time, forecast_hour, forecast_minute, \
-             bbox_min_x, bbox_min_y, bbox_max_x, bbox_max_y, \
-             storage_path, file_size, zarr_metadata FROM datasets \
-             WHERE model = $1 AND parameter = $2 AND status = 'available' \
-             ORDER BY reference_time DESC, forecast_hour ASC LIMIT 1",
-        )
-        .bind(model)
-        .bind(parameter)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(|e| WmsError::DatabaseError(format!("Query failed: {}", e)))?;
+        let default_run = self.default_run(model).await;
+        let row = sqlx::query_as::<_, DatasetRow>(&latest_run_earliest_forecast_sql(false))
+            .bind(model)
+            .bind(parameter)
+            .bind(default_run)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| WmsError::DatabaseError(format!("Query failed: {}", e)))?;
 
         Ok(row.map(|r| r.into()))
     }
@@ -1100,19 +1326,15 @@ impl Catalog {
         parameter: &str,
         level: &str,
     ) -> WmsResult<Option<CatalogEntry>> {
-        let row = sqlx::query_as::<_, DatasetRow>(
-            "SELECT model, parameter, level, reference_time, forecast_hour, forecast_minute, \
-             bbox_min_x, bbox_min_y, bbox_max_x, bbox_max_y, \
-             storage_path, file_size, zarr_metadata FROM datasets \
-             WHERE model = $1 AND parameter = $2 AND level = $3 AND status = 'available' \
-             ORDER BY reference_time DESC, forecast_hour ASC LIMIT 1",
-        )
-        .bind(model)
-        .bind(parameter)
-        .bind(level)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(|e| WmsError::DatabaseError(format!("Query failed: {}", e)))?;
+        let default_run = self.default_run(model).await;
+        let row = sqlx::query_as::<_, DatasetRow>(&latest_run_earliest_forecast_sql(true))
+            .bind(model)
+            .bind(parameter)
+            .bind(default_run)
+            .bind(level)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| WmsError::DatabaseError(format!("Query failed: {}", e)))?;
 
         Ok(row.map(|r| r.into()))
     }
@@ -1120,8 +1342,8 @@ impl Catalog {
     /// Get the forecast entry from the latest run with valid_time closest to now.
     ///
     /// For a given model/parameter/level, this finds:
-    /// 1. The latest available model run (reference_time)
-    /// 2. The forecast hour from that run where reference_time + forecast_hour is closest to now
+    /// 1. The latest available COMPLETE model run (see `get_latest_run_earliest_forecast`)
+    /// 2. The step of that run whose valid time is closest to now
     ///
     /// This is useful for getting the most relevant "current" forecast data.
     pub async fn get_forecast_closest_to_now(
@@ -1131,60 +1353,24 @@ impl Catalog {
         level: Option<&str>,
     ) -> WmsResult<Option<CatalogEntry>> {
         let now = Utc::now();
+        let default_run = self.default_run(model).await;
 
-        // Query that:
-        // 1. Filters to latest reference_time
-        // 2. Computes valid_time = reference_time + forecast_hour * interval '1 hour'
-        // 3. Orders by absolute difference from now
-        // 4. Takes the closest one
-        let row = if let Some(lvl) = level {
-            sqlx::query_as::<_, DatasetRow>(
-                "WITH latest_run AS (
-                    SELECT MAX(reference_time) as ref_time
-                    FROM datasets
-                    WHERE model = $1 AND parameter = $2 AND level = $3 AND status = 'available'
-                )
-                SELECT d.model, d.parameter, d.level, d.reference_time, d.forecast_hour,
-                       d.bbox_min_x, d.bbox_min_y, d.bbox_max_x, d.bbox_max_y,
-                       d.storage_path, d.file_size, d.zarr_metadata
-                FROM datasets d, latest_run lr
-                WHERE d.model = $1 AND d.parameter = $2 AND d.level = $3
-                  AND d.status = 'available'
-                  AND d.reference_time = lr.ref_time
-                ORDER BY ABS(EXTRACT(EPOCH FROM (d.reference_time + d.forecast_hour * interval '1 hour' - $4)))
-                LIMIT 1",
-            )
+        let sql = forecast_closest_to_time_sql(
+            level.is_some(),
+            self.complete_through_hour(model).is_some(),
+        );
+        let mut query = sqlx::query_as::<_, DatasetRow>(&sql)
             .bind(model)
             .bind(parameter)
-            .bind(lvl)
-            .bind(now)
+            .bind(default_run)
+            .bind(now);
+        if let Some(lvl) = level {
+            query = query.bind(lvl);
+        }
+        let row = query
             .fetch_optional(&self.pool)
             .await
-            .map_err(|e| WmsError::DatabaseError(format!("Query failed: {}", e)))?
-        } else {
-            sqlx::query_as::<_, DatasetRow>(
-                "WITH latest_run AS (
-                    SELECT MAX(reference_time) as ref_time
-                    FROM datasets
-                    WHERE model = $1 AND parameter = $2 AND status = 'available'
-                )
-                SELECT d.model, d.parameter, d.level, d.reference_time, d.forecast_hour,
-                       d.bbox_min_x, d.bbox_min_y, d.bbox_max_x, d.bbox_max_y,
-                       d.storage_path, d.file_size, d.zarr_metadata
-                FROM datasets d, latest_run lr
-                WHERE d.model = $1 AND d.parameter = $2
-                  AND d.status = 'available'
-                  AND d.reference_time = lr.ref_time
-                ORDER BY ABS(EXTRACT(EPOCH FROM (d.reference_time + d.forecast_hour * interval '1 hour' - $3)))
-                LIMIT 1",
-            )
-            .bind(model)
-            .bind(parameter)
-            .bind(now)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(|e| WmsError::DatabaseError(format!("Query failed: {}", e)))?
-        };
+            .map_err(|e| WmsError::DatabaseError(format!("Query failed: {}", e)))?;
 
         Ok(row.map(|r| r.into()))
     }
@@ -1203,8 +1389,8 @@ impl Catalog {
     }
 
     /// Get all levels for forecast data whose valid time is closest to
-    /// `target`. Uses the latest reference_time (model run) and picks the
-    /// forecast hour whose valid time is nearest `target`. Powers point
+    /// `target`. Uses the latest COMPLETE reference_time (model run) and picks the
+    /// step (hour and minute) whose valid time is nearest `target`. Powers point
     /// forecasts "at a particular timestamp".
     pub async fn get_all_levels_forecast_at_time(
         &self,
@@ -1212,43 +1398,16 @@ impl Catalog {
         parameter: &str,
         target: DateTime<Utc>,
     ) -> WmsResult<Vec<CatalogEntry>> {
-        let now = target;
-
-        // Query that:
-        // 1. Finds the latest reference_time
-        // 2. For that run, finds the forecast_hour closest to now
-        // 3. Returns all levels at that reference_time + forecast_hour
-        let rows = sqlx::query_as::<_, DatasetRow>(
-            "WITH latest_run AS (
-                SELECT MAX(reference_time) as ref_time
-                FROM datasets
-                WHERE model = $1 AND parameter = $2 AND status = 'available'
-            ),
-            best_forecast AS (
-                SELECT d.forecast_hour
-                FROM datasets d, latest_run lr
-                WHERE d.model = $1 AND d.parameter = $2
-                  AND d.status = 'available'
-                  AND d.reference_time = lr.ref_time
-                ORDER BY ABS(EXTRACT(EPOCH FROM (d.reference_time + d.forecast_hour * interval '1 hour' - $3)))
-                LIMIT 1
-            )
-            SELECT d.model, d.parameter, d.level, d.reference_time, d.forecast_hour,
-                   d.bbox_min_x, d.bbox_min_y, d.bbox_max_x, d.bbox_max_y,
-                   d.storage_path, d.file_size, d.zarr_metadata
-            FROM datasets d, latest_run lr, best_forecast bf
-            WHERE d.model = $1 AND d.parameter = $2
-              AND d.status = 'available'
-              AND d.reference_time = lr.ref_time
-              AND d.forecast_hour = bf.forecast_hour
-            ORDER BY d.level",
-        )
-        .bind(model)
-        .bind(parameter)
-        .bind(now)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(|e| WmsError::DatabaseError(format!("Query failed: {}", e)))?;
+        let default_run = self.default_run(model).await;
+        let sql = all_levels_forecast_at_time_sql(self.complete_through_hour(model).is_some());
+        let rows = sqlx::query_as::<_, DatasetRow>(&sql)
+            .bind(model)
+            .bind(parameter)
+            .bind(default_run)
+            .bind(target)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| WmsError::DatabaseError(format!("Query failed: {}", e)))?;
 
         Ok(rows.into_iter().map(|r| r.into()).collect())
     }
@@ -1270,7 +1429,8 @@ impl Catalog {
                  bbox_min_x, bbox_min_y, bbox_max_x, bbox_max_y, \
                  storage_path, file_size, zarr_metadata FROM datasets \
                  WHERE model = $1 AND parameter = $2 AND level = $3 AND status = 'available' \
-                 ORDER BY ABS(EXTRACT(EPOCH FROM (reference_time - $4))) \
+                 ORDER BY ABS(EXTRACT(EPOCH FROM (reference_time - $4))), \
+                          reference_time DESC \
                  LIMIT 1",
             )
             .bind(model)
@@ -1286,7 +1446,8 @@ impl Catalog {
                  bbox_min_x, bbox_min_y, bbox_max_x, bbox_max_y, \
                  storage_path, file_size, zarr_metadata FROM datasets \
                  WHERE model = $1 AND parameter = $2 AND status = 'available' \
-                 ORDER BY ABS(EXTRACT(EPOCH FROM (reference_time - $3))) \
+                 ORDER BY ABS(EXTRACT(EPOCH FROM (reference_time - $3))), \
+                          reference_time DESC, level ASC \
                  LIMIT 1",
             )
             .bind(model)
@@ -2149,6 +2310,31 @@ impl CatalogEntry {
             + chrono::Duration::minutes(self.forecast_minute as i64)
     }
 
+    /// When this dataset was (last) ingested, epoch seconds: the `ingested_at` that
+    /// [`Catalog::register_dataset`] stamps into `zarr_metadata` on every registration.
+    /// `None` for rows registered before that stamp existed or without zarr metadata.
+    pub fn ingest_revision(&self) -> Option<i64> {
+        self.zarr_metadata.as_ref()?.get(INGESTED_AT_KEY)?.as_i64()
+    }
+
+    /// Identifies this dataset AND this ingest of it (WX-141): run, forecast hour, minute
+    /// and, when known, the ingest revision. Re-ingesting the same run and hour (corrected
+    /// or re-downloaded data) upserts the same catalog key, so a token of run/hour/minute
+    /// alone stays the same and caches keep serving the old data; this one changes.
+    /// Contains no `:` or glob characters (safe in L1 and Redis keys).
+    pub fn version_token(&self) -> String {
+        let base = format!(
+            "r{}f{}m{}",
+            self.reference_time.timestamp(),
+            self.forecast_hour,
+            self.forecast_minute
+        );
+        match self.ingest_revision() {
+            Some(revision) => format!("{base}i{revision}"),
+            None => base,
+        }
+    }
+
     pub fn layer_id(&self) -> LayerId {
         LayerId::new(format!("{}:{}", self.model, self.parameter))
     }
@@ -2281,17 +2467,9 @@ CREATE TABLE IF NOT EXISTS datasets (
 );
 
 -- Sub-hourly products (HRRR wrfsubhf) put four datasets in one forecast hour, so the lead time
--- is hour + minute. Existing databases get the column (instantly, with every row at 0), then the
--- unique key that includes it, and only then lose the old key -- never a moment without one.
--- A fresh database skips the table's old key entirely: the CREATE TABLE above has none.
-ALTER TABLE datasets ADD COLUMN IF NOT EXISTS forecast_minute SMALLINT NOT NULL DEFAULT 0;
-CREATE UNIQUE INDEX IF NOT EXISTS datasets_model_parameter_level_ref_fh_fm_key
-    ON datasets(model, parameter, level, reference_time, forecast_hour, forecast_minute);
-ALTER TABLE datasets DROP CONSTRAINT IF EXISTS datasets_model_parameter_level_reference_time_forecast_hour_key;
-
-CREATE INDEX IF NOT EXISTS idx_datasets_model_param ON datasets(model, parameter);
-CREATE INDEX IF NOT EXISTS idx_datasets_valid_time ON datasets(valid_time DESC);
-CREATE INDEX IF NOT EXISTS idx_datasets_status ON datasets(status);
+-- is hour + minute. A database from before that gets the forecast_minute column, the unique key
+-- that includes it and loses its old key in Catalog::migrate, which looks first and only then
+-- alters. A fresh database has none of that to do: the CREATE TABLE above is already current.
 
 CREATE TABLE IF NOT EXISTS layer_styles (
     id UUID PRIMARY KEY,
@@ -2303,6 +2481,206 @@ CREATE TABLE IF NOT EXISTS layer_styles (
     UNIQUE(layer_id, style_name)
 )
 "#;
+
+/// Columns of `datasets` that a table made by an older release lacks, with their definitions.
+/// Adding `forecast_minute` is instant (a constant default), with every existing row at 0.
+const DATASETS_ADDED_COLUMNS: [(&str, &str); 1] =
+    [("forecast_minute", "SMALLINT NOT NULL DEFAULT 0")];
+
+/// Indexes of `datasets`, created after [`DATASETS_ADDED_COLUMNS`] exist. Each is looked up
+/// before it is created (see `apply_schema`).
+const DATASETS_INDEXES_SQL: &str = r#"
+CREATE UNIQUE INDEX IF NOT EXISTS datasets_model_parameter_level_ref_fh_fm_key
+    ON datasets(model, parameter, level, reference_time, forecast_hour, forecast_minute);
+CREATE INDEX IF NOT EXISTS idx_datasets_model_param ON datasets(model, parameter);
+CREATE INDEX IF NOT EXISTS idx_datasets_valid_time ON datasets(valid_time DESC);
+CREATE INDEX IF NOT EXISTS idx_datasets_status ON datasets(status)
+"#;
+
+/// The unique key of `datasets` from before `forecast_minute`, dropped once the new one exists
+/// (never a moment without one).
+const DATASETS_OLD_UNIQUE_KEY: &str =
+    "datasets_model_parameter_level_reference_time_forecast_hour_key";
+
+/// How long a startup DDL statement waits for its lock (ms), and how many times it is tried.
+/// Short, so that the readers and writers queueing behind the waiting request are released
+/// after two seconds at most. A start that cannot get its lock in five tries fails.
+const MIGRATION_LOCK_TIMEOUT_MS: u32 = 2000;
+const MIGRATION_LOCK_ATTEMPTS: u32 = 5;
+
+/// The index that a `CREATE [UNIQUE] INDEX IF NOT EXISTS <name> ...` statement creates.
+/// `None` for any other statement.
+fn index_created_by(statement: &str) -> Option<&str> {
+    let words: Vec<&str> = statement
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("--"))
+        .flat_map(str::split_whitespace)
+        .take(7)
+        .collect();
+    let upper: Vec<String> = words.iter().map(|w| w.to_ascii_uppercase()).collect();
+    let upper: Vec<&str> = upper.iter().map(String::as_str).collect();
+    let name = match upper.as_slice() {
+        ["CREATE", "INDEX", "IF", "NOT", "EXISTS", _, ..] => words[5],
+        ["CREATE", "UNIQUE", "INDEX", "IF", "NOT", "EXISTS", _] => words[6],
+        _ => return None,
+    };
+    let plain = !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+    plain.then_some(name)
+}
+
+/// Run one DDL statement under [`MIGRATION_LOCK_TIMEOUT_MS`], trying again when the lock was
+/// not granted in time. `what` names the schema in the error.
+async fn execute_ddl_bounded(pool: &PgPool, sql: &str, what: &str) -> WmsResult<()> {
+    let failed = |e: sqlx::Error| WmsError::DatabaseError(format!("{what} migration failed: {e}"));
+    for attempt in 1.. {
+        let mut tx = pool.begin().await.map_err(failed)?;
+        let ran = async {
+            sqlx::query(&format!(
+                "SET LOCAL lock_timeout = {MIGRATION_LOCK_TIMEOUT_MS}"
+            ))
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query(sql).execute(&mut *tx).await
+        };
+        match ran.await {
+            Ok(_) => {
+                tx.commit().await.map_err(failed)?;
+                break;
+            }
+            // 55P03: the lock was not granted in time; whoever holds it will let go
+            Err(sqlx::Error::Database(d))
+                if d.code().as_deref() == Some("55P03") && attempt < MIGRATION_LOCK_ATTEMPTS =>
+            {
+                tracing::warn!(
+                    schema = what,
+                    attempt,
+                    statement = sql
+                        .lines()
+                        .find(|l| !l.trim_start().starts_with("--"))
+                        .unwrap_or(""),
+                    "Migration: the table is locked; trying again"
+                );
+                drop(tx);
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+            Err(e) => return Err(failed(e)),
+        }
+    }
+    Ok(())
+}
+
+/// Run a schema that is applied at every service start: its `;`-separated statements, one at a
+/// time (so no statement body may contain a `;`, comments included).
+///
+/// On a schema that is already current this asks for no table lock: `CREATE TABLE IF NOT
+/// EXISTS` returns before locking anything, and an index that exists is skipped here, because
+/// `CREATE INDEX IF NOT EXISTS` locks the table against writes before it looks. What does have
+/// to run, runs under a short lock timeout (see [`execute_ddl_bounded`]).
+async fn apply_schema(pool: &PgPool, schema: &str, what: &str) -> WmsResult<()> {
+    for statement in schema.split(';') {
+        let trimmed = statement.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(index) = index_created_by(trimmed) {
+            let exists: bool = sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL")
+                .bind(index)
+                .fetch_one(pool)
+                .await
+                .map_err(|e| WmsError::DatabaseError(format!("{what} migration failed: {e}")))?;
+            if exists {
+                continue;
+            }
+        }
+        execute_ddl_bounded(pool, trimmed, what).await?;
+    }
+    Ok(())
+}
+
+/// Add those of `columns` (name, definition) that `table` lacks.
+///
+/// `ALTER TABLE ... ADD COLUMN IF NOT EXISTS` takes an `ACCESS EXCLUSIVE` lock before it looks
+/// whether the column is there, so the columns are looked up first and the `ALTER` runs only
+/// for one that is missing.
+async fn add_missing_columns(
+    pool: &PgPool,
+    table: &str,
+    columns: &[(&str, &str)],
+    what: &str,
+) -> WmsResult<()> {
+    let names: Vec<&str> = columns.iter().map(|(n, _)| *n).collect();
+    let present: Vec<String> = sqlx::query_scalar(
+        "SELECT attname::text FROM pg_attribute \
+         WHERE attrelid = to_regclass($1) AND attname::text = ANY($2) AND NOT attisdropped",
+    )
+    .bind(table)
+    .bind(&names)
+    .fetch_all(pool)
+    .await
+    .map_err(|e| WmsError::DatabaseError(format!("{what} migration failed: {e}")))?;
+    for (name, definition) in columns {
+        if present.iter().any(|p| p == name) {
+            continue;
+        }
+        let sql = format!("ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {name} {definition}");
+        execute_ddl_bounded(pool, &sql, what).await?;
+    }
+    Ok(())
+}
+
+/// Drop `constraint` from `table` if the table still has it (looked up first, for the same
+/// reason as in [`add_missing_columns`]).
+async fn drop_constraint_if_present(
+    pool: &PgPool,
+    table: &str,
+    constraint: &str,
+    what: &str,
+) -> WmsResult<()> {
+    let present: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM pg_constraint \
+         WHERE conrelid = to_regclass($1) AND conname::text = $2)",
+    )
+    .bind(table)
+    .bind(constraint)
+    .fetch_one(pool)
+    .await
+    .map_err(|e| WmsError::DatabaseError(format!("{what} migration failed: {e}")))?;
+    if !present {
+        return Ok(());
+    }
+    let sql = format!("ALTER TABLE {table} DROP CONSTRAINT IF EXISTS {constraint}");
+    execute_ddl_bounded(pool, &sql, what).await
+}
+
+/// Columns of `storm_events` that a table made by an older release lacks (narrative and report
+/// fields from the NOAA Storm Events CSV).
+const STORM_EVENTS_ADDED_COLUMNS: [(&str, &str); 10] = [
+    ("event_narrative", "TEXT"),
+    ("episode_narrative", "TEXT"),
+    ("report_source", "TEXT"),
+    ("damage_property", "TEXT"),
+    ("damage_crops", "TEXT"),
+    ("injuries_direct", "INT"),
+    ("deaths_direct", "INT"),
+    ("begin_location", "TEXT"),
+    ("tor_length_mi", "DOUBLE PRECISION"),
+    ("tor_width_yd", "DOUBLE PRECISION"),
+];
+
+/// Columns of `segment_conditions` that a table made by an older release lacks.
+const SEGMENT_CONDITIONS_ADDED_COLUMNS: [(&str, &str); 1] = [("saturation", "REAL")];
+
+/// The storm-events startup migration: the schema, then the columns an older table lacks (no
+/// index and not the county aggregate depends on those). Shared by `Catalog` and
+/// `StormEventCatalog`.
+pub(crate) async fn migrate_storm_events_schema(pool: &PgPool) -> WmsResult<()> {
+    const WHAT: &str = "Storm events";
+    apply_schema(pool, STORM_EVENTS_SCHEMA_SQL, WHAT).await?;
+    add_missing_columns(pool, "storm_events", &STORM_EVENTS_ADDED_COLUMNS, WHAT).await
+}
 
 /// Database schema SQL for point observations (requires PostGIS).
 /// This is run separately after the main schema to handle PostGIS extension.
@@ -2523,18 +2901,8 @@ CREATE TABLE IF NOT EXISTS storm_events (
     ingested_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
--- Additive migration: add narrative/report columns to existing tables.
--- These are safe no-ops on a fresh install and idempotent on upgrade.
-ALTER TABLE storm_events ADD COLUMN IF NOT EXISTS event_narrative TEXT;
-ALTER TABLE storm_events ADD COLUMN IF NOT EXISTS episode_narrative TEXT;
-ALTER TABLE storm_events ADD COLUMN IF NOT EXISTS report_source TEXT;
-ALTER TABLE storm_events ADD COLUMN IF NOT EXISTS damage_property TEXT;
-ALTER TABLE storm_events ADD COLUMN IF NOT EXISTS damage_crops TEXT;
-ALTER TABLE storm_events ADD COLUMN IF NOT EXISTS injuries_direct INT;
-ALTER TABLE storm_events ADD COLUMN IF NOT EXISTS deaths_direct INT;
-ALTER TABLE storm_events ADD COLUMN IF NOT EXISTS begin_location TEXT;
-ALTER TABLE storm_events ADD COLUMN IF NOT EXISTS tor_length_mi DOUBLE PRECISION;
-ALTER TABLE storm_events ADD COLUMN IF NOT EXISTS tor_width_yd DOUBLE PRECISION;
+-- The narrative/report columns are added to a table made by an older release by
+-- migrate_storm_events_schema (STORM_EVENTS_ADDED_COLUMNS), which looks before it alters.
 
 CREATE INDEX IF NOT EXISTS idx_storm_events_geom_point ON storm_events USING GIST(geom_point);
 CREATE INDEX IF NOT EXISTS idx_storm_events_geom_track ON storm_events USING GIST(geom_track);
@@ -2702,8 +3070,7 @@ CREATE INDEX IF NOT EXISTS idx_segment_conditions_feature_valid
 CREATE INDEX IF NOT EXISTS idx_segment_conditions_valid_time
     ON segment_conditions(valid_time);
 CREATE INDEX IF NOT EXISTS idx_segment_conditions_run_time
-    ON segment_conditions(run_time);
-ALTER TABLE segment_conditions ADD COLUMN IF NOT EXISTS saturation REAL
+    ON segment_conditions(run_time)
 "#;
 
 /// Schema for `trail_physics_progress` -- the durable work ledger the
@@ -2881,7 +3248,286 @@ fn is_open(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Highest `$n` placeholder of a query and whether every one below it occurs.
+    fn placeholders(sql: &str) -> (usize, bool) {
+        let highest = (1..=9)
+            .filter(|n| sql.contains(&format!("${n}")))
+            .max()
+            .unwrap_or(0);
+        (
+            highest,
+            (1..=highest).all(|n| sql.contains(&format!("${n}"))),
+        )
+    }
+
+    #[test]
+    fn re_ingesting_a_dataset_changes_its_version_token() {
+        // WX-141
+        let entry = |zarr_metadata: Option<serde_json::Value>| CatalogEntry {
+            model: "hrrr".to_string(),
+            parameter: "TMP".to_string(),
+            level: "2 m above ground".to_string(),
+            reference_time: Utc.with_ymd_and_hms(2026, 12, 26, 12, 0, 0).unwrap(),
+            forecast_hour: 3,
+            forecast_minute: 0,
+            bbox: BoundingBox::new(-130.0, 20.0, -60.0, 55.0),
+            storage_path: "grids/hrrr/20261226_12z/tmp_2_m_above_ground_f003.zarr".to_string(),
+            file_size: 1,
+            zarr_metadata,
+        };
+        let metadata = serde_json::json!({"shape": [10, 10]});
+        let first_ingest = Utc.with_ymd_and_hms(2026, 12, 26, 13, 5, 0).unwrap();
+        let second_ingest = Utc.with_ymd_and_hms(2026, 12, 26, 14, 40, 0).unwrap();
+        // what register_dataset stores for two ingests of the same run and hour
+        let first = entry(stamp_ingest_revision(Some(&metadata), first_ingest));
+        let second = entry(stamp_ingest_revision(Some(&metadata), second_ingest));
+        assert_eq!(first.ingest_revision(), Some(first_ingest.timestamp()));
+        assert_eq!(
+            first.zarr_metadata.as_ref().unwrap()["shape"],
+            metadata["shape"]
+        );
+        assert_ne!(first.version_token(), second.version_token());
+        assert_eq!(
+            first.version_token(),
+            format!("r1798286400f3m0i{}", first_ingest.timestamp())
+        );
+        assert!(!first.version_token().contains([':', '*', '?', '[']));
+        // rows from before the stamp, or without metadata: the old token
+        assert_eq!(entry(Some(metadata)).version_token(), "r1798286400f3m0");
+        assert_eq!(entry(None).version_token(), "r1798286400f3m0");
+        assert_eq!(stamp_ingest_revision(None, first_ingest), None);
+    }
+
+    #[test]
+    fn the_purge_preview_uses_the_predicate_of_the_real_expiry() {
+        // WX-142: mark_model_expired filters on reference_time; the preview said valid_time
+        assert!(PREVIEW_MODEL_EXPIRATION_SQL
+            .contains("WHERE model = $1 AND reference_time < $2 AND status = 'available'"));
+        assert!(!PREVIEW_MODEL_EXPIRATION_SQL.contains("valid_time"));
+    }
+
+    #[test]
+    fn a_path_is_purgeable_only_while_all_of_its_rows_are_expired() {
+        // WX-137 (the SQL itself is not run here)
+        assert!(path_is_still_expired(1, 0));
+        assert!(path_is_still_expired(3, 0));
+        assert!(!path_is_still_expired(1, 1), "re-ingested: available again");
+        assert!(!path_is_still_expired(3, 1));
+        assert!(
+            !path_is_still_expired(0, 0),
+            "no row left: nothing to purge for"
+        );
+        assert!(PATH_EXPIRY_STATE_SQL.contains("storage_path = $1"));
+    }
+
+    #[test]
+    fn default_queries_are_bounded_by_the_default_run_and_break_ties() {
+        // WX-133. NOT run against Postgres here: this pins the shape of the SQL only.
+        for with_level in [false, true] {
+            let sql = latest_run_earliest_forecast_sql(with_level);
+            assert!(sql.contains("($3::timestamptz IS NULL OR reference_time <= $3)"));
+            assert!(sql.contains(
+                "ORDER BY reference_time DESC, forecast_hour ASC, forecast_minute ASC, level ASC"
+            ));
+            assert_eq!(placeholders(&sql), (if with_level { 4 } else { 3 }, true));
+            assert_eq!(sql.contains("level = $4"), with_level);
+
+            let sql = forecast_closest_to_time_sql(with_level, false);
+            assert!(sql.contains("($3::timestamptz IS NULL OR reference_time <= $3)"));
+            assert!(
+                !sql.contains("COALESCE") && !sql.contains("valid_time >= $4"),
+                "strict models: one newest-run lookup"
+            );
+            // sub-hourly steps: the minute is selected and the distance is to valid_time
+            assert!(sql.contains("d.forecast_minute"));
+            assert!(sql.contains("ABS(EXTRACT(EPOCH FROM (d.valid_time - $4)))"));
+            assert!(!sql.contains("interval '1 hour'"));
+            assert_eq!(placeholders(&sql), (if with_level { 5 } else { 4 }, true));
+            assert_eq!(
+                sql.matches("level = $5").count(),
+                if with_level { 2 } else { 0 }
+            );
+        }
+        let sql = all_levels_forecast_at_time_sql(false);
+        assert!(!sql.contains("COALESCE"));
+        assert!(sql.contains("($3::timestamptz IS NULL OR reference_time <= $3)"));
+        assert!(sql.contains("d.forecast_minute = bf.forecast_minute"));
+        assert_eq!(placeholders(&sql), (4, true));
+        // balanced parentheses in every builder
+        for sql in [
+            latest_run_earliest_forecast_sql(true),
+            forecast_closest_to_time_sql(true, false),
+            forecast_closest_to_time_sql(true, true),
+            all_levels_forecast_at_time_sql(false),
+            all_levels_forecast_at_time_sql(true),
+            RUNS_WITH_HOUR_COUNTS_SQL.to_string(),
+            NEWEST_RUNS_WITH_HOUR_COUNTS_SQL.to_string(),
+        ] {
+            assert_eq!(sql.matches('(').count(), sql.matches(')').count(), "{sql}");
+            assert!(!sql.contains("  ,") && !sql.contains("{"), "{sql}");
+        }
+        assert_eq!(placeholders(NEWEST_RUNS_WITH_HOUR_COUNTS_SQL), (3, true));
+        assert!(NEWEST_RUNS_WITH_HOUR_COUNTS_SQL.contains("LIMIT $3"));
+        assert_eq!(placeholders(RUNS_WITH_HOUR_COUNTS_SQL), (2, true));
+        assert!(RUNS_WITH_HOUR_COUNTS_SQL.contains("COUNT(DISTINCT forecast_hour)"));
+    }
+
+    #[test]
+    fn complete_through_hour_bounds_the_hour_count_and_adds_the_run_fallback() {
+        // WX-133 OWNER DECISION 2. NOT run against Postgres here: SQL shape only.
+        for sql in [RUNS_WITH_HOUR_COUNTS_SQL, NEWEST_RUNS_WITH_HOUR_COUNTS_SQL] {
+            assert!(sql.contains("COUNT(DISTINCT forecast_hour) FILTER (WHERE $2::int IS NULL OR forecast_hour <= $2::int) AS hours"), "{sql}");
+        }
+        for with_level in [false, true] {
+            let sql = forecast_closest_to_time_sql(with_level, true);
+            // newest run that reaches the wanted valid time, else the newest run
+            assert!(
+                sql.starts_with("WITH latest_run AS ( SELECT COALESCE((SELECT MAX("),
+                "{sql}"
+            );
+            assert_eq!(sql.matches("AND valid_time >= $4").count(), 1);
+            assert_eq!(
+                sql.matches("($3::timestamptz IS NULL OR reference_time <= $3)")
+                    .count(),
+                2,
+                "both lookups stay bounded by the default run"
+            );
+            let reaching = sql.find("valid_time >= $4").unwrap();
+            let second = sql.rfind("SELECT MAX(reference_time)").unwrap();
+            assert!(
+                reaching < second,
+                "the run that reaches the time is preferred"
+            );
+            assert_eq!(placeholders(&sql), (if with_level { 5 } else { 4 }, true));
+            // the level restricts both lookups and the final select
+            assert_eq!(
+                sql.matches("level = $5").count(),
+                if with_level { 3 } else { 0 }
+            );
+        }
+        let sql = all_levels_forecast_at_time_sql(true);
+        assert!(sql.starts_with("WITH latest_run AS ( SELECT COALESCE(("));
+        assert!(sql.contains(") AS ref_time ), best_forecast AS ("), "{sql}");
+        assert_eq!(placeholders(&sql), (4, true));
+    }
     use chrono::TimeZone;
+
+    // =========================================================================
+    // startup migrations
+    // =========================================================================
+
+    #[test]
+    fn index_created_by_reads_the_name_of_an_if_not_exists_index_only() {
+        assert_eq!(
+            index_created_by("CREATE INDEX IF NOT EXISTS idx_datasets_status ON datasets(status)"),
+            Some("idx_datasets_status")
+        );
+        assert_eq!(
+            index_created_by(
+                "-- a comment first\n\ncreate unique index if not exists\n    some_key\n    ON t(a, b)"
+            ),
+            Some("some_key")
+        );
+        // Not skippable: the statement has to run (and fail, if it must) as written.
+        assert_eq!(index_created_by("CREATE INDEX idx ON t(a)"), None);
+        assert_eq!(
+            index_created_by("CREATE TABLE IF NOT EXISTS t (a INT)"),
+            None
+        );
+        assert_eq!(
+            index_created_by("CREATE INDEX IF NOT EXISTS \"Odd Name\" ON t(a)"),
+            None
+        );
+        assert_eq!(
+            index_created_by("DROP INDEX CONCURRENTLY IF EXISTS idx_x"),
+            None
+        );
+        assert_eq!(index_created_by(""), None);
+    }
+
+    /// Every statement of the schemas that go through `apply_schema`.
+    fn startup_statements() -> Vec<&'static str> {
+        [
+            SCHEMA_SQL,
+            DATASETS_INDEXES_SQL,
+            STORM_EVENTS_SCHEMA_SQL,
+            SEGMENT_CONDITIONS_SCHEMA_SQL,
+        ]
+        .into_iter()
+        .flat_map(|schema| schema.split(';'))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect()
+    }
+
+    /// On a current schema nothing may ask for a table lock: every statement is either one that
+    /// returns before locking when its object exists, or an index that is looked up first.
+    #[test]
+    fn startup_schemas_hold_only_statements_that_are_free_when_current() {
+        for statement in startup_statements() {
+            let code: String = statement
+                .lines()
+                .filter(|l| !l.trim_start().starts_with("--"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let code = code.trim();
+            let free = code.starts_with("CREATE TABLE IF NOT EXISTS ")
+                || code.starts_with("CREATE EXTENSION IF NOT EXISTS ")
+                || code.starts_with("CREATE MATERIALIZED VIEW IF NOT EXISTS ")
+                || index_created_by(statement).is_some();
+            assert!(free, "takes a lock at every start: {code}");
+        }
+    }
+
+    /// The indexes of `datasets` are all recognised (so all skipped when present), including the
+    /// unique key that `register_dataset`'s ON CONFLICT relies on.
+    #[test]
+    fn datasets_indexes_are_all_looked_up_before_they_are_created() {
+        let names: Vec<&str> = DATASETS_INDEXES_SQL
+            .split(';')
+            .filter_map(index_created_by)
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "datasets_model_parameter_level_ref_fh_fm_key",
+                "idx_datasets_model_param",
+                "idx_datasets_valid_time",
+                "idx_datasets_status",
+            ]
+        );
+    }
+
+    /// A column that is only added by `add_missing_columns` on an old table must also be in the
+    /// `CREATE TABLE`, or a fresh database would get it through an `ALTER` at its first start
+    /// and, worse, the two could drift apart.
+    #[test]
+    fn added_columns_are_part_of_the_create_table_too() {
+        for (schema, columns) in [
+            (SCHEMA_SQL, &DATASETS_ADDED_COLUMNS[..]),
+            (STORM_EVENTS_SCHEMA_SQL, &STORM_EVENTS_ADDED_COLUMNS[..]),
+            (
+                SEGMENT_CONDITIONS_SCHEMA_SQL,
+                &SEGMENT_CONDITIONS_ADDED_COLUMNS[..],
+            ),
+        ] {
+            for (name, definition) in columns {
+                let wanted = format!("{name} {definition}");
+                let found = schema.lines().any(|line| {
+                    let line = line.split_whitespace().collect::<Vec<_>>().join(" ");
+                    line.starts_with(&wanted)
+                });
+                assert!(found, "no `{wanted}` in the CREATE TABLE");
+            }
+        }
+    }
+
+    /// Postgres cuts identifiers at 63 bytes; a longer name here would never match `conname`.
+    #[test]
+    fn the_old_datasets_key_name_fits_a_postgres_identifier() {
+        assert!(DATASETS_OLD_UNIQUE_KEY.len() <= 63);
+    }
 
     // =========================================================================
     // stitch_valid_times
@@ -3295,9 +3941,6 @@ mod tests {
 /// `CREATE TABLE IF NOT EXISTS` leaves such a table as it is; see `Catalog::migrate_nws_alerts`.
 const NWS_ALERTS_ADDED_COLUMNS: [(&str, &str); 2] =
     [("content_hash", "TEXT"), ("hashed_seen_at", "TIMESTAMPTZ")];
-/// How long the `ALTER TABLE` that adds one waits for its lock (ms), and how many times it is tried.
-const NWS_ALERTS_ALTER_LOCK_TIMEOUT_MS: u32 = 2000;
-const NWS_ALERTS_ALTER_ATTEMPTS: u32 = 5;
 
 /// NWS alerts (api.weather.gov). See `storage::nws_alerts`.
 ///

@@ -23,9 +23,12 @@
 //! The cleanup system includes safeguards to prevent data loss during ingestion outages:
 //!
 //! ## Forecast Models (HRRR, GFS)
-//! - Uses `keep_latest_runs` to protect the N most recent complete model runs
-//! - A run is "complete" when all expected forecast hours are ingested
-//! - Only deletes old runs when a newer complete run exists
+//! - `keep_latest_runs` protects the N most recent model runs, complete or not
+//! - A run is "complete" when every forecast hour its config schedules for that cycle has
+//!   at least one dataset (`storage::run_completeness`)
+//! - The newest complete run is never expired: when none of the N most recent runs is
+//!   complete (new cycles have only just begun to arrive after an outage), the newest
+//!   complete run behind them is protected as well
 //!
 //! ## Observation Models (MRMS, GOES)
 //! - Uses `keep_latest_observations` to always keep the N most recent observations
@@ -53,7 +56,7 @@ use anyhow::Result;
 use chrono::{DateTime, Duration, Utc};
 use futures::stream::{self, StreamExt};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Display;
 use std::future::Future;
 use std::path::Path;
@@ -146,6 +149,28 @@ pub struct CleanupConfig {
     /// How many expired storage paths (zarr directories) are deleted from
     /// object storage at the same time (`CLEANUP_DELETE_CONCURRENCY`).
     pub delete_concurrency: usize,
+    /// Models whose retention settings could not be read (model id and config file stem, with
+    /// the reason). Nothing of theirs is ever expired or treated as an orphan: a config with a
+    /// typo must not turn into a guessed policy. See [`CleanupConfig::hold_reason`].
+    pub held_models: HashMap<String, String>,
+    /// Set when the model config directory was missing, unreadable or held no usable file.
+    /// Then no model's policy is known and every model is held, not only the listed ones.
+    pub hold_all_reason: Option<String>,
+}
+
+/// Retention period reported for a held model: long enough that nothing expires, short enough
+/// that subtracting it from a date cannot overflow.
+const HELD_RETENTION_HOURS: u32 = 100 * 365 * 24;
+
+/// The settings reported for a model whose real ones are unknown: never expires.
+fn held_retention_config() -> ModelRetentionConfig {
+    ModelRetentionConfig {
+        hours: HELD_RETENTION_HOURS,
+        model_type: ModelType::Static,
+        keep_latest_runs: u32::MAX,
+        keep_latest_observations: u32::MAX,
+        expected_forecast_hours: None,
+    }
 }
 
 /// Default for [`CleanupConfig::delete_concurrency`].
@@ -167,6 +192,8 @@ impl Default for CleanupConfig {
             model_configs: HashMap::new(),
             default_retention_hours: 24, // 24 hours default
             delete_concurrency: DEFAULT_DELETE_CONCURRENCY,
+            held_models: HashMap::new(),
+            hold_all_reason: None,
         }
     }
 }
@@ -260,6 +287,46 @@ struct ModelConfigModel {
     enabled: Option<bool>,
 }
 
+/// What [`CleanupConfig::load_models`] found.
+struct LoadedModels {
+    configs: HashMap<String, ModelRetentionConfig>,
+    held: HashMap<String, String>,
+    hold_all_reason: Option<String>,
+}
+
+/// Record that the model config at `path` could not be used, under every name the model may
+/// have in the catalog: the file stem (files are named after their model) and, when the YAML
+/// is at least well-formed, its `model.id`.
+fn hold_unreadable_model(
+    held: &mut HashMap<String, String>,
+    path: &Path,
+    contents: Option<&str>,
+    problem: &str,
+) {
+    let reason = format!("{}: {problem}", path.display());
+    let mut names: Vec<String> = Vec::new();
+    if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+        names.push(stem.to_string());
+    }
+    let id = contents
+        .and_then(|c| serde_yaml::from_str::<serde_yaml::Value>(c).ok())
+        .and_then(|v| v.get("model")?.get("id")?.as_str().map(str::to_string));
+    if let Some(id) = id {
+        if !names.contains(&id) {
+            names.push(id);
+        }
+    }
+    error!(
+        models = ?names,
+        reason = %reason,
+        "Model config cannot be read - its retention policy is unknown, so nothing of this \
+         model will be expired until the file is fixed"
+    );
+    for name in names {
+        held.insert(name, reason.clone());
+    }
+}
+
 /// Retention settings for a model that was switched off to be purged.
 ///
 /// Only applies when the model has both `model.enabled: false` and
@@ -293,18 +360,65 @@ fn purge_if_disabled(
     }
 }
 
+/// Parse an on/off setting such as `ENABLE_CLEANUP`.
+///
+/// `true/1/yes/on/enabled` and `false/0/no/off/disabled` in any case, with surrounding
+/// spaces. Anything else is not a decision to switch a deletion task off (it used to be:
+/// `ENABLE_CLEANUP=yes` stopped retention with one info line), so it keeps `default` and warns.
+fn parse_enabled(name: &str, raw: Option<&str>, default: bool) -> bool {
+    let Some(raw) = raw else {
+        return default;
+    };
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "on" | "enabled" => true,
+        "false" | "0" | "no" | "off" | "disabled" => false,
+        _ => {
+            warn!(
+                name,
+                value = %raw,
+                default,
+                "Not a recognised on/off value, using the default"
+            );
+            default
+        }
+    }
+}
+
+/// Parse a task period in seconds such as `CLEANUP_INTERVAL_SECS`. Unparsable or zero keeps
+/// `default` and warns: a zero period panics the tokio interval inside the spawned task, which
+/// stops the task while the service stays up and healthy.
+fn parse_interval_secs(name: &str, raw: Option<&str>, default: u64) -> u64 {
+    let Some(raw) = raw else {
+        return default;
+    };
+    match raw.trim().parse::<u64>() {
+        Ok(secs) if secs > 0 => secs,
+        _ => {
+            warn!(
+                name,
+                value = %raw,
+                default,
+                "Not a positive number of seconds, using the default"
+            );
+            default
+        }
+    }
+}
+
 impl CleanupConfig {
     /// Load cleanup configuration from environment and model config files.
     pub fn from_env_and_configs(config_dir: &str) -> Self {
-        let enabled = std::env::var("ENABLE_CLEANUP")
-            .ok()
-            .map(|v| v.to_lowercase() == "true" || v == "1")
-            .unwrap_or(true); // Enabled by default
+        let enabled = parse_enabled(
+            "ENABLE_CLEANUP",
+            std::env::var("ENABLE_CLEANUP").ok().as_deref(),
+            true, // Enabled by default
+        );
 
-        let interval_secs = std::env::var("CLEANUP_INTERVAL_SECS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(3600); // 1 hour default
+        let interval_secs = parse_interval_secs(
+            "CLEANUP_INTERVAL_SECS",
+            std::env::var("CLEANUP_INTERVAL_SECS").ok().as_deref(),
+            3600, // 1 hour default
+        );
 
         let default_retention_hours = std::env::var("DEFAULT_RETENTION_HOURS")
             .ok()
@@ -315,33 +429,60 @@ impl CleanupConfig {
             parse_delete_concurrency(std::env::var("CLEANUP_DELETE_CONCURRENCY").ok().as_deref());
 
         // Load model retention settings from config files
-        let model_configs = Self::load_model_configs(config_dir);
+        let loaded = Self::load_models(config_dir);
 
         Self {
             enabled,
             interval_secs,
-            model_configs,
+            model_configs: loaded.configs,
             default_retention_hours,
             delete_concurrency,
+            held_models: loaded.held,
+            hold_all_reason: loaded.hold_all_reason,
         }
     }
 
-    /// Load retention settings from model YAML files.
+    /// Load retention settings from model YAML files (the parsed ones only).
+    #[cfg(test)]
     fn load_model_configs(config_dir: &str) -> HashMap<String, ModelRetentionConfig> {
+        Self::load_models(config_dir).configs
+    }
+
+    /// Load retention settings from model YAML files, and note what could not be read.
+    fn load_models(config_dir: &str) -> LoadedModels {
         let mut configs = HashMap::new();
+        let mut held: HashMap<String, String> = HashMap::new();
         let models_dir = Path::new(config_dir).join("models");
 
-        if !models_dir.exists() {
-            warn!("Model config directory not found: {:?}", models_dir);
-            return configs;
-        }
+        let entries = match std::fs::read_dir(&models_dir) {
+            Ok(entries) => entries,
+            Err(e) => {
+                let reason = format!("model config directory {models_dir:?} cannot be read: {e}");
+                error!(
+                    "{reason} - retention policies are unknown, so NOTHING will be expired \
+                     until this is fixed"
+                );
+                return LoadedModels {
+                    configs,
+                    held,
+                    hold_all_reason: Some(reason),
+                };
+            }
+        };
 
         // Read all YAML files in the models directory
-        if let Ok(entries) = std::fs::read_dir(&models_dir) {
+        {
             for entry in entries.flatten() {
                 let path = entry.path();
                 if path.extension().is_some_and(|e| e == "yaml" || e == "yml") {
-                    if let Ok(contents) = std::fs::read_to_string(&path) {
+                    let contents = match std::fs::read_to_string(&path) {
+                        Ok(contents) => contents,
+                        Err(e) => {
+                            hold_unreadable_model(&mut held, &path, None, &e.to_string());
+                            continue;
+                        }
+                    };
+                    {
                         match serde_yaml::from_str::<ModelConfigFile>(&contents) {
                             Ok(config) => {
                                 let model_id = config.model.id.clone();
@@ -415,10 +556,11 @@ impl CleanupConfig {
                                 configs.insert(model_id, model_config);
                             }
                             Err(e) => {
-                                warn!(
-                                    path = ?path,
-                                    error = %e,
-                                    "Failed to parse model config"
+                                hold_unreadable_model(
+                                    &mut held,
+                                    &path,
+                                    Some(&contents),
+                                    &e.to_string(),
                                 );
                             }
                         }
@@ -427,11 +569,41 @@ impl CleanupConfig {
             }
         }
 
-        configs
+        // A model that is both parsed (from one file) and held (from another) stays held.
+        let hold_all_reason = (configs.is_empty()).then(|| {
+            let reason = format!("no usable model config in {models_dir:?}");
+            error!(
+                "{reason} - retention policies are unknown, so NOTHING will be expired until \
+                 this is fixed"
+            );
+            reason
+        });
+
+        LoadedModels {
+            configs,
+            held,
+            hold_all_reason,
+        }
+    }
+
+    /// Why nothing of `model` may be deleted, if its retention settings are unknown: its
+    /// config file did not parse, or no model config could be loaded at all.
+    pub fn hold_reason(&self, model: &str) -> Option<&str> {
+        self.held_models
+            .get(model)
+            .or(self.hold_all_reason.as_ref())
+            .map(String::as_str)
     }
 
     /// Get retention config for a model.
+    ///
+    /// A model that is held (see [`CleanupConfig::hold_reason`]) is reported as static with an
+    /// effectively endless retention, so no caller can expire it by accident. A model that
+    /// simply has no config file gets `default_retention_hours`.
     pub fn get_model_config(&self, model: &str) -> ModelRetentionConfig {
+        if self.hold_reason(model).is_some() {
+            return held_retention_config();
+        }
         self.model_configs
             .get(model)
             .cloned()
@@ -467,6 +639,43 @@ pub struct SyncConfig {
     /// ingested while a sync cycle is in flight (bucket listings can take
     /// tens of seconds on large buckets) is wrongly deleted.
     pub grace_secs: u64,
+    /// Ceiling on one pass (`SYNC_MAX_DELETE_FRACTION`, default 0.2): a side whose orphans are
+    /// more than this share of everything on that side is not touched at all. A healthy
+    /// system has a handful of orphans; a large share means one of the two snapshots is wrong
+    /// (restored or truncated database, wrong bucket), not that the data is. See
+    /// [`plan_sync_deletions`].
+    pub max_delete_fraction: f64,
+    /// Models whose rows and objects sync never deletes: static datasets and models whose
+    /// retention config could not be read. Filled by [`SyncConfig::protecting`].
+    pub protected_models: HashSet<String>,
+    /// Set when no model's policy is known (see [`CleanupConfig::hold_all_reason`]): sync then
+    /// deletes nothing.
+    pub hold_all_reason: Option<String>,
+}
+
+/// Default for [`SyncConfig::max_delete_fraction`].
+pub const DEFAULT_SYNC_MAX_DELETE_FRACTION: f64 = 0.2;
+
+/// A pass that deletes at most this many paths on a side is not subject to the fraction, so
+/// that a small (development) catalog can still be reconciled.
+const SYNC_CEILING_MIN_ORPHANS: usize = 20;
+
+/// Parse `SYNC_MAX_DELETE_FRACTION`: a number above 0 and at most 1, else the default.
+fn parse_max_delete_fraction(raw: Option<&str>) -> f64 {
+    match raw {
+        None => DEFAULT_SYNC_MAX_DELETE_FRACTION,
+        Some(v) => match v.trim().parse::<f64>() {
+            Ok(f) if f > 0.0 && f <= 1.0 => f,
+            _ => {
+                warn!(
+                    value = %v,
+                    default = DEFAULT_SYNC_MAX_DELETE_FRACTION,
+                    "Invalid SYNC_MAX_DELETE_FRACTION (want 0 < x <= 1), using default"
+                );
+                DEFAULT_SYNC_MAX_DELETE_FRACTION
+            }
+        },
+    }
 }
 
 impl Default for SyncConfig {
@@ -475,6 +684,9 @@ impl Default for SyncConfig {
             enabled: true,
             interval_secs: 3600, // Reconciliation job - hourly is plenty
             grace_secs: 900,     // 15 minutes
+            max_delete_fraction: DEFAULT_SYNC_MAX_DELETE_FRACTION,
+            protected_models: HashSet::new(),
+            hold_all_reason: None,
         }
     }
 }
@@ -482,15 +694,17 @@ impl Default for SyncConfig {
 impl SyncConfig {
     /// Load sync configuration from environment.
     pub fn from_env() -> Self {
-        let enabled = std::env::var("ENABLE_SYNC")
-            .ok()
-            .map(|v| v.to_lowercase() == "true" || v == "1")
-            .unwrap_or(true); // Enabled by default
+        let enabled = parse_enabled(
+            "ENABLE_SYNC",
+            std::env::var("ENABLE_SYNC").ok().as_deref(),
+            true, // Enabled by default
+        );
 
-        let interval_secs = std::env::var("SYNC_INTERVAL_SECS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(3600); // 1 hour default
+        let interval_secs = parse_interval_secs(
+            "SYNC_INTERVAL_SECS",
+            std::env::var("SYNC_INTERVAL_SECS").ok().as_deref(),
+            3600, // 1 hour default
+        );
 
         let grace_secs = std::env::var("SYNC_GRACE_SECS")
             .ok()
@@ -501,8 +715,145 @@ impl SyncConfig {
             enabled,
             interval_secs,
             grace_secs,
+            max_delete_fraction: parse_max_delete_fraction(
+                std::env::var("SYNC_MAX_DELETE_FRACTION").ok().as_deref(),
+            ),
+            protected_models: HashSet::new(),
+            hold_all_reason: None,
         }
     }
+
+    /// Exempt from sync what retention itself never deletes: static models (VIIRS is ingested
+    /// by hand and nothing would bring it back) and models whose config could not be read.
+    pub fn protecting(mut self, cleanup: &CleanupConfig) -> Self {
+        self.protected_models.extend(
+            cleanup
+                .model_configs
+                .iter()
+                .filter(|(_, c)| c.model_type == ModelType::Static)
+                .map(|(model, _)| model.clone()),
+        );
+        self.protected_models
+            .extend(cleanup.held_models.keys().cloned());
+        if self.hold_all_reason.is_none() {
+            self.hold_all_reason = cleanup.hold_all_reason.clone();
+        }
+        self
+    }
+}
+
+/// The model a storage path belongs to: the directory under `grids/`, `shredded/` or `raw/`.
+fn model_of_storage_path(path: &str) -> Option<&str> {
+    let mut parts = path.split('/');
+    match parts.next() {
+        Some("grids" | "shredded" | "raw") => parts.next().filter(|model| !model.is_empty()),
+        _ => None,
+    }
+}
+
+/// What one sync pass may delete.
+#[derive(Debug, Default, Clone, PartialEq)]
+struct SyncPlan {
+    /// Catalog rows (by storage path) to delete
+    delete_db: Vec<String>,
+    /// Storage paths to delete
+    delete_minio: Vec<String>,
+    /// Orphans left alone because their model is protected
+    protected_skipped: u64,
+    /// Why a side (or everything) is left alone this pass
+    refusals: Vec<String>,
+}
+
+/// Apply the safety rules to the orphans a pass found. Sync deletes whatever one side lacks
+/// from the other, so a wrong snapshot of either side would empty the other; these rules
+/// make it stop instead:
+///
+/// 1. nothing at all when no model's retention policy is known;
+/// 2. nothing that belongs to a protected (static or held) model;
+/// 3. an empty side is never authoritative: no rows are deleted against an empty listing and
+///    no objects against an empty table;
+/// 4. a side whose orphans exceed `max_delete_fraction` of what that side holds (and
+///    [`SYNC_CEILING_MIN_ORPHANS`]) is left alone entirely.
+///
+/// `db_paths` / `minio_paths` are how many distinct storage paths the table and the listing
+/// (`grids/` and `shredded/`) hold.
+fn plan_sync_deletions(
+    orphan_db: Vec<String>,
+    orphan_minio: Vec<String>,
+    db_paths: u64,
+    minio_paths: u64,
+    config: &SyncConfig,
+) -> SyncPlan {
+    let mut plan = SyncPlan::default();
+
+    if let Some(reason) = &config.hold_all_reason {
+        if !orphan_db.is_empty() || !orphan_minio.is_empty() {
+            plan.refusals.push(format!(
+                "retention policies are unknown ({reason}): not deleting {} orphan row path(s) \
+                 or {} orphan object path(s)",
+                orphan_db.len(),
+                orphan_minio.len()
+            ));
+        }
+        return plan;
+    }
+
+    let mut unprotected = |paths: Vec<String>| -> Vec<String> {
+        let (keep, skip): (Vec<String>, Vec<String>) = paths.into_iter().partition(|path| {
+            !model_of_storage_path(path).is_some_and(|m| config.protected_models.contains(m))
+        });
+        plan.protected_skipped += skip.len() as u64;
+        keep
+    };
+    let orphan_db = unprotected(orphan_db);
+    let orphan_minio = unprotected(orphan_minio);
+
+    let over_ceiling = |orphans: usize, total: u64| {
+        orphans > SYNC_CEILING_MIN_ORPHANS
+            && orphans as f64 > config.max_delete_fraction * total as f64
+    };
+
+    if !orphan_db.is_empty() {
+        if minio_paths == 0 {
+            plan.refusals.push(format!(
+                "the storage listing is empty: not deleting {} catalog row path(s) on its word \
+                 (wrong bucket or endpoint?)",
+                orphan_db.len()
+            ));
+        } else if over_ceiling(orphan_db.len(), db_paths) {
+            plan.refusals.push(format!(
+                "{} of {} catalog row paths have no objects, more than the {:.0}% a pass may \
+                 delete: not deleting any (is the storage listing complete?)",
+                orphan_db.len(),
+                db_paths,
+                config.max_delete_fraction * 100.0
+            ));
+        } else {
+            plan.delete_db = orphan_db;
+        }
+    }
+
+    if !orphan_minio.is_empty() {
+        if db_paths == 0 {
+            plan.refusals.push(format!(
+                "the datasets table is empty: not deleting {} storage path(s) on its word \
+                 (restored, truncated or fresh database?)",
+                orphan_minio.len()
+            ));
+        } else if over_ceiling(orphan_minio.len(), minio_paths) {
+            plan.refusals.push(format!(
+                "{} of {} storage paths have no catalog row, more than the {:.0}% a pass may \
+                 delete: not deleting any (is the datasets table complete?)",
+                orphan_minio.len(),
+                minio_paths,
+                config.max_delete_fraction * 100.0
+            ));
+        } else {
+            plan.delete_minio = orphan_minio;
+        }
+    }
+
+    plan
 }
 
 /// Information about a protected run (for admin visibility).
@@ -548,6 +899,18 @@ impl CleanupTask {
         let models = self.ctx.catalog.list_models().await?;
 
         for model in &models {
+            // Unknown policy: touch nothing, and say so every cycle until it is fixed.
+            if let Some(reason) = self.config.hold_reason(model) {
+                error!(
+                    model = %model,
+                    reason = %reason,
+                    "Retention policy unknown - NOT expiring anything for this model; \
+                     fix its config and restart"
+                );
+                stats.models_held += 1;
+                continue;
+            }
+
             let model_config = self.config.get_model_config(model);
 
             // Skip static models - they never expire
@@ -619,7 +982,17 @@ impl CleanupTask {
                 expired_paths,
                 self.config.delete_concurrency,
                 DB_DELETE_BATCH_SIZE,
-                |path| async move { delete_storage_path(storage, &path).await },
+                |path| async move {
+                    // WX-137: the list of expired paths is a snapshot that can be hours old
+                    // by the time a path's turn comes; a file re-ingested since then has an
+                    // `available` row again and must keep its objects.
+                    delete_if_still_expired(
+                        path,
+                        |p| async move { catalog.is_path_still_expired(&p).await },
+                        |p| async move { delete_storage_path(storage, &p).await },
+                    )
+                    .await
+                },
                 |paths| async move { Ok(catalog.delete_expired_by_paths(&paths).await?) },
             )
             .await?;
@@ -651,7 +1024,11 @@ impl CleanupTask {
     }
 
     /// Cleanup logic for forecast models (HRRR, GFS).
-    /// Protects the latest N runs (by reference_time) before deleting old data.
+    ///
+    /// Protected whatever their age: the `keep_latest_runs` newest runs (complete or not),
+    /// and the newest COMPLETE run when none of those is complete (an outage followed by the
+    /// first files of new cycles must not expire the last usable run). "Complete" is
+    /// defined in `storage::run_completeness` from the model's scheduled forecast hours.
     async fn cleanup_forecast_model(
         &self,
         model: &str,
@@ -659,24 +1036,35 @@ impl CleanupTask {
         cutoff: DateTime<Utc>,
     ) -> Result<u64> {
         // Get all runs for this model, sorted by reference_time DESC
-        let runs = self.ctx.catalog.get_model_runs_with_counts(model).await?;
+        let runs = self
+            .ctx
+            .catalog
+            .get_model_runs_with_hour_counts(model)
+            .await?;
 
         if runs.is_empty() {
             debug!(model = %model, "No runs found, skipping cleanup");
             return Ok(0);
         }
 
-        // Protect the N most recent runs regardless of completeness
-        // The query already returns runs sorted by reference_time DESC
-        let runs_to_protect: Vec<DateTime<Utc>> = runs
-            .iter()
-            .take(config.keep_latest_runs as usize)
-            .map(|(ref_time, _)| *ref_time)
-            .collect();
+        let hour_counts: Vec<(DateTime<Utc>, i64)> =
+            runs.iter().map(|(run, _, hours)| (*run, *hours)).collect();
+        let protected = storage::run_completeness::runs_to_protect(
+            &hour_counts,
+            config.keep_latest_runs as usize,
+            self.ctx.catalog.run_expectation(model),
+        );
+        let runs_to_protect: Vec<DateTime<Utc>> =
+            protected.iter().map(|p| p.reference_time).collect();
 
         info!(
             model = %model,
             protected_runs = ?runs_to_protect.iter().map(|r| r.to_rfc3339()).collect::<Vec<_>>(),
+            kept_as_newest_complete = ?protected
+                .iter()
+                .filter(|p| !p.among_latest)
+                .map(|p| p.reference_time.to_rfc3339())
+                .collect::<Vec<_>>(),
             total_runs = runs.len(),
             keep_latest_runs = config.keep_latest_runs,
             "Protecting most recent runs from cleanup"
@@ -745,22 +1133,42 @@ impl CleanupTask {
 
         match model_config.model_type {
             ModelType::Forecast => {
-                // Protect the N most recent runs by reference_time
-                let protected: Vec<ProtectedRunInfo> = runs
+                // The same selection the cleanup makes, with each run's real completeness
+                let with_hours = self
+                    .ctx
+                    .catalog
+                    .get_model_runs_with_hour_counts(model)
+                    .await?;
+                let hour_counts: Vec<(DateTime<Utc>, i64)> = with_hours
                     .iter()
-                    .take(model_config.keep_latest_runs as usize)
-                    .enumerate()
-                    .map(|(idx, (ref_time, count))| ProtectedRunInfo {
-                        reference_time: *ref_time,
-                        dataset_count: *count,
-                        is_complete: true,
-                        reason: format!(
+                    .map(|(run, _, hours)| (*run, *hours))
+                    .collect();
+                let protected: Vec<ProtectedRunInfo> = storage::run_completeness::runs_to_protect(
+                    &hour_counts,
+                    model_config.keep_latest_runs as usize,
+                    self.ctx.catalog.run_expectation(model),
+                )
+                .into_iter()
+                .enumerate()
+                .map(|(idx, p)| ProtectedRunInfo {
+                    reference_time: p.reference_time,
+                    dataset_count: with_hours
+                        .iter()
+                        .find(|(run, _, _)| *run == p.reference_time)
+                        .map(|(_, datasets, _)| *datasets)
+                        .unwrap_or(0),
+                    is_complete: p.is_complete,
+                    reason: if p.among_latest {
+                        format!(
                             "Recent run #{}, protected by keep_latest_runs={}",
                             idx + 1,
                             model_config.keep_latest_runs
-                        ),
-                    })
-                    .collect();
+                        )
+                    } else {
+                        "Newest complete run (the more recent runs are still partial)".to_string()
+                    },
+                })
+                .collect();
 
                 Ok(protected)
             }
@@ -837,6 +1245,9 @@ pub struct CleanupStats {
     pub records_deleted: u64,
     /// Number of storage paths whose delete failed (their rows are kept for retry)
     pub delete_errors: u64,
+    /// Number of catalog models left untouched because their retention policy is unknown
+    /// (unparsable config; see [`CleanupConfig::hold_reason`])
+    pub models_held: u64,
 }
 
 /// Expired rows are removed from the database in batches of this many
@@ -873,6 +1284,43 @@ struct PurgeOutcome {
     delete_errors: u64,
     /// Database rows deleted.
     records_deleted: u64,
+}
+
+/// Delete a path's files unless one of its catalog rows is no longer `expired` (WX-137).
+///
+/// Retention deletes from a snapshot of expired paths, and a purge of tens of thousands of
+/// paths takes a long time. If the downloader's pending-file retry re-ingests a file in the
+/// meantime, the upsert makes its row `available` again and rewrites its objects; deleting
+/// the path then would leave that row pointing at nothing. So the row state is read again
+/// immediately before the delete: a revived path is left alone (`Ok(0)`: nothing deleted,
+/// and `delete_expired_by_paths` afterwards removes expired rows only, so the revived row
+/// stays). If the state cannot be read the path is not deleted either (`Err`: counted and
+/// retried next cycle).
+///
+/// What remains is the instant between this check and the delete itself (milliseconds
+/// instead of hours); closing it completely needs a row-level claim in the catalog.
+async fn delete_if_still_expired<C, CF, CE, D, DF>(
+    path: String,
+    still_expired: C,
+    delete: D,
+) -> Result<u64>
+where
+    C: FnOnce(String) -> CF,
+    CF: Future<Output = std::result::Result<bool, CE>>,
+    CE: Display,
+    D: FnOnce(String) -> DF,
+    DF: Future<Output = Result<u64>>,
+{
+    match still_expired(path.clone()).await {
+        Ok(true) => delete(path).await,
+        Ok(false) => {
+            info!(path = %path, "Expired path was re-ingested meanwhile; keeping its files");
+            Ok(0)
+        }
+        Err(e) => Err(anyhow::anyhow!(
+            "could not confirm that {path} is still expired: {e}"
+        )),
+    }
 }
 
 /// Delete expired storage paths concurrently and their database rows
@@ -1012,6 +1460,11 @@ pub struct SyncStats {
     pub orphan_minio_deleted: u64,
     /// Errors encountered during sync
     pub errors: Vec<String>,
+    /// Orphans left alone because their model is static or its config could not be read
+    pub protected_skipped: u64,
+    /// Why this pass refused to delete a side (empty snapshot, or more orphans than the
+    /// ceiling allows). Each is also in `errors`.
+    pub refusals: Vec<String>,
 }
 
 /// Detailed preview of what will be synced.
@@ -1039,6 +1492,10 @@ struct SyncAnalysis {
     db_records_checked: u64,
     /// Total MinIO objects checked
     minio_objects_checked: u64,
+    /// Distinct storage paths the catalog holds
+    db_paths: u64,
+    /// Distinct logical paths listed under `grids/` and `shredded/`
+    minio_paths: u64,
 }
 
 /// Run `task` now, then once every `period`, forever.
@@ -1053,6 +1510,9 @@ where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = ()>,
 {
+    // `interval_at` panics on a zero period. The env parsing rejects zero, but the configs
+    // are plain structs anyone can build.
+    let period = period.max(TokioDuration::from_secs(1));
     let mut ticker = interval_at(Instant::now() + period, period);
     ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
     task().await;
@@ -1250,6 +1710,11 @@ impl SyncTask {
             orphan_minio_paths,
             db_records_checked,
             minio_objects_checked,
+            db_paths: db_rows.len() as u64,
+            minio_paths: minio_path_ages
+                .keys()
+                .filter(|path| path.starts_with("shredded/") || path.starts_with("grids/"))
+                .count() as u64,
         })
     }
 
@@ -1266,9 +1731,36 @@ impl SyncTask {
         let analysis = self.analyze().await?;
         stats.db_records_checked = analysis.db_records_checked;
         stats.minio_objects_checked = analysis.minio_objects_checked;
+        stats.orphan_db_records = analysis.orphan_db_paths.len() as u64;
+        stats.orphan_minio_objects = analysis.orphan_minio_paths.len() as u64;
 
-        let orphan_db_paths = analysis.orphan_db_paths;
-        stats.orphan_db_records = orphan_db_paths.len() as u64;
+        // What may actually be deleted. Also worked out for a dry run, so that the admin
+        // preview shows a refusal before anyone presses the button.
+        let plan = plan_sync_deletions(
+            analysis.orphan_db_paths,
+            analysis.orphan_minio_paths,
+            analysis.db_paths,
+            analysis.minio_paths,
+            &self.config,
+        );
+        stats.protected_skipped = plan.protected_skipped;
+        if plan.protected_skipped > 0 {
+            info!(
+                count = plan.protected_skipped,
+                "Orphans of static or held models left alone"
+            );
+        }
+        for refusal in &plan.refusals {
+            error!(
+                delete = delete,
+                "SYNC REFUSED TO DELETE: {refusal}. Nothing on that side was touched; \
+                 investigate before the next pass"
+            );
+            stats.errors.push(format!("refused: {refusal}"));
+        }
+        stats.refusals = plan.refusals;
+
+        let orphan_db_paths = plan.delete_db;
 
         if !orphan_db_paths.is_empty() {
             info!(
@@ -1302,8 +1794,7 @@ impl SyncTask {
             }
         }
 
-        let orphan_minio_paths = analysis.orphan_minio_paths;
-        stats.orphan_minio_objects = orphan_minio_paths.len() as u64;
+        let orphan_minio_paths = plan.delete_minio;
 
         if !orphan_minio_paths.is_empty() {
             info!(
@@ -1451,6 +1942,260 @@ mod tests {
         assert_eq!(orphan_minio, ["grids/old/orphan.zarr"]);
     }
 
+    // ------------------------------------------------------------------
+    // Sync deletion ceiling (`plan_sync_deletions`)
+    // ------------------------------------------------------------------
+
+    fn orphans(prefix: &str, n: usize) -> Vec<String> {
+        (0..n).map(|i| format!("{prefix}/run/{i}.zarr")).collect()
+    }
+
+    #[test]
+    fn sync_deletes_a_few_orphans_on_both_sides() {
+        let plan = plan_sync_deletions(
+            orphans("grids/hrrr", 3),
+            orphans("grids/gfs", 5),
+            10_000,
+            10_005,
+            &SyncConfig::default(),
+        );
+        assert_eq!(plan.delete_db.len(), 3);
+        assert_eq!(plan.delete_minio.len(), 5);
+        assert!(plan.refusals.is_empty());
+        assert_eq!(plan.protected_skipped, 0);
+    }
+
+    /// A `TRUNCATE datasets`, a restore from an old dump or a fresh database: every object
+    /// older than the grace looks like an orphan.
+    #[test]
+    fn sync_does_not_empty_the_bucket_for_an_empty_or_stale_table() {
+        let config = SyncConfig::default();
+
+        let plan = plan_sync_deletions(vec![], orphans("grids/hrrr", 5), 0, 5, &config);
+        assert!(
+            plan.delete_minio.is_empty(),
+            "an empty table is not authoritative"
+        );
+        assert!(
+            plan.refusals[0].contains("datasets table is empty"),
+            "{:?}",
+            plan.refusals
+        );
+
+        // A new database that has ingested a little since: 9 000 of 9 050 paths unreferenced.
+        let plan = plan_sync_deletions(vec![], orphans("grids/hrrr", 9_000), 50, 9_050, &config);
+        assert!(plan.delete_minio.is_empty());
+        assert!(
+            plan.refusals[0].contains("9000 of 9050"),
+            "{:?}",
+            plan.refusals
+        );
+    }
+
+    /// A wrong bucket or endpoint, or a fresh volume: every row older than the grace looks
+    /// like an orphan.
+    #[test]
+    fn sync_does_not_empty_the_table_for_an_empty_or_partial_listing() {
+        let config = SyncConfig::default();
+
+        let plan = plan_sync_deletions(orphans("grids/hrrr", 5), vec![], 5, 0, &config);
+        assert!(
+            plan.delete_db.is_empty(),
+            "an empty listing is not authoritative"
+        );
+        assert!(
+            plan.refusals[0].contains("storage listing is empty"),
+            "{:?}",
+            plan.refusals
+        );
+
+        let plan =
+            plan_sync_deletions(orphans("grids/hrrr", 4_000), vec![], 10_000, 6_000, &config);
+        assert!(plan.delete_db.is_empty());
+        assert!(
+            plan.refusals[0].contains("4000 of 10000"),
+            "{:?}",
+            plan.refusals
+        );
+    }
+
+    #[test]
+    fn the_sync_ceiling_is_per_side_configurable_and_spares_small_passes() {
+        let config = SyncConfig::default();
+        // One side over the ceiling does not stop the other.
+        let plan = plan_sync_deletions(
+            orphans("grids/hrrr", 4),
+            orphans("grids/gfs", 500),
+            1_000,
+            1_000,
+            &config,
+        );
+        assert_eq!(plan.delete_db.len(), 4);
+        assert!(plan.delete_minio.is_empty());
+        assert_eq!(plan.refusals.len(), 1);
+
+        // Exactly at the fraction is allowed, one more is not (20% of 1000).
+        let at = plan_sync_deletions(orphans("grids/hrrr", 200), vec![], 1_000, 1_000, &config);
+        assert_eq!(at.delete_db.len(), 200);
+        let over = plan_sync_deletions(orphans("grids/hrrr", 201), vec![], 1_000, 1_000, &config);
+        assert!(over.delete_db.is_empty());
+
+        // A handful is always reconciled, whatever share of a small catalog it is.
+        let small = plan_sync_deletions(orphans("grids/hrrr", 20), vec![], 30, 30, &config);
+        assert_eq!(small.delete_db.len(), 20);
+        let not_small = plan_sync_deletions(orphans("grids/hrrr", 21), vec![], 30, 30, &config);
+        assert!(not_small.delete_db.is_empty());
+
+        // The operator can raise the ceiling.
+        let lenient = SyncConfig {
+            max_delete_fraction: 1.0,
+            ..SyncConfig::default()
+        };
+        let plan = plan_sync_deletions(orphans("grids/hrrr", 900), vec![], 1_000, 1_000, &lenient);
+        assert_eq!(plan.delete_db.len(), 900);
+        // ... but never past an empty side.
+        let plan = plan_sync_deletions(vec![], orphans("grids/hrrr", 900), 0, 900, &lenient);
+        assert!(plan.delete_minio.is_empty());
+    }
+
+    #[test]
+    fn sync_never_deletes_what_belongs_to_a_static_or_held_model() {
+        let mut model_configs = HashMap::new();
+        model_configs.insert(
+            "viirs".to_string(),
+            ModelRetentionConfig {
+                model_type: ModelType::Static,
+                ..ModelRetentionConfig::default()
+            },
+        );
+        model_configs.insert("hrrr".to_string(), ModelRetentionConfig::default());
+        let cleanup = CleanupConfig {
+            model_configs,
+            held_models: HashMap::from([("mrms-qpe".to_string(), "typo".to_string())]),
+            ..CleanupConfig::default()
+        };
+        let config = SyncConfig::default().protecting(&cleanup);
+        assert!(config.protected_models.contains("viirs"));
+        assert!(config.protected_models.contains("mrms-qpe"));
+        assert!(!config.protected_models.contains("hrrr"));
+
+        let plan = plan_sync_deletions(
+            vec![
+                "grids/viirs/nightlights.zarr".to_string(),
+                "grids/hrrr/20261226_00z/tmp_2m_f001.zarr".to_string(),
+            ],
+            vec![
+                "grids/viirs/nightlights.zarr".to_string(),
+                "grids/mrms-qpe/20261226_0000z/qpe_f000.zarr".to_string(),
+                "shredded/viirs/old.grib2".to_string(),
+                // a model that merely starts with a protected name is not protected
+                "grids/viirs-test/x.zarr".to_string(),
+            ],
+            1_000,
+            1_000,
+            &config,
+        );
+        assert_eq!(plan.delete_db, ["grids/hrrr/20261226_00z/tmp_2m_f001.zarr"]);
+        assert_eq!(plan.delete_minio, ["grids/viirs-test/x.zarr"]);
+        assert_eq!(plan.protected_skipped, 4);
+        assert!(plan.refusals.is_empty());
+    }
+
+    #[test]
+    fn sync_deletes_nothing_when_no_retention_policy_is_known() {
+        let cleanup = CleanupConfig {
+            hold_all_reason: Some("config directory missing".to_string()),
+            ..CleanupConfig::default()
+        };
+        let config = SyncConfig::default().protecting(&cleanup);
+        let plan = plan_sync_deletions(
+            orphans("grids/hrrr", 2),
+            orphans("grids/gfs", 2),
+            1_000,
+            1_000,
+            &config,
+        );
+        assert!(plan.delete_db.is_empty() && plan.delete_minio.is_empty());
+        assert!(plan.refusals[0].contains("config directory missing"));
+        // Nothing to delete, nothing to complain about.
+        assert!(plan_sync_deletions(vec![], vec![], 1_000, 1_000, &config)
+            .refusals
+            .is_empty());
+    }
+
+    #[test]
+    fn model_of_storage_path_is_the_directory_under_the_data_prefix() {
+        assert_eq!(
+            model_of_storage_path("grids/hrrr/20261226_00z/a.zarr"),
+            Some("hrrr")
+        );
+        assert_eq!(model_of_storage_path("shredded/gfs/x"), Some("gfs"));
+        assert_eq!(model_of_storage_path("raw/goes18/f.nc"), Some("goes18"));
+        assert_eq!(model_of_storage_path("tiles/hrrr/1/2/3.png"), None);
+        assert_eq!(model_of_storage_path("grids"), None);
+        assert_eq!(model_of_storage_path("grids//x"), None);
+    }
+
+    #[test]
+    fn max_delete_fraction_parsing_rejects_values_that_would_disable_the_ceiling_by_accident() {
+        assert_eq!(
+            parse_max_delete_fraction(None),
+            DEFAULT_SYNC_MAX_DELETE_FRACTION
+        );
+        assert_eq!(parse_max_delete_fraction(Some(" 0.5 ")), 0.5);
+        assert_eq!(parse_max_delete_fraction(Some("1")), 1.0);
+        for bad in ["0", "-0.1", "1.5", "20", "20%", "NaN", "inf", ""] {
+            assert_eq!(
+                parse_max_delete_fraction(Some(bad)),
+                DEFAULT_SYNC_MAX_DELETE_FRACTION,
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn on_off_settings_accept_the_usual_spellings_and_keep_the_default_otherwise() {
+        for on in ["true", "TRUE ", "1", "yes", "On", " enabled"] {
+            assert!(parse_enabled("X", Some(on), false), "{on:?}");
+        }
+        for off in ["false", "False", "0", "no", "OFF", "disabled "] {
+            assert!(!parse_enabled("X", Some(off), true), "{off:?}");
+        }
+        for unknown in ["", "flase", "2", "y es"] {
+            assert!(parse_enabled("X", Some(unknown), true), "{unknown:?}");
+            assert!(!parse_enabled("X", Some(unknown), false), "{unknown:?}");
+        }
+        assert!(parse_enabled("X", None, true));
+        assert!(!parse_enabled("X", None, false));
+    }
+
+    #[test]
+    fn a_task_period_of_zero_or_garbage_falls_back_to_the_default() {
+        assert_eq!(parse_interval_secs("X", None, 3600), 3600);
+        assert_eq!(parse_interval_secs("X", Some(" 600 "), 3600), 600);
+        for bad in ["0", "-1", "1h", "", "3.5"] {
+            assert_eq!(parse_interval_secs("X", Some(bad), 3600), 3600, "{bad:?}");
+        }
+    }
+
+    /// A config built in code with a zero period must not panic the loop either.
+    #[tokio::test(start_paused = true)]
+    async fn a_zero_period_does_not_panic_the_periodic_task() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        let runs = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&runs);
+        let task = tokio::spawn(run_now_then_every(TokioDuration::ZERO, move || {
+            let counter = Arc::clone(&counter);
+            async move {
+                counter.fetch_add(1, SeqCst);
+            }
+        }));
+        tokio::time::sleep(TokioDuration::from_millis(3500)).await;
+        assert!(!task.is_finished(), "the task died");
+        assert_eq!(runs.load(SeqCst), 4, "once at start, then once a second");
+        task.abort();
+    }
+
     #[test]
     fn test_cleanup_config_default() {
         let config = CleanupConfig::default();
@@ -1589,6 +2334,7 @@ retention:
             model_configs,
             default_retention_hours: 24,
             delete_concurrency: DEFAULT_DELETE_CONCURRENCY,
+            ..CleanupConfig::default()
         };
 
         let viirs_config = config.get_model_config("viirs");
@@ -1597,6 +2343,115 @@ retention:
         // Unknown model should default to Forecast, not Static
         let unknown_config = config.get_model_config("unknown-model");
         assert_eq!(unknown_config.model_type, ModelType::Forecast);
+    }
+
+    // ------------------------------------------------------------------
+    // Unreadable model configs are held, not guessed
+    // ------------------------------------------------------------------
+
+    fn scratch_models_dir(name: &str, files: &[(&str, &str)]) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("retention_{name}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("models")).unwrap();
+        for (file, body) in files {
+            std::fs::write(dir.join("models").join(file), body).unwrap();
+        }
+        dir
+    }
+
+    fn config_from(dir: &Path) -> CleanupConfig {
+        let loaded = CleanupConfig::load_models(dir.to_str().unwrap());
+        CleanupConfig {
+            model_configs: loaded.configs,
+            held_models: loaded.held,
+            hold_all_reason: loaded.hold_all_reason,
+            ..CleanupConfig::default()
+        }
+    }
+
+    #[test]
+    fn a_model_whose_yaml_does_not_parse_is_held_and_the_others_are_unaffected() {
+        let dir = scratch_models_dir(
+            "held",
+            &[
+                // a unit suffix on a number: the whole file fails to deserialize
+                (
+                    "mrms-qpe.yaml",
+                    "model: { id: mrms-qpe }\ndimensions: { type: observation }\nretention: { hours: 72h }\n",
+                ),
+                // the file is named differently from its model id: both names are held
+                (
+                    "nightlights.yaml",
+                    "model: { id: viirs }\nretention: { static: yes please }\n",
+                ),
+                // not YAML at all: only the file name is known
+                ("gfs.yaml", "model: [unterminated\n"),
+                ("hrrr.yaml", "model: { id: hrrr }\nretention: { hours: 24, keep_latest_runs: 4 }\n"),
+            ],
+        );
+        let config = config_from(&dir);
+
+        for held in ["mrms-qpe", "viirs", "nightlights", "gfs"] {
+            let reason = config
+                .hold_reason(held)
+                .unwrap_or_else(|| panic!("{held} not held"));
+            assert!(reason.contains(".yaml"), "{reason}");
+            let c = config.get_model_config(held);
+            assert_eq!(c.model_type, ModelType::Static, "{held}");
+            assert!(c.hours >= 24 * 365, "{held}: {} h", c.hours);
+        }
+        // The cutoff a caller might compute from it does not overflow.
+        let _ = Utc::now() - Duration::hours(config.get_model_config("gfs").hours as i64);
+
+        assert_eq!(config.hold_reason("hrrr"), None);
+        assert_eq!(config.get_model_config("hrrr").keep_latest_runs, 4);
+        // A model with no file at all still gets the documented default policy.
+        assert_eq!(config.hold_reason("no-such-model"), None);
+        assert_eq!(config.get_model_config("no-such-model").hours, 24);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn without_any_usable_model_config_every_model_is_held() {
+        // The directory is missing (a config volume that did not mount).
+        let missing =
+            std::env::temp_dir().join(format!("retention_missing_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&missing);
+        let config = config_from(&missing);
+        assert!(config
+            .hold_reason("hrrr")
+            .unwrap()
+            .contains("cannot be read"));
+        assert_eq!(
+            config.get_model_config("viirs").model_type,
+            ModelType::Static
+        );
+
+        // The directory is there but nothing in it parses.
+        let dir = scratch_models_dir("all_broken", &[("hrrr.yaml", "retention: { hours: 24 }\n")]);
+        let config = config_from(&dir);
+        assert!(config.hold_reason("hrrr").unwrap().contains("hrrr.yaml"));
+        assert!(config
+            .hold_reason("gfs")
+            .unwrap()
+            .contains("no usable model config"));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // A config built in code (tests, tools) holds nothing.
+        assert_eq!(CleanupConfig::default().hold_reason("hrrr"), None);
+    }
+
+    #[test]
+    fn every_shipped_model_config_parses() {
+        let config_path = format!("{}/../../config", env!("CARGO_MANIFEST_DIR"));
+        if !Path::new(&config_path).join("models/viirs.yaml").exists() {
+            eprintln!("Skipping test: config/models not found at {config_path}");
+            return;
+        }
+        let loaded = CleanupConfig::load_models(&config_path);
+        assert!(loaded.held.is_empty(), "held models: {:#?}", loaded.held);
+        assert_eq!(loaded.hold_all_reason, None);
     }
 
     #[test]
@@ -1940,6 +2795,68 @@ retention:
         (0..n)
             .map(|i| format!("grids/hrrr/20261029_12z/p{:03}.zarr", i))
             .collect()
+    }
+
+    /// WX-137: a path re-ingested after the expired-path snapshot keeps its files and its
+    /// (revived) row; only paths that are still expired are deleted.
+    #[tokio::test]
+    async fn a_path_re_ingested_during_the_purge_keeps_its_files_and_its_row() {
+        // p001 was re-ingested (row `available` again) while the purge worked on p000
+        let revived = "grids/hrrr/20261029_12z/p001.zarr";
+        let deleted_from_storage: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        let row_batches: Mutex<Vec<Vec<String>>> = Mutex::new(Vec::new());
+        let outcome = purge_expired_paths(
+            paths(3),
+            1,
+            10,
+            |path: String| {
+                let deleted = &deleted_from_storage;
+                async move {
+                    delete_if_still_expired(
+                        path,
+                        |p| async move { Ok::<bool, String>(p != revived) },
+                        |p| async move {
+                            deleted.lock().unwrap().push(p);
+                            Ok(7)
+                        },
+                    )
+                    .await
+                }
+            },
+            |batch: Vec<String>| {
+                let row_batches = &row_batches;
+                async move {
+                    // like Catalog::delete_expired_by_paths: only rows still `expired` go
+                    let rows = batch.iter().filter(|p| *p != revived).count() as u64;
+                    row_batches.lock().unwrap().push(batch);
+                    Ok(rows)
+                }
+            },
+        )
+        .await
+        .unwrap();
+        let deleted = deleted_from_storage.into_inner().unwrap();
+        assert_eq!(deleted.len(), 2);
+        assert!(!deleted.iter().any(|p| p == revived), "{deleted:?}");
+        assert_eq!(outcome.objects_deleted, 14);
+        assert_eq!(outcome.records_deleted, 2, "the revived row is not deleted");
+        assert_eq!(outcome.delete_errors, 0);
+    }
+
+    #[tokio::test]
+    async fn a_path_whose_state_cannot_be_read_is_not_deleted() {
+        let deleted = AtomicUsize::new(0);
+        let result = delete_if_still_expired(
+            "grids/hrrr/20261029_12z/p000.zarr".to_string(),
+            |_| async { Err::<bool, String>("connection refused".to_string()) },
+            |_| async {
+                deleted.fetch_add(1, SeqCst);
+                Ok(1)
+            },
+        )
+        .await;
+        assert!(result.is_err());
+        assert_eq!(deleted.load(SeqCst), 0);
     }
 
     /// `purge_expired_paths` with a storage that fails every path containing "bad", and a row
