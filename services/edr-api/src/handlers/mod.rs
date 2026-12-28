@@ -171,7 +171,7 @@ const END_SLACK: chrono::Duration = chrono::Duration::hours(1);
 /// A requested instant resolves to the NEAREST instant the collection holds, which is what
 /// clients that step a time slider between model steps rely on. That is only an answer when
 /// the request is inside the data: between two held instants, or beyond the first / last one by
-/// no more than the step there (at least [`END_SLACK`], so "now" still finds a radar scan a
+/// no more than the step there (at least `END_SLACK`, so "now" still finds a radar scan a
 /// few minutes old). `datetime=1999-01-01T00:00:00Z` used to be answered with the oldest grid
 /// on disk, labelled 1999 (WX-066). Whatever comes back, the response must carry THIS instant
 /// as its `t`, not the requested one.

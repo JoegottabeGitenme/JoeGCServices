@@ -1008,7 +1008,7 @@ fn longest_contiguous_run(cols: Vec<(f64, usize)>, step: f64) -> Vec<(f64, usize
 
 /// The ends of the Regular x and y axes (`start`, `stop`) of a cube made of `region`'s cells
 /// sampled to `out_width` x `out_height`: the centres of the first and last cells, which is where
-/// [`resample_grid`] takes the first and last samples from. One sample: `stop == start`.
+/// `resample_grid` takes the first and last samples from. One sample: `stop == start`.
 pub fn cube_axis_ends(
     region: &GridRegion,
     geometry: RegionGeometry,

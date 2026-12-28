@@ -555,7 +555,7 @@ impl Grib2Reader {
         Ok((fields, message_length))
     }
 
-    /// Parse a single-field message (sections 0, 1, [2], 3, 4, 5, [6], 7, 8).
+    /// Parse a single-field message (sections 0, 1, \[2\], 3, 4, 5, \[6\], 7, 8).
     fn parse_field(&self, message_data: &[u8], message_offset: usize) -> Grib2Result<Grib2Message> {
         let indicator =
             sections::parse_indicator(message_data).map_err(|e| Grib2Error::ParseError {

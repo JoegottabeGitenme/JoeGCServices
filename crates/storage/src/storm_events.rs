@@ -502,7 +502,7 @@ impl StormEventCatalog {
     /// County aggregate counts for an event type over a year range, joined to
     /// `tiger_counties` for name + (optionally simplified) boundary geometry.
     ///
-    /// One row per county comes back from the database (see [`county_counts_sql`]),
+    /// One row per county comes back from the database (see `county_counts_sql`),
     /// ordered by FIPS.
     ///
     /// `bbox` and `state` are optional filters. `geometry_tolerance` controls

@@ -643,7 +643,7 @@ pub struct SyncConfig {
     /// more than this share of everything on that side is not touched at all. A healthy
     /// system has a handful of orphans; a large share means one of the two snapshots is wrong
     /// (restored or truncated database, wrong bucket), not that the data is. See
-    /// [`plan_sync_deletions`].
+    /// `plan_sync_deletions`.
     pub max_delete_fraction: f64,
     /// Models whose rows and objects sync never deletes: static datasets and models whose
     /// retention config could not be read. Filled by [`SyncConfig::protecting`].
