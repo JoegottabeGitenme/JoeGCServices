@@ -12,7 +12,7 @@ pub enum CrsCode {
     Epsg3857,
     /// NAD83 Geographic
     Epsg4269,
-    /// Lambert Conformal Conic (CONUS)
+    /// NAD83 / Conus Albers (equal-area conic; not Lambert conformal)
     Epsg5070,
     /// Polar Stereographic North
     Epsg3413,
@@ -21,26 +21,6 @@ pub enum CrsCode {
 }
 
 impl CrsCode {
-    /// Parse a CRS string from WMS request (supports both SRS and CRS parameter formats).
-    ///
-    /// Accepts formats like:
-    /// - "EPSG:4326"
-    /// - "epsg:4326"
-    /// - "CRS:84" (equivalent to EPSG:4326 with lon/lat axis order)
-    pub fn from_wms_string(s: &str) -> Result<Self, CrsParseError> {
-        let normalized = s.to_uppercase();
-
-        match normalized.as_str() {
-            "EPSG:4326" | "CRS:84" => Ok(CrsCode::Epsg4326),
-            "EPSG:3857" | "EPSG:900913" => Ok(CrsCode::Epsg3857),
-            "EPSG:4269" => Ok(CrsCode::Epsg4269),
-            "EPSG:5070" => Ok(CrsCode::Epsg5070),
-            "EPSG:3413" => Ok(CrsCode::Epsg3413),
-            "EPSG:3031" => Ok(CrsCode::Epsg3031),
-            _ => Err(CrsParseError::UnsupportedCrs(s.to_string())),
-        }
-    }
-
     /// Get the axis order for this CRS in WMS 1.3.0.
     ///
     /// WMS 1.3.0 uses the "natural" axis order of the CRS:
@@ -113,7 +93,7 @@ impl Crs {
                 BoundingBox::new(-max_extent, -max_extent, max_extent, max_extent)
             }
             CrsCode::Epsg5070 => {
-                // CONUS Albers Equal Area - approximate bounds in meters
+                // NAD83 / Conus Albers Equal Area - approximate bounds in meters
                 BoundingBox::new(-2500000.0, -2500000.0, 2500000.0, 2500000.0)
             }
             CrsCode::Epsg3413 | CrsCode::Epsg3031 => {
@@ -124,69 +104,9 @@ impl Crs {
     }
 }
 
-#[derive(Debug, thiserror::Error)]
-pub enum CrsParseError {
-    #[error("Unsupported CRS: {0}")]
-    UnsupportedCrs(String),
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_parse_crs() {
-        assert_eq!(
-            CrsCode::from_wms_string("EPSG:4326").unwrap(),
-            CrsCode::Epsg4326
-        );
-        assert_eq!(
-            CrsCode::from_wms_string("epsg:3857").unwrap(),
-            CrsCode::Epsg3857
-        );
-        assert_eq!(
-            CrsCode::from_wms_string("CRS:84").unwrap(),
-            CrsCode::Epsg4326
-        );
-        assert!(CrsCode::from_wms_string("EPSG:99999").is_err());
-    }
-
-    #[test]
-    fn test_parse_crs_all_supported() {
-        assert_eq!(
-            CrsCode::from_wms_string("EPSG:4269").unwrap(),
-            CrsCode::Epsg4269
-        );
-        assert_eq!(
-            CrsCode::from_wms_string("EPSG:5070").unwrap(),
-            CrsCode::Epsg5070
-        );
-        assert_eq!(
-            CrsCode::from_wms_string("EPSG:3413").unwrap(),
-            CrsCode::Epsg3413
-        );
-        assert_eq!(
-            CrsCode::from_wms_string("EPSG:3031").unwrap(),
-            CrsCode::Epsg3031
-        );
-    }
-
-    #[test]
-    fn test_parse_crs_web_mercator_alias() {
-        // EPSG:900913 is the legacy code for Web Mercator
-        assert_eq!(
-            CrsCode::from_wms_string("EPSG:900913").unwrap(),
-            CrsCode::Epsg3857
-        );
-    }
-
-    #[test]
-    fn test_parse_crs_error() {
-        let err = CrsCode::from_wms_string("INVALID:CRS").unwrap_err();
-        assert!(matches!(err, CrsParseError::UnsupportedCrs(_)));
-        let msg = format!("{}", err);
-        assert!(msg.contains("Unsupported CRS"));
-    }
 
     #[test]
     fn test_axis_order() {

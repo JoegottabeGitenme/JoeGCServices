@@ -79,54 +79,9 @@ impl TimeRange {
         Self { start, end }
     }
 
-    /// Parse WMS TIME parameter.
-    ///
-    /// Supports:
-    /// - Single time: "2024-01-15T12:00:00Z"
-    /// - Time range: "2024-01-15T00:00:00Z/2024-01-16T00:00:00Z"
-    /// - Time list: "2024-01-15T00:00:00Z,2024-01-15T06:00:00Z,2024-01-15T12:00:00Z"
-    pub fn from_wms_time(s: &str) -> Result<TimeSpec, TimeParseError> {
-        if s.eq_ignore_ascii_case("current") {
-            return Ok(TimeSpec::Current);
-        }
-
-        // Check for range (contains /)
-        if let Some((start, end)) = s.split_once('/') {
-            let start_dt = ValidTime::from_iso8601(start)?;
-            let end_dt = ValidTime::from_iso8601(end)?;
-            return Ok(TimeSpec::Range(TimeRange::new(start_dt, end_dt)));
-        }
-
-        // Check for list (contains ,)
-        if s.contains(',') {
-            let times: Result<Vec<_>, _> = s
-                .split(',')
-                .map(|t| ValidTime::from_iso8601(t.trim()))
-                .collect();
-            return Ok(TimeSpec::List(times?));
-        }
-
-        // Single time
-        let dt = ValidTime::from_iso8601(s)?;
-        Ok(TimeSpec::Single(dt))
-    }
-
     pub fn contains(&self, dt: &DateTime<Utc>) -> bool {
         dt >= &self.start && dt <= &self.end
     }
-}
-
-/// Parsed TIME parameter specification.
-#[derive(Debug, Clone)]
-pub enum TimeSpec {
-    /// Use current/latest available time
-    Current,
-    /// Single specific time
-    Single(DateTime<Utc>),
-    /// Time range (start/end)
-    Range(TimeRange),
-    /// Explicit list of times
-    List(Vec<DateTime<Utc>>),
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -215,56 +170,6 @@ mod tests {
         assert!(err.is_err());
         let err = err.unwrap_err();
         assert!(matches!(err, TimeParseError::InvalidFormat(_)));
-    }
-
-    #[test]
-    fn test_parse_wms_time_range() {
-        let spec = TimeRange::from_wms_time("2024-01-15T00:00:00Z/2024-01-16T00:00:00Z").unwrap();
-        match spec {
-            TimeSpec::Range(r) => {
-                assert_eq!(r.start.day(), 15);
-                assert_eq!(r.end.day(), 16);
-            }
-            _ => panic!("Expected range"),
-        }
-    }
-
-    #[test]
-    fn test_parse_wms_time_current() {
-        let spec = TimeRange::from_wms_time("current").unwrap();
-        assert!(matches!(spec, TimeSpec::Current));
-
-        // Test case-insensitivity
-        let spec2 = TimeRange::from_wms_time("CURRENT").unwrap();
-        assert!(matches!(spec2, TimeSpec::Current));
-    }
-
-    #[test]
-    fn test_parse_wms_time_single() {
-        let spec = TimeRange::from_wms_time("2024-01-15T12:00:00Z").unwrap();
-        match spec {
-            TimeSpec::Single(dt) => {
-                assert_eq!(dt.hour(), 12);
-            }
-            _ => panic!("Expected single time"),
-        }
-    }
-
-    #[test]
-    fn test_parse_wms_time_list() {
-        let spec = TimeRange::from_wms_time(
-            "2024-01-15T00:00:00Z,2024-01-15T06:00:00Z,2024-01-15T12:00:00Z",
-        )
-        .unwrap();
-        match spec {
-            TimeSpec::List(times) => {
-                assert_eq!(times.len(), 3);
-                assert_eq!(times[0].hour(), 0);
-                assert_eq!(times[1].hour(), 6);
-                assert_eq!(times[2].hour(), 12);
-            }
-            _ => panic!("Expected list"),
-        }
     }
 
     #[test]

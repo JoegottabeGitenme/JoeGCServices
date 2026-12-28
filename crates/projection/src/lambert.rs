@@ -48,6 +48,12 @@ pub struct LambertConformal {
     rho0: f64,
 }
 
+/// Radius of the NCEP sphere (GRIB2 shape of the earth 6), used by HRRR: 6 371 229 m.
+pub const NCEP_SPHERE_RADIUS_M: f64 = 6_371_229.0;
+
+/// Radius of the sphere the NDFD and NBM Lambert grids declare: 6 371 200 m.
+pub const NDFD_SPHERE_RADIUS_M: f64 = 6_371_200.0;
+
 impl LambertConformal {
     /// Create a new Lambert Conformal projection from GRIB2 parameters.
     ///
@@ -72,6 +78,39 @@ impl LambertConformal {
         nx: usize,
         ny: usize,
     ) -> Self {
+        Self::from_grib2_with_radius(
+            lat1_deg,
+            lon1_deg,
+            lov_deg,
+            latin1_deg,
+            latin2_deg,
+            dx,
+            dy,
+            nx,
+            ny,
+            NCEP_SPHERE_RADIUS_M,
+        )
+    }
+
+    /// [`LambertConformal::from_grib2`] with the radius of the spherical earth the
+    /// grid is defined on (GRIB2 section 3, "shape of the earth"), in metres.
+    ///
+    /// The radius is part of the grid definition: HRRR uses the 6 371 229 m sphere
+    /// (shape 6), the NDFD and NBM grids declare 6 371 200 m. Using the wrong one
+    /// moves the far corner of the NBM CONUS grid by about 25 m.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_grib2_with_radius(
+        lat1_deg: f64,
+        lon1_deg: f64,
+        lov_deg: f64,
+        latin1_deg: f64,
+        latin2_deg: f64,
+        dx: f64,
+        dy: f64,
+        nx: usize,
+        ny: usize,
+        earth_radius: f64,
+    ) -> Self {
         let to_rad = PI / 180.0;
 
         let lat1 = lat1_deg * to_rad;
@@ -79,9 +118,6 @@ impl LambertConformal {
         let lon0 = lov_deg * to_rad;
         let latin1 = latin1_deg * to_rad;
         let latin2 = latin2_deg * to_rad;
-
-        // Earth radius (WGS84 mean radius)
-        let earth_radius = 6371229.0;
 
         // Compute cone constant n
         let n = if (latin1 - latin2).abs() < 1e-10 {
@@ -151,16 +187,17 @@ impl LambertConformal {
     /// - Standard parallels: 25.0°N (both - tangent cone)
     /// - Grid: 2145 x 1377, 2539.703m spacing
     pub fn ndfd() -> Self {
-        Self::from_grib2(
-            20.191999,   // lat1
-            -121.554001, // lon1 (238.445999 - 360)
-            -95.0,       // LoV (265.0 - 360)
-            25.0,        // latin1
-            25.0,        // latin2
-            2539.703,    // dx
-            2539.703,    // dy
-            2145,        // nx
-            1377,        // ny
+        Self::from_grib2_with_radius(
+            20.191999,            // lat1
+            -121.554001,          // lon1 (238.445999 - 360)
+            -95.0,                // LoV (265.0 - 360)
+            25.0,                 // latin1
+            25.0,                 // latin2
+            2539.703,             // dx
+            2539.703,             // dy
+            2145,                 // nx
+            1377,                 // ny
+            NDFD_SPHERE_RADIUS_M, // sphere declared by the grid (GRIB2 section 3)
         )
     }
 
@@ -172,16 +209,17 @@ impl LambertConformal {
     /// - Standard parallels: 25.0°N (both - tangent cone)
     /// - Grid: 2345 x 1597, 2539.703m spacing
     pub fn nbm_conus() -> Self {
-        Self::from_grib2(
-            19.229,    // lat1
-            -126.2766, // lon1 (233.7234 - 360)
-            -95.0,     // LoV (265.0 - 360)
-            25.0,      // latin1
-            25.0,      // latin2
-            2539.703,  // dx
-            2539.703,  // dy
-            2345,      // nx
-            1597,      // ny
+        Self::from_grib2_with_radius(
+            19.229,               // lat1
+            -126.2766,            // lon1 (233.7234 - 360)
+            -95.0,                // LoV (265.0 - 360)
+            25.0,                 // latin1
+            25.0,                 // latin2
+            2539.703,             // dx
+            2539.703,             // dy
+            2345,                 // nx
+            1597,                 // ny
+            NDFD_SPHERE_RADIUS_M, // sphere declared by the grid (GRIB2 section 3)
         )
     }
 
@@ -343,6 +381,22 @@ impl LambertConformal {
     pub fn contains(&self, lat_deg: f64, lon_deg: f64) -> bool {
         let (i, j) = self.geo_to_grid(lat_deg, lon_deg);
         i >= 0.0 && i < self.nx as f64 && j >= 0.0 && j < self.ny as f64
+    }
+
+    /// Cone constant `n` (`sin(latin)` for a tangent cone; negative for a southern cone).
+    pub fn cone_constant(&self) -> f64 {
+        self.n
+    }
+
+    /// Meridian convergence in degrees at longitude `lon_deg`: `n * (lon - LoV)` with the
+    /// longitude difference wrapped to ±180°.
+    ///
+    /// This is the angle by which grid-relative winds (GRIB2 resolution-and-component flag
+    /// `0x08`, e.g. HRRR UGRD/VGRD) must be rotated to become earth-relative; see
+    /// [`crate::wind`] for the sign convention and [`crate::wind::GridWindRotation`] for the
+    /// rotation itself.
+    pub fn convergence_deg(&self, lon_deg: f64) -> f64 {
+        self.n * crate::wind::wrap_dlon_deg(lon_deg - self.lon0.to_degrees())
     }
 
     /// Get grid dimensions.

@@ -25,29 +25,6 @@ impl BoundingBox {
         }
     }
 
-    /// Parse a WMS BBOX parameter string: "minx,miny,maxx,maxy"
-    pub fn from_wms_string(s: &str) -> Result<Self, BboxParseError> {
-        let parts: Vec<&str> = s.split(',').collect();
-        if parts.len() != 4 {
-            return Err(BboxParseError::InvalidFormat(s.to_string()));
-        }
-
-        Ok(Self {
-            min_x: parts[0]
-                .parse()
-                .map_err(|_| BboxParseError::InvalidNumber(parts[0].to_string()))?,
-            min_y: parts[1]
-                .parse()
-                .map_err(|_| BboxParseError::InvalidNumber(parts[1].to_string()))?,
-            max_x: parts[2]
-                .parse()
-                .map_err(|_| BboxParseError::InvalidNumber(parts[2].to_string()))?,
-            max_y: parts[3]
-                .parse()
-                .map_err(|_| BboxParseError::InvalidNumber(parts[3].to_string()))?,
-        })
-    }
-
     /// Width of the bounding box in coordinate units.
     pub fn width(&self) -> f64 {
         self.max_x - self.min_x
@@ -95,27 +72,9 @@ impl BoundingBox {
     }
 }
 
-#[derive(Debug, thiserror::Error)]
-pub enum BboxParseError {
-    #[error("Invalid BBOX format: {0}. Expected 'minx,miny,maxx,maxy'")]
-    InvalidFormat(String),
-
-    #[error("Invalid number in BBOX: {0}")]
-    InvalidNumber(String),
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_parse_wms_bbox() {
-        let bbox = BoundingBox::from_wms_string("-125.0,24.0,-66.0,50.0").unwrap();
-        assert_eq!(bbox.min_x, -125.0);
-        assert_eq!(bbox.min_y, 24.0);
-        assert_eq!(bbox.max_x, -66.0);
-        assert_eq!(bbox.max_y, 50.0);
-    }
 
     #[test]
     fn test_intersection() {

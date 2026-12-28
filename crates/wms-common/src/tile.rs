@@ -79,13 +79,36 @@ pub struct TileMatrix {
 
     /// Number of tile rows
     pub matrix_height: u32,
+
+    /// Metres per CRS unit (WMTS 1.0.0 section 6.1): 1 for a CRS in metres,
+    /// [`METERS_PER_DEGREE`] for a CRS in degrees. Needed to turn the scale
+    /// denominator into a pixel size in CRS units.
+    #[serde(default = "meters_per_unit_default")]
+    pub meters_per_unit: f64,
 }
 
+fn meters_per_unit_default() -> f64 {
+    1.0
+}
+
+/// Standardised rendering pixel size, 0.28 mm (WMTS 1.0.0 section 6.1).
+pub const STANDARD_PIXEL_SIZE_M: f64 = 0.00028;
+
+/// Metres per degree used by OGC for scale denominators of geographic CRSs:
+/// `6378137 * pi / 180` (WMTS 1.0.0 Annex E, Table 2 note).
+pub const METERS_PER_DEGREE: f64 = 6378137.0 * std::f64::consts::PI / 180.0;
+
+/// Scale denominator of level 0 of `WorldCRS84Quad`: two 256 px tiles across
+/// 360 degrees, i.e. 0.703125 deg/px (OGC 17-083r2 Annex D.2). NOT the
+/// `GoogleCRS84Quad` level 0 (559082264.03), which is one tile across 360 degrees.
+pub const WORLD_CRS84_QUAD_SCALE_DENOMINATOR_Z0: f64 = 279541132.0143589;
+
 impl TileMatrix {
-    /// Calculate the resolution (units per pixel) for this matrix.
+    /// Calculate the resolution (CRS units per pixel) for this matrix:
+    /// metres for a projected CRS, degrees for a geographic one.
     pub fn resolution(&self) -> f64 {
         // Standard pixel size is 0.28mm (OGC WMTS spec)
-        self.scale_denominator * 0.00028
+        self.scale_denominator * STANDARD_PIXEL_SIZE_M / self.meters_per_unit
     }
 
     /// Get the bounding box for a specific tile.
@@ -176,6 +199,7 @@ pub fn web_mercator_tile_matrix_set() -> TileMatrixSet {
                 tile_height: 256,
                 matrix_width: n,
                 matrix_height: n,
+                meters_per_unit: 1.0,
             }
         })
         .collect();
@@ -197,7 +221,10 @@ pub fn wgs84_tile_matrix_set() -> TileMatrixSet {
         .map(|z| {
             let n_cols = 2u32.pow(z + 1);
             let n_rows = 2u32.pow(z);
-            let scale = 559082264.0287178 / (n_rows as f64);
+            // Level z is 2^(z+1) x 2^z tiles of 256 px over 360 x 180 degrees
+            // (what `wgs84_tile_to_latlon_bounds` serves), so its pixel is
+            // 0.703125 / 2^z degrees.
+            let scale = WORLD_CRS84_QUAD_SCALE_DENOMINATOR_Z0 / (n_rows as f64);
 
             TileMatrix {
                 identifier: z.to_string(),
@@ -207,6 +234,7 @@ pub fn wgs84_tile_matrix_set() -> TileMatrixSet {
                 tile_height: 256,
                 matrix_width: n_cols,
                 matrix_height: n_rows,
+                meters_per_unit: METERS_PER_DEGREE,
             }
         })
         .collect();
@@ -215,9 +243,10 @@ pub fn wgs84_tile_matrix_set() -> TileMatrixSet {
         identifier: "WorldCRS84Quad".to_string(),
         crs: CrsCode::Epsg4326,
         bounding_box: BoundingBox::new(-180.0, -90.0, 180.0, 90.0),
-        well_known_scale_set: Some(
-            "http://www.opengis.net/def/wkss/OGC/1.0/GoogleCRS84Quad".to_string(),
-        ),
+        // Not `GoogleCRS84Quad`: that well-known scale set starts one level
+        // coarser (a single tile across 360 degrees), so this set does not
+        // define its first scale and must not claim it.
+        well_known_scale_set: None,
         tile_matrices,
     }
 }
@@ -433,7 +462,15 @@ impl TileBufferConfig {
         self.tile_size + 2 * self.buffer_pixels
     }
 
-    /// Calculate the expanded bounding box for a tile.
+    /// Calculate the expanded bounding box for a tile whose rows are linear in
+    /// latitude (a `WorldCRS84Quad` tile).
+    ///
+    /// The margin is `buffer_pixels` of the tile's own pixels on each side,
+    /// with a pixel taken as `tile degrees / tile_size` in both axes. That is
+    /// only true of latitude when the tile's rows are linear in latitude. For
+    /// a Web Mercator tile use [`Self::expanded_bbox_mercator`]: there a
+    /// margin added in degrees of latitude is not a whole number of the tile's
+    /// pixels, so the centre of a render of the result is not the tile.
     ///
     /// # Arguments
     /// * `tile_bbox` - The original tile bounding box
@@ -460,6 +497,41 @@ impl TileBufferConfig {
             tile_bbox.min_y - buffer_lat,
             tile_bbox.max_x + buffer_lon,
             tile_bbox.max_y + buffer_lat,
+        )
+    }
+
+    /// Calculate the expanded bounding box for a Web Mercator tile
+    /// (`WebMercatorQuad` / XYZ), given and returned as lat/lon bounds.
+    ///
+    /// The margin is `buffer_pixels` Mercator pixels on each side: longitude
+    /// grows linearly, latitude grows by the same number of pixels in Mercator
+    /// y and is converted back. A render of the result with Mercator row
+    /// spacing, `render_width() x render_height()` pixels, therefore has the
+    /// tile exactly in rows and columns `[buffer_pixels, buffer_pixels +
+    /// tile_size)`, which is what [`Self::crop_to_tile`] keeps. The result
+    /// never reaches a pole (Mercator y is finite), so it stays renderable for
+    /// the northernmost and southernmost tile rows at any zoom.
+    ///
+    /// `tile_bbox` must be a Web Mercator tile (|latitude| below 90).
+    pub fn expanded_bbox_mercator(&self, tile_bbox: &BoundingBox) -> BoundingBox {
+        if self.buffer_pixels == 0 {
+            return *tile_bbox;
+        }
+        let fraction = self.buffer_pixels as f64 / self.tile_size as f64;
+
+        let buffer_lon = (tile_bbox.max_x - tile_bbox.min_x) * fraction;
+
+        // Mercator y on the unit sphere and back
+        let to_y = |lat: f64| lat.to_radians().tan().asinh();
+        let to_lat = |y: f64| y.sinh().atan().to_degrees();
+        let (y_min, y_max) = (to_y(tile_bbox.min_y), to_y(tile_bbox.max_y));
+        let buffer_y = (y_max - y_min) * fraction;
+
+        BoundingBox::new(
+            tile_bbox.min_x - buffer_lon,
+            to_lat(y_min - buffer_y),
+            tile_bbox.max_x + buffer_lon,
+            to_lat(y_max + buffer_y),
         )
     }
 
